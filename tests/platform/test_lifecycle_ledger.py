@@ -348,10 +348,17 @@ def test_lg7_incomplete_or_unproven_snapshot_rejected():
 
 def test_c3_issue_time_regression_rejected():
     state = history(length=1)
+    with pytest.raises(v.DispositionError, match="before its predecessor"):
+        signer.build_lifecycle(
+            previous=state["lifecycle"], key_id=lf.KEY_ID,
+            key_policy=state["key_policy"], trust=state["trust"],
+            issued_at=NOW - timedelta(hours=3))
+    # A regressed record made outside the helper is still rejected on read.
     later = signer.build_lifecycle(
         previous=state["lifecycle"], key_id=lf.KEY_ID,
         key_policy=state["key_policy"], trust=state["trust"],
-        issued_at=NOW - timedelta(hours=3))
+        issued_at=NOW)
+    later.update(issued_at="2026-12-04T09:00:00Z", expires_at="2026-12-04T21:00:00Z")
     chain = [*state["chain"], (later, signer.sign_lifecycle(state["lifecycle_key"], later))]
     rejects(state, "issued before its predecessor", ledger=lf.ledger_snapshot(chain),
             lifecycle=later, lifecycle_signature=chain[-1][1], now=NOW - timedelta(hours=2))
@@ -367,6 +374,8 @@ def api_for(state, *, successor=None, extra_refs=(), tag_override=None):
         tags[entry["tag_object_sha"]] = {"sha": entry["tag_object_sha"],
                                          "tag": entry["ref"][len("refs/tags/"):],
                                          "message": entry["message"],
+                                         "object": {"type": entry["tag_target_type"],
+                                                    "sha": entry["tag_target_sha"]},
                                          **(tag_override or {})}
     refs.extend(extra_refs)
     calls = []
@@ -455,9 +464,16 @@ def test_owner_signing_cli_genesis_then_next(tmp_path):
     first = run("issue", *common, "--genesis", "--output-dir", str(tmp_path / "one"))
     assert first.returncode == 0, first.stderr
     assert "lifecycle/v2/000000001" in first.stdout
+    unauthenticated = run("issue", *common, "--previous-lifecycle",
+                          str(tmp_path / "one/lifecycle.json"), "--revoke", DOC,
+                          "--output-dir", str(tmp_path / "two"))
+    assert unauthenticated.returncode != 0 and "--checkpoint" in unauthenticated.stderr
+    assert not (tmp_path / "two").exists()
     second = run("issue", *common, "--previous-lifecycle",
-                 str(tmp_path / "one/lifecycle.json"), "--revoke", DOC,
-                 "--output-dir", str(tmp_path / "two"))
+                 str(tmp_path / "one/lifecycle.json"),
+                 "--previous-signature", str(tmp_path / "one/lifecycle.sig"),
+                 "--checkpoint", str(tmp_path / "one/checkpoint.json"),
+                 "--revoke", DOC, "--output-dir", str(tmp_path / "two"))
     assert second.returncode == 0, second.stderr
     chain = []
     for name in ("one", "two"):

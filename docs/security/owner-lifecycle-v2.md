@@ -30,8 +30,14 @@ Enforced at every lifecycle acceptance point (all fail closed):
 - **R4:** `ghcr-verify.yml` → `scripts.r4_release_ready`
 - **R5:** `release_publication.py dispositions`, both preview and `--final`
 
+B, C and R4 verify twice: once when they produce their result, and again in a
+final gate that runs as the last step before they attest it (see
+[Final pre-attestation gate](#final-pre-attestation-gate-f04-01-f04-02)). R5
+keeps its own final live-source checks and second ledger read.
+
 No workflow permission, trigger or secret was added. Each stage reads the ledger
-with its existing `contents: read` token.
+with its existing `contents: read` token. R4's final gate reuses the read-only
+variables credential that R4 already held.
 
 ## Lifecycle v2 record
 
@@ -75,18 +81,83 @@ including a non-canonical JSON line.
 3. **Head freshness.** Only the newest record must satisfy `issued_at ≤ now < expires_at`.
 4. **Current source policy (C2).** The head's `key_policy_sha256` must equal the policy at the authenticated source commit. A run on an older source commit, or a newer policy for which no lifecycle has been issued yet, is rejected.
 5. **Trust binding.** The head's `trust_sha256` must equal the delivered trust document. Lifecycle-signing keys must differ from the trust document's owner-concurrence key and from every reviewer key.
-6. **Delivery copy.** The delivered lifecycle must be byte-identical to the head:
+6. **Delivery copy.** The delivered lifecycle must have the same content as
+   the head. This is not a byte comparison. The verifier parses the delivered
+   copy as strict JSON and compares its canonical digest with the head's
+   canonical digest. A delivered copy that differs only in whitespace or key
+   order is therefore accepted as the same record. Separately, each workflow
+   checks the raw delivered bytes against `SECURITY_DISPOSITION_LIFECYCLE_SHA256`.
    - an older record is rejected as **rolled back**;
    - the same sequence with different content is rejected as **conflicting**;
    - a newer record that is not in the ledger is rejected.
 
-   The delivered signature must equal the head's.
+   The delivered signature must equal the head's signature after surrounding
+   whitespace is stripped from the delivered copy. The ledger copy has none,
+   because its message format is exact.
 7. **Disposition state.** The disposition document must not be in the head's revoked or superseded lists.
 
 **Ledger completeness:** the reader lists `refs/tags/lifecycle/v2/` and fetches
 every tag object. It then proves the next sequence number is absent. Any API
 error, unexpected reference in the namespace, duplicate, mismatched tag object
-or newer record fails closed.
+or newer record fails closed. These are separate requests, not an atomic
+snapshot. A listing truncated for any reason, including undocumented
+pagination of the matching-refs endpoint, fails closed, because the record
+after the last listed one is found by the absence probe.
+
+**Tag target contract:** every ledger reference must point to an annotated tag
+object, whose name matches the reference. The tag's own target (`object.type`,
+`object.sha`) must be a `commit` with a 40-character lowercase hexadecimal SHA.
+No particular commit is required. The record is the tag message, and a
+historical record must stay valid after `main` advances. Trees, blobs, nested
+tags, missing targets and malformed SHAs are rejected.
+
+## Final pre-attestation gate (F04-01, F04-02)
+
+A long-running B, C or R4 job authenticates its source, key policy and ledger
+near the start, then works for many minutes. During that time, `main` can
+advance, the owner can issue a new lifecycle, or the head can expire. So each
+of these jobs runs `python -m scripts.lifecycle_final_gate` as the step
+directly before `actions/attest`. If the gate fails, the job fails and nothing
+is attested.
+
+The gate:
+
+1. Checks that the workflow commit (`GITHUB_SHA`) is the authenticated source
+   SHA, and that no file under `scripts/` differs from that commit. The gate's
+   own code therefore comes from protected source, never from downloaded
+   evidence.
+2. Reads live `refs/heads/main`. It must still equal the source SHA. It
+   rejects an advance even when the key policy is unchanged.
+3. Reads the key policy from the source commit object. It must be
+   byte-identical to the policy the job verified with. Its canonical digest
+   must equal the recorded `key_policy_sha256`.
+4. **R4 only:** reads the four delivery variables with R4's existing read-only
+   credential. They must still equal the delivered copies.
+5. Fetches a fresh, complete ledger and runs the full verification again:
+   - history, signatures and continuity;
+   - head freshness at the current time;
+   - policy and trust binding;
+   - delivery-copy equality.
+6. Requires the result to be exactly the owner state the job recorded when it
+   produced its result (`--owner-state-output`), and requires each bound
+   result to carry that recorded `lifecycle_sha256`:
+   - **B** binds `disposition-verification.json`.
+   - **C** binds both the B result it attests and its own revalidation.
+   - **R4** compares the state it used itself. That state is written outside
+     the signed bundle, so the R4 envelope and file map are unchanged.
+7. Reads live `main` once more.
+
+The gate never replaces the recorded identity with a newer one. A genuine new
+head, or a new delivery copy, still blocks. The stage must then be re-run, so
+its result is produced against the new state.
+
+**Remaining interval (not eliminated):** the gate narrows the race but cannot
+close it. GitHub has no atomic read across refs, tag objects and variables, and
+`actions/attest` runs a few seconds after the gate's last read. A ledger record
+created, or a `main` push, inside that interval is not seen by this stage.
+Every later stage (C, R4, R5 preview and R5 final) repeats the checks, and R5
+`--final` re-reads the ledger and owner state after verification. A change
+inside the interval is therefore caught at the next boundary, not at this one.
 
 ## Key policy, rotation and revocation (C2)
 
@@ -111,7 +182,7 @@ lists each key as `key_id`, `ed25519`, `public_key_raw_hex`,
 - **Emergency revocation:** set `revoked_from_sequence` on the compromised key
   to the first untrusted sequence. Ledger records it signed from that point on
   stop verifying. If such records already exist in the ledger, the ledger is
-  blocked until the owner-authorized maintenance in C1 below.
+  blocked until the recovery procedure below is complete.
 
 ## Required ledger protection (C1) — owner configuration, UNVERIFIED
 
@@ -137,10 +208,9 @@ prerequisite**.
     an explicit owner decision.
 - **Invalid permanent records:** a malformed or wrongly signed record blocks
   every stage, because the ledger fails closed. The signing helper verifies its
-  output before printing it to reduce this risk. Recovery is an owner-authorized
-  maintenance action: temporarily lift the immutability ruleset, remove only
-  the invalid newest record, restore the ruleset, and record the action
-  privately. It must never be automated.
+  output before printing it to reduce this risk. Recovery follows
+  [Compromised-key and invalid-suffix recovery](#compromised-key-and-invalid-suffix-recovery).
+  It must never be automated.
 - **Release tags:** the `v*` tag ruleset and immutable releases are approved
   design requirements for F-03 (Issue #100). They are not configured here.
 
@@ -151,17 +221,67 @@ signing workstation, with the dedicated lifecycle key. It never runs in CI,
 reads no GitHub credentials, calls no network service and pushes nothing.
 
 1. `policy-entry` prints the pinned-key entry for the public key, to go into a reviewed source PR.
-2. `issue --genesis`, or `issue --previous-lifecycle …`, writes:
+2. `issue --genesis` writes the first record. It accepts no predecessor evidence.
+3. `issue --previous-lifecycle … --previous-signature … --checkpoint …
+   [--ledger-snapshot …]` writes a successor. Either form writes:
    - `lifecycle.json`
    - `lifecycle.sig`
    - `ledger-tag-message.txt`
    - `delivery-variables.json`
+   - `checkpoint.json`
 
-   It prints the ledger tag name.
-3. Record the annotated ledger tag with that exact message **first**. Then update the four delivery variables.
+   It prints the ledger tag name, and refuses an existing output directory.
+4. Record the annotated ledger tag with that exact message **first**. Confirm the
+   tag is in the ledger. Then update the four delivery variables, and keep
+   `checkpoint.json` in offline custody as the trusted checkpoint for the next
+   issuance.
 
 Lifecycles expire after at most 24h, so the owner re-issues them while release
 stages are active.
+
+### Authenticated predecessor (F04-03)
+
+A successor is built only from predecessor evidence that the helper can
+authenticate offline:
+
+- The predecessor must be a valid v2 record.
+- Its signature must verify under the key that the supplied key policy pins
+  **for its sequence**. A predecessor signed by a key that is now retired
+  still verifies, so rotation works. An expired predecessor is accepted,
+  because expiry is a freshness rule for the head, not for history.
+- It must agree with the owner's **trusted checkpoint**, a `checkpoint.json`
+  holding the sequence and canonical digest of a record the owner issued and
+  confirmed:
+  - **Without `--ledger-snapshot`**, the predecessor must be exactly the
+    checkpoint record. An older, validly signed predecessor is rejected as
+    **stale**. A different record at the same sequence is rejected as
+    **conflicting**. A newer one is rejected until a snapshot is supplied.
+  - **With `--ledger-snapshot`** (the output of `scripts.lifecycle_ledger
+    fetch`), the snapshot's whole history must verify under the pinned
+    policy. It must contain the checkpoint at its sequence. The predecessor
+    must be its head, including its signature.
+- The successor's `issued_at` may not be earlier than the predecessor's. Its
+  revocation and supersession lists include every entry of the predecessor's.
+
+**Obtaining the checkpoint:** use the `checkpoint.json` that the helper wrote
+when the predecessor was issued. Keep it only after the ledger tag was
+confirmed. Before signing, cross-check it against the live ledger. Fetch a
+snapshot on an online machine, carry it to the signing workstation, and pass
+it with `--ledger-snapshot`. Do this even when the predecessor equals the
+checkpoint. If the snapshot head is newer than the checkpoint, stop and find
+out why before issuing anything. An unexplained record means the ledger or a
+signing key may be compromised.
+
+**Offline authentication is not proof of live state.** These checks prove the
+predecessor is a genuine owner record that agrees with the owner's own
+custody, and with the snapshot that was supplied. They cannot prove that no
+newer record was created after the snapshot was taken. Online, that guarantee
+comes from two places:
+
+- **Creating the ledger tag.** A tag for a sequence that already exists
+  cannot be created again, and the immutability ruleset stops it from being
+  moved.
+- **Every verifier.** It rejects a delivered copy that is not the live head.
 
 ## Interface for F-03 (C4)
 
@@ -196,6 +316,135 @@ approval or recovery logic.
   C, R4 or R5 dispatch. Until then, every lifecycle acceptance point fails
   closed.
 
+## Ledger capacity and API budget (F04-04)
+
+**Request cost.** One complete ledger read for N records costs N + 2 REST
+requests:
+
+- one matching-refs listing;
+- one tag-object request per record;
+- one successor probe.
+
+The independent probe measured 1,003 requests for 1,001 records. The final
+gate adds two `main` reads. In R4 it also adds four variable reads, which use
+the separate read-only credential.
+
+| Stage | Full ledger reads per run | Approximate requests (GITHUB_TOKEN) |
+|---|---|---|
+| B `verify` | 2 (initial, final gate) | 2N + 6 + B's other API calls |
+| C `finalize` | 2 | 2N + 6 + C's other calls |
+| R4 `verify` | 2 | 2N + 6 + R4's other calls |
+| R5 preview `dispositions` | 1 | N + 2 |
+| R5 `--final` | 2 | 2N + 4 |
+
+One release chain makes about 9 full reads, which is about 9N requests.
+
+**Budgets (GitHub documentation; check again before relying on them):**
+
+- `GITHUB_TOKEN`: 1,000 requests per hour **per repository**. Every workflow
+  that runs in the repository at the same time shares this budget, including
+  CI, CodeQL and Dependabot runs. GitHub Enterprise Cloud resources get 15,000.
+- Personal or fine-grained tokens and GitHub App user tokens: 5,000 per hour
+  per user.
+- GitHub App installation tokens: 5,000 to 12,500 per hour.
+- Secondary limits: at most 100 concurrent requests, and 900 points per
+  minute for REST. Most GETs cost 1 point.
+
+**Practical limits enforced in code:**
+
+- **Hard cap: 400 records.** It was 5,000, which could never be read within a
+  1,000 per hour budget. Above 400 the reader and verifier fail closed. Two
+  reads at 400 records are about 804 requests, which leaves little headroom.
+- **Maintenance threshold: 200 records.** At this size the reader emits a
+  workflow warning on every read. At 200 records, one B, C or R4 run uses
+  about 410 requests for the ledger alone.
+
+At one lifecycle per day of active release work, 200 records is several months
+of activity.
+
+**Escalation procedure:**
+
+1. When the warning first appears, the Coordinator opens a tracking issue for
+   the owner. Release work may continue.
+2. Before 300 records, the owner must have a reviewed scaling plan. Run
+   release stages one at a time, and avoid running them while heavy CI is
+   active.
+3. A rate-limit error (HTTP 403 or 429) or the cap fails closed like any
+   other unavailable read. Retrying later is safe. Never retry by skipping the
+   final gate.
+
+**Scaling options for owner review (not implemented or authorized here):**
+
+- A reviewed successor namespace, such as `lifecycle/v3/`, whose genesis
+  record binds the final verified digest of the v2 chain. This is a
+  continuity checkpoint carried in signed content, so the v2 history does
+  not need to be read again.
+- A dedicated read-only credential with a larger budget for ledger reads,
+  such as a GitHub App installation token.
+
+Either option needs its own design review. An unauthenticated cache, skipping
+historical verification, or weakening the completeness probe is not
+acceptable.
+
+## Compromised-key and invalid-suffix recovery
+
+This procedure covers the case where one or more ledger records, at the end of
+the ledger or **anywhere after a valid prefix**, are invalid. A record is
+invalid if it is malformed, wrongly signed, or signed with a key that is or
+must now be revoked. Every step that deletes, rewrites or changes protection
+needs **its own explicit owner approval** and a private audit record. Nothing
+here is automated.
+
+1. **Suspend.** The ledger already fails closed, and every B, C, R4 and R5
+   stage blocks. Also stop all release dispatches and issuance until recovery
+   ends. The owner records the suspension privately.
+2. **Last valid checkpoint.** On an offline machine, verify a fresh ledger
+   snapshot record by record with the pinned policy. Find the highest
+   sequence `k` that meets all three conditions:
+   - every record from 1 to `k` verifies;
+   - its signing key is not compromised;
+   - it matches a checkpoint the owner holds independently.
+
+   If no such checkpoint exists, stop. Recovery cannot preserve the trust
+   model, and the blocker in step 8 applies.
+3. **Preserve evidence.** For every record from `k+1` to the head, record:
+   - the reference, tag object SHA, target, message and tagger;
+   - the timestamps;
+   - the snapshot it came from;
+   - the delivery variables in effect.
+
+   Store these privately before anything is removed.
+4. **Revoke and rotate the key.**
+   - If a key is compromised, a reviewed source PR sets its
+     `revoked_from_sequence` to the first sequence it may no longer sign,
+     which is at most `k+1`. Never delete a key.
+   - Add a new key with `valid_from_sequence = k+1`.
+   - Promote the PR through the normal protected route.
+5. **Remove the invalid suffix (destructive).** This needs separate owner
+   approval and a private record:
+   - lift the immutability ruleset;
+   - delete only the tags from `k+1` to the head, newest first;
+   - restore the ruleset immediately.
+
+   The tags must never be rewritten in place.
+6. **Re-issue.** With the new key, issue record `k+1` offline. Its
+   predecessor evidence is record `k`, the checkpoint for `k` and a fresh
+   snapshot whose head is `k`. Bind the record to the new policy digest,
+   carry over every revocation and supersession, and add revocations for any
+   disposition that the invalid records affected. Record the tag, then update
+   the delivery variables.
+7. **Restore and verify protection.** Confirm both ledger rulesets are in force
+   and unchanged, including the no-bypass immutability ruleset. Confirm that
+   a fresh read verifies end to end with head `k+1`. Only then resume release
+   work, re-running every stage whose result relied on a record after `k`.
+8. **Design blocker.** The current trust model cannot recover in two cases:
+   - the owner holds no independent checkpoint for any valid prefix;
+   - the pinned-policy source itself was changed by the attacker.
+
+   In either case, re-establish the anchor with a new reviewed genesis in a
+   new namespace. That is an owner architecture decision, and it is not
+   covered by this procedure.
+
 ## Residual limitations
 
 - An administrator of the owner account can edit rulesets, variables and source
@@ -203,6 +452,11 @@ approval or recovery logic.
 - The ledger and policy only protect what the verifier is run against. They do
   not replace the protected environments, required reviewers or F-03
   authorization.
-- Each run reads every ledger tag, so reads grow linearly with history. The
-  verifier is capped at 5,000 records, after which it fails closed and a
-  successor namespace is required.
+- Each run reads every ledger tag, so reads grow linearly with history. See
+  [Ledger capacity and API budget](#ledger-capacity-and-api-budget-f04-04).
+- The final gate narrows, but does not remove, the interval between the last
+  read and the attestation that follows. No claim of atomicity is made.
+- B and C cannot read the live delivery variables, because they hold no
+  credential for it. For them, delivery copies are checked against the fresh
+  ledger head. That head is authoritative, and the variables are only
+  delivery copies.

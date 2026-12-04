@@ -89,7 +89,11 @@ def is_schema_version(value: object, expected: int) -> bool:
 
 def load_json(path: Path, *, scanner_evidence: bool = False) -> dict:
     """Only original scanner evidence may contain finite JSON decimal numbers."""
-    raw = path.read_bytes()
+    return loads_json(path.read_bytes(), scanner_evidence=scanner_evidence)
+
+
+def loads_json(raw: bytes, *, scanner_evidence: bool = False) -> dict:
+    """Strict JSON object from bytes: no duplicate keys, floats or NaN."""
     require(len(raw) <= 32 * 1024 * 1024, "Oversized JSON evidence")
     def pairs(items):
         result = {}
@@ -254,11 +258,21 @@ POLICY_KEY_FIELDS = {"key_id", "algorithm", "public_key_raw_hex",
                      "revoked_from_sequence"}
 LEDGER_FIELDS = {"schema_version", "repository", "ref_prefix",
                  "next_sequence_absent", "entries"}
-LEDGER_ENTRY_FIELDS = {"ref", "tag_object_sha", "target_type", "message"}
+LEDGER_ENTRY_FIELDS = {"ref", "tag_object_sha", "target_type",
+                       "tag_target_type", "tag_target_sha", "message"}
 LEDGER_REF_PREFIX = "refs/tags/lifecycle/v2/"
 LEDGER_REF = re.compile(r"refs/tags/lifecycle/v2/([0-9]{9})\Z")
 LEDGER_MESSAGE_HEADER = "foxden-lifecycle-v2"
-MAX_LEDGER_ENTRIES = 5000
+# Hard fail-closed cap. Every record costs one REST request per full read and
+# B, C and R4 each read the ledger twice under the 1,000 requests/hour
+# GITHUB_TOKEN budget; see docs/security/owner-lifecycle-v2.md (capacity).
+MAX_LEDGER_ENTRIES = 400
+LEDGER_MAINTENANCE_THRESHOLD = 200
+GIT_OBJECT_SHA = re.compile(r"[0-9a-f]{40}\Z")
+OWNER_STATE_FIELDS = {"schema_version", "lifecycle_sequence", "lifecycle_sha256",
+                      "key_policy_sha256", "trust_sha256", "owner_key_id",
+                      "revoked_document_sha256", "superseded_document_sha256",
+                      "expires_at"}
 KEY_ID = re.compile(r"[a-z0-9][a-z0-9._-]{2,63}\Z")
 
 
@@ -447,8 +461,15 @@ def verify_ledger_history(ledger: dict, pinned: dict[str, dict]) -> list[tuple[d
                 "Missing, reordered or misnamed lifecycle ledger record")
         require(entry["target_type"] == "tag" and
                 type(entry["tag_object_sha"]) is str and
-                bool(re.fullmatch(r"[0-9a-f]{40}", entry["tag_object_sha"])),
+                bool(GIT_OBJECT_SHA.fullmatch(entry["tag_object_sha"])),
                 "Lifecycle ledger record is not an annotated tag")
+        # Target contract: an annotated ledger tag must point at a commit
+        # object. No particular commit is required, so legitimate history
+        # stays valid after main advances; the record content is the message.
+        require(entry["tag_target_type"] == "commit" and
+                type(entry["tag_target_sha"]) is str and
+                bool(GIT_OBJECT_SHA.fullmatch(entry["tag_target_sha"])),
+                "Lifecycle ledger tag target is not a well-formed commit")
         lifecycle, signature_text = parse_ledger_message(entry["message"])
         validate_lifecycle_record(lifecycle)
         require(lifecycle["sequence"] == position,
@@ -522,6 +543,27 @@ def verify_owner_state(*, lifecycle: dict, lifecycle_signature: str,
         "superseded_document_sha256": list(head["superseded_document_sha256"]),
         "expires_at": head["expires_at"],
     }
+
+
+def require_owner_state_unchanged(initial: dict, fresh: dict) -> None:
+    """Late revalidation: the result keeps the identity it was produced with.
+
+    A different fresh state is never substituted for the attested one; any
+    difference blocks so that the whole stage is re-run against new state.
+    """
+    for label, state in (("recorded", initial), ("fresh", fresh)):
+        require(type(state) is dict and set(state) == OWNER_STATE_FIELDS and
+                is_schema_version(state["schema_version"], 1),
+                "Malformed " + label + " owner lifecycle state")
+    require(fresh["lifecycle_sequence"] == initial["lifecycle_sequence"],
+            "Lifecycle ledger head changed after verification")
+    require(fresh["lifecycle_sha256"] == initial["lifecycle_sha256"],
+            "Lifecycle ledger head content changed after verification")
+    require(fresh["key_policy_sha256"] == initial["key_policy_sha256"],
+            "Owner key policy changed after verification")
+    require(fresh["trust_sha256"] == initial["trust_sha256"],
+            "Reviewer trust changed after verification")
+    require(fresh == initial, "Owner lifecycle state changed after verification")
 
 
 def validate_lifecycle(owner_state: dict, document_hash: str) -> str:

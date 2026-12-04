@@ -234,14 +234,33 @@ def revalidate_independent_dispositions(*, security: dict, lock: dict,
                                         lifecycle_signature_path: Path,
                                         key_policy_path: Path,
                                         ledger_path: Path) -> tuple[dict, dict]:
+    """Signed B result and dispositions after fresh revalidation."""
+    signed, dispositions, _ = revalidate_with_owner_state(**locals())
+    return signed, dispositions
+
+
+def revalidate_with_owner_state(*, security: dict, lock: dict,
+                                scanner: dict, ledger: dict,
+                                source: str, r3_id: int, scan_id: int,
+                                review_id: int, scan_actor: str,
+                                security_dir: Path, scan_dir: Path,
+                                policy_path: Path,
+                                review_dir: Path, trust_path: Path,
+                                lifecycle_path: Path,
+                                lifecycle_signature_path: Path,
+                                key_policy_path: Path,
+                                ledger_path: Path) -> tuple[dict, dict, dict]:
     """Fresh independent Ed25519/lifecycle and raw A/C evidence verification.
+
+    Also returns the verified owner lifecycle state that R4 itself used, so
+    the final gate can prove it is still current just before attestation.
 
     The independently merged PR #93/#95 verifier is mandatory at runtime;
     a self-declared JSON "pass" never substitutes for its cryptographic checks.
     """
     try:
         from scripts.verify_security_dispositions import (
-            verify, load_json, require_r4_contract_v2,
+            verify_with_owner_state, load_json, require_r4_contract_v2,
         )
     except ImportError as exc:
         raise ReleaseEvidenceError(
@@ -273,7 +292,7 @@ def revalidate_independent_dispositions(*, security: dict, lock: dict,
                        key_policy_path, ledger_path):
         require(owner_path.is_file() and not owner_path.is_symlink(),
                 "Missing or unsafe owner-managed disposition trust/lifecycle input")
-    fresh_result = verify(
+    fresh_result, owner_state = verify_with_owner_state(
         context=load_json(scan_dir / "context.json"),
         dispositions=dispositions,
         signatures=signatures,
@@ -295,7 +314,7 @@ def revalidate_independent_dispositions(*, security: dict, lock: dict,
             "Signed B review differs from independently reconstructed current disposition")
     # A *newer* genuine lifecycle ledger can supersede the one B signed;
     # revalidate it now rather than trusting B's old lifecycle SHA.
-    return signed_result, dispositions
+    return signed_result, dispositions, owner_state
 
 
 def stage_independent_dispositions(*, review_dir: Path, output: Path,
@@ -405,14 +424,22 @@ def assemble_bundle(*, source: str, r3_id: int, r4_id: int,
                     integration_path: Path, acceptance_dir: Path,
                     issue_path: Path, comments_path: Path, alerts_dir: Path,
                     compose_path: Path, policy_path: Path,
-                    output: Path) -> dict:
-    """Create files only after validating genuine independent input subjects."""
+                    output: Path, owner_state_output: Path | None = None) -> dict:
+    """Create files only after validating genuine independent input subjects.
+
+    ``owner_state_output`` receives the verified owner lifecycle state for the
+    final pre-attestation gate. It must be outside the bundle so the signed
+    R4 envelope and file map are unchanged.
+    """
     require(type(source) is str and bool(SHA.fullmatch(source)) and
             all(type(i) is int and i > 0 for i in
                 (r3_id, scan_id, review_id, r4_id, acceptance_id)),
             "Bad R3/A/B/C/R4/source or independent acceptance run identity")
     require(not output.exists() or not any(output.iterdir()),
             "Refusing to overwrite a release-ready bundle")
+    require(owner_state_output is None or
+            not owner_state_output.resolve().is_relative_to(output.resolve()),
+            "Owner lifecycle state must stay outside the release-ready bundle")
     security = read_json(security_dir / "security-contract.json")
     lock = read_json(security_dir / "release-lock.json")
     scanner = read_json(security_dir / "scanner.json")
@@ -427,7 +454,7 @@ def assemble_bundle(*, source: str, r3_id: int, r4_id: int,
     validate_contract(security, candidates, source, r3_id,
                       lock=lock, evidence_dir=security_dir / "reports")
     validate_scanner_policy(security, scanner, ledger)
-    signed_review_result, dispositions = revalidate_independent_dispositions(
+    signed_review_result, dispositions, owner_state = revalidate_with_owner_state(
         security=security, lock=lock, scanner=scanner, ledger=ledger,
         source=source, r3_id=r3_id, scan_id=scan_id, review_id=review_id,
         scan_actor=scan_actor, security_dir=security_dir, scan_dir=scan_dir,
@@ -544,6 +571,10 @@ def assemble_bundle(*, source: str, r3_id: int, r4_id: int,
     }
     (output / "release-ready.json").write_text(
         json.dumps(manifest, sort_keys=True, indent=2) + "\n")
+    if owner_state_output is not None:
+        owner_state_output.parent.mkdir(parents=True, exist_ok=True)
+        owner_state_output.write_text(
+            json.dumps(owner_state, sort_keys=True, separators=(",", ":")) + "\n")
     return manifest
 
 
@@ -564,6 +595,8 @@ def main() -> int:
                   "comments-path", "alerts-dir", "compose-path", "policy-path",
                   "output"):
         parser.add_argument("--" + field, type=Path, required=True)
+    parser.add_argument("--owner-state-output", type=Path,
+                        help="Verified owner lifecycle state for the final gate")
     args = parser.parse_args()
     try:
         assemble_bundle(
@@ -582,7 +615,7 @@ def main() -> int:
             acceptance_dir=args.acceptance_dir, issue_path=args.issue_path,
             comments_path=args.comments_path, alerts_dir=args.alerts_dir,
             compose_path=args.compose_path, policy_path=args.policy_path,
-            output=args.output)
+            output=args.output, owner_state_output=args.owner_state_output)
     except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
         parser.exit(1, f"R4 release-ready bundle REFUSED: {exc}\n")
     print("R4 immutable v1 release-ready bundle staged for R4 attestation (no publication)")

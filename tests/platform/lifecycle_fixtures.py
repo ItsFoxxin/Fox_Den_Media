@@ -30,6 +30,9 @@ def ledger_snapshot(chain: list[tuple[dict, str]]) -> dict:
             "ref": ref,
             "tag_object_sha": hashlib.sha1(ref.encode()).hexdigest(),  # noqa: S324 - synthetic object id
             "target_type": "tag",
+            "tag_target_type": "commit",
+            "tag_target_sha": hashlib.sha1(  # noqa: S324 - synthetic commit id
+                ("commit:" + ref).encode()).hexdigest(),
             "message": v.ledger_message(lifecycle, signature),
         })
     return {"schema_version": 1, "repository": v.REPOSITORY,

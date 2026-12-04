@@ -6,8 +6,8 @@ Each issued lifecycle is recorded by the owner signing process as an
 annotated tag ``refs/tags/lifecycle/v2/<9-digit sequence>`` whose message is
 the canonical lifecycle and its detached owner signature. A tag ruleset that
 restricts creation to the owner and forbids update/deletion is a required
-owner configuration (see docs/release-publication-r5.md); this module cannot
-verify it.
+owner configuration (see docs/security/owner-lifecycle-v2.md); this module
+cannot verify it.
 
 This module only collects a complete snapshot over GitHub's REST API using
 the job's read-only token. All cryptographic, continuity and freshness checks
@@ -30,7 +30,8 @@ REPOSITORY = "ItsFoxxin/Fox_Den_Media"
 REF_PREFIX = "refs/tags/lifecycle/v2/"
 REF = re.compile(r"refs/tags/lifecycle/v2/([0-9]{9})\Z")
 OBJECT_SHA = re.compile(r"[0-9a-f]{40}\Z")
-MAX_ENTRIES = 5000
+MAX_ENTRIES = 400
+MAINTENANCE_THRESHOLD = 200
 
 
 class LedgerError(ValueError):
@@ -45,8 +46,9 @@ def require(condition: bool, reason: str) -> None:
 Api = Callable[..., object]
 
 
-def github_api(path: str, *, missing_ok: bool = False) -> object:
-    token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
+def github_api(path: str, *, missing_ok: bool = False,
+               token: str | None = None) -> object:
+    token = token or os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
     require(bool(token), "Missing GitHub API token for lifecycle ledger")
     request = urllib.request.Request(
         "https://api.github.com/" + path.lstrip("/"),
@@ -93,16 +95,23 @@ def fetch_ledger(repository: str, api: Api = github_api) -> dict:
         sha = target.get("sha")
         require(type(sha) is str and OBJECT_SHA.fullmatch(sha) is not None,
                 "Malformed lifecycle ledger object")
-        message = None
+        message = tag_target_type = tag_target_sha = None
         if target_type == "tag":
             tag = api(base + "tags/" + sha)
             require(type(tag) is dict and tag.get("sha") == sha and
                     tag.get("tag") == item["ref"][len("refs/tags/"):] and
-                    type(tag.get("message")) is str,
+                    type(tag.get("message")) is str and
+                    type(tag.get("object")) is dict,
                     "Lifecycle ledger tag object does not match its reference")
             message = tag["message"]
+            # Nested target metadata is passed through unmodified; the
+            # verifier enforces the commit-target contract.
+            tag_target_type = tag["object"].get("type")
+            tag_target_sha = tag["object"].get("sha")
         entries.append({"ref": item["ref"], "tag_object_sha": sha,
-                        "target_type": target_type, "message": message})
+                        "target_type": target_type,
+                        "tag_target_type": tag_target_type,
+                        "tag_target_sha": tag_target_sha, "message": message})
     # Completeness: the listing must be contiguous (checked by the verifier)
     # and the next sequence must be provably absent right now.
     last = max(by_sequence)
@@ -132,8 +141,13 @@ def main() -> int:
     args.output.write_text(json.dumps(snapshot, sort_keys=True,
                                       separators=(",", ":")) + "\n",
                            encoding="utf-8")
-    print("lifecycle ledger snapshot: " + str(len(snapshot["entries"])) +
-          " records")
+    count = len(snapshot["entries"])
+    print("lifecycle ledger snapshot: " + str(count) + " records")
+    if count >= MAINTENANCE_THRESHOLD:
+        print("::warning::Lifecycle ledger has " + str(count) + " records; "
+              "maintenance threshold " + str(MAINTENANCE_THRESHOLD) + " reached "
+              "(hard limit " + str(MAX_ENTRIES) + "). Escalate to the owner for "
+              "a reviewed ledger scaling plan.")
     return 0
 
 
