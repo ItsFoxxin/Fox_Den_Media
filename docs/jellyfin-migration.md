@@ -70,7 +70,7 @@ The migration tool cannot infer human validation. Copy the schema-2
 record with timestamped, checksummed evidence for the exact release commit:
 
 ```bash
-python scripts/migration.py readiness --env production.env --mode jellyfin \
+python -B scripts/migration.py readiness --env production.env --mode jellyfin \
   --source-version EXACT_APPROVED_VERSION --source-commit EXACT_APPROVED_SHA --require-exact-source \
   --evidence migration-evidence.json --output readiness.json \
   --human-output readiness.md

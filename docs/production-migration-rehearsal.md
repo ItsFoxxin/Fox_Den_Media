@@ -24,11 +24,11 @@ On the Docker host, copy the code and a private environment file but do not star
 or stop anything:
 
 ```bash
-python scripts/migration.py host-inventory \
+python -B scripts/migration.py host-inventory \
   --env production.env \
   --expected-mode full-managed \
   --output private-reports/host-inventory.json
-python scripts/migration.py hardware-inventory \
+python -B scripts/migration.py hardware-inventory \
   --output private-reports/n100-hardware.json
 ```
 
@@ -58,21 +58,21 @@ Music web/worker, Movies/TV and Jellyfin before copying their state. Stop
 qBittorrent before copying its appdata/BT_backup, and stop Gluetun only after
 qBittorrent. Confirm no second container uses the same writable path.
 
-First review the plan:
+First review the plan. Run every command below from the same clean dedicated checkout with `python -B` (no bytecode), as `--require-exact-source` rejects a tree that has gained `__pycache__` (see [recovery](recovery.md#recovery-metadata-source-identity)):
 
 ```bash
-python scripts/migration.py backup --env production.env --destination /backup/foxden
+python -B scripts/migration.py backup --env production.env --destination /backup/foxden
 ```
 
 Only after writer shutdown is independently confirmed:
 
 ```bash
-python scripts/migration.py backup \
+python -B scripts/migration.py backup \
   --env production.env \
   --destination /backup/foxden \
   --source-commit EXACT_APPROVED_SHA --require-exact-source \
   --writers-stopped --execute
-python scripts/migration.py verify /backup/foxden/foxden-state-TIMESTAMP.tar.gz
+python -B scripts/migration.py verify /backup/foxden/foxden-state-TIMESTAMP.tar.gz
 ```
 
 The small-state archive covers Fox Den secrets, Portal, Music, Movies/TV,
@@ -86,12 +86,12 @@ terabytes through this archive. Preserve internal container media paths.
 Use copied state on a different empty root:
 
 ```bash
-python scripts/migration.py restore-rehearsal \
+python -B scripts/migration.py restore-rehearsal \
   /backup/foxden/foxden-state-TIMESTAMP.tar.gz \
   --destination /rehearsal/restore \
   --report /rehearsal/reports/restore.json --execute
 
-python scripts/migration.py prepare-rehearsal \
+python -B scripts/migration.py prepare-rehearsal \
   /backup/foxden/foxden-state-TIMESTAMP.tar.gz \
   --env production.env \
   --destination /rehearsal/stack \
@@ -134,7 +134,7 @@ timestamp, environment, exact version/commit, artifact identifier, result,
 checksums, approval state and failure details. Generate both reports:
 
 ```bash
-python scripts/migration.py readiness \
+python -B scripts/migration.py readiness \
   --env production.env --mode full-managed \
   --source-version EXACT_APPROVED_VERSION --source-commit EXACT_APPROVED_SHA --require-exact-source \
   --evidence migration-evidence.json \
@@ -151,7 +151,7 @@ human approval produce `BLOCKED`.
 Restore the immutable pre-migration archive to another empty root:
 
 ```bash
-python scripts/migration.py rollback-rehearsal \
+python -B scripts/migration.py rollback-rehearsal \
   /backup/foxden/foxden-state-TIMESTAMP.tar.gz \
   --destination /rehearsal/rollback \
   --report /rehearsal/reports/rollback.json --execute

@@ -22,7 +22,7 @@ copy production databases. Record secret names and locations, never secret value
 Run the sanitized collector only after reviewing its output destination:
 
 ```bash
-python scripts/migration.py host-inventory \
+python -B scripts/migration.py host-inventory \
   --env production-paths.env \
   --expected-mode full-managed \
   --output private-reports/nas-host-inventory.json
