@@ -4,12 +4,12 @@
 
 ### Fixed
 
-- Fixes #102: Restore the shared CI FFmpeg/FFprobe installer using a versioned, checksum-verified release asset retained beyond short-lived autobuilds.
+- Fixes #102: Restore the shared CI FFmpeg/FFprobe installer using Ubuntu's signed, versioned and checksum-verified package instead of short-lived autobuilds.
 
 ### Validation and rollback
 
-- Verify the archive hash and both binary versions before adding the fresh install directory to CI PATH; reject missing, corrupted or unexpected files without a system-binary fallback.
-- Validate synthetic installer failure cases, real audio, Portal/Media and downstream container CI at the draft PR head.
+- Verify the package hash, both binary versions and required codecs; reject missing, corrupted or unexpected packages without a system-binary fallback.
+- Validate synthetic installer failure cases, real audio, Portal/Media and downstream container CI at the corrected draft PR head.
 - Roll back through a separately reviewed source revision; no application runtime image, NAS state or production service is changed by this CI tooling patch.
 
 ## 0.9.9 - 2026-11-11

@@ -46,32 +46,41 @@ Do not commit generated reports, temporary secrets, real environment files or pr
 
 ## CI FFmpeg test binaries
 
-`scripts/ci_install_ffmpeg.sh` installs both test binaries from the versioned
-`publicala/ffmpeg-static` v7.0.2 Linux amd64 release asset. That repository
-states it mirrors John Van Sickle's GPL static build unchanged, checked against
-the original publisher's MD5. GitHub's asset 439590537 independently records
-SHA-256 `abda8d77ce8309141f83ab8edf0596834087c52467f6badf376a6a2a4c87cf67`;
-the installer pins the same digest and verifies downloaded bytes before
-extracting only `ffmpeg` and `ffprobe`. This binary is used in disposable CI
-tests only and is not a production image dependency. The mirror describes its
-release assets as immutable, but third-party GitHub retention and availability
-are not guaranteed. The mirror's upstream provenance statement has not been
-independently reproduced from the original publisher in this environment.
+`scripts/ci_install_ffmpeg.sh` installs the Ubuntu Noble `ffmpeg`
+`7:6.1.1-3ubuntu5` package on the Linux amd64 CI runner. Ubuntu's signed
+`noble/universe` repository index records the package as
+`pool/universe/f/ffmpeg/ffmpeg_6.1.1-3ubuntu5_amd64.deb` (1,878,920 bytes)
+with SHA-256 `1a23baace5f2688a47e28119aedae6993cd638e6279a7227dfc52d9a337a1c17`.
+Apt verifies signed repository metadata and dependency hashes; the installer
+also verifies the downloaded `.deb` against that pinned SHA-256 before invoking
+APT to install it. It verifies the package version, ownership of both binaries,
+reported FFmpeg/FFprobe versions, and the MPEG-4, AAC and FLAC encoders. This
+is disposable CI test tooling only, not a production runtime package.
 
-To update, choose a versioned release with both binaries and known distribution
-terms. Verify its publisher and original source, obtain its SHA-256 from a
-publisher or registry record independently of the local downloaded file,
-check the asset's platform and codecs, then update the URL, digest and expected
-version together. Run `tests/platform/test_ci_install_ffmpeg.py`, a clean
-installer run, real-audio tests and full CI. Never calculate a checksum from an
-untrusted download and treat that alone as publisher authentication.
+The previous third-party `publicala/ffmpeg-static` mirror remains an historical
+candidate. Direct retrieval of John Van Sickle's original archive and MD5
+returned HTTP 403 on 2026-12-04, so the mirror's byte equivalence to that
+publisher could not be independently established. The Ubuntu package avoids
+that unresolved mirror provenance claim and does not extract an arbitrary
+tar archive. Its GNU GPL version and Ubuntu package distribution terms remain
+those of the Ubuntu archive; no binary is republished by this project.
 
-If the asset disappears or the hash, archive structure or binary version
-changes, installation fails before PATH is updated. Recover by selecting and
-reviewing another durable versioned distribution in a separate change; do not
-fall back to system FFmpeg or a mutable latest build. The archive is pinned,
-but CI still depends on GitHub asset availability and its static build's
-external provenance assertion.
+To update, choose a versioned Ubuntu package for the supported runner release.
+Check the signed Ubuntu Packages index, exact package path, size and SHA-256,
+then update version, filename, hash and version assertions together. Run the
+installer regression suite, a clean Ubuntu runner install, real-audio tests and
+full CI. APT dependencies are selected from the runner's signed repositories
+at install time, so their exact versions can change; record them if an exact
+dependency inventory is needed. This is less reproducible than a full package
+lock, but package provenance is authenticated by Ubuntu's APT metadata.
+
+If the versioned package disappears, its hash changes, a binary is missing or
+a required codec is unavailable, installation fails. Recover by reviewing a
+new package version and its signed index; never fall back to whatever FFmpeg
+is preinstalled. Ubuntu Noble's repository is maintained for its supported
+life, but permanent retention of a specific historical package is not
+guaranteed. The 0.9.10 Compose image defaults in this draft reference images
+that have not been published; they do not authorize image publication or use.
 
 ## Version and release process
 
