@@ -21,6 +21,7 @@ import subprocess
 import sys
 import tempfile
 import stat
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -1209,6 +1210,28 @@ def sha256_bytes(data: bytes) -> str:
     return "sha256:" + hashlib.sha256(data).hexdigest()
 
 
+def release_body(root: Path) -> str:
+    """The one defined representation of the approved release notes.
+
+    The exact UTF-8 text of ``release-notes.md`` with trailing newlines
+    removed. Carriage returns and NUL are refused rather than normalized, and
+    the body is compared for exact equality everywhere (identity, draft
+    creation, classification, recovery and final verification). GitHub's
+    handling of whitespace in a release body is not documented as normalizing,
+    so any remote difference is a conflict, never silently accepted.
+    """
+    raw = safe_file(root, "release-notes.md").read_bytes()
+    require(b"\r" not in raw and b"\x00" not in raw,
+            "Release notes contain carriage returns or NUL bytes")
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ReleaseBlocked("Release notes are not valid UTF-8") from exc
+    body = text.rstrip("\n")
+    require(bool(body.strip()), "Release notes are empty")
+    return body
+
+
 def content_identity(summary: dict, root: Path, source_sha: str,
                      r4_id: int) -> tuple[dict, str]:
     """Stable release-content document and canonical digest (no run data)."""
@@ -1221,8 +1244,7 @@ def content_identity(summary: dict, root: Path, source_sha: str,
         "r4_evidence_sha256": sha256_bytes(
             safe_file(root, "release-ready.json").read_bytes()),
         "asset_manifest_sha256": "sha256:" + assets["assets.sha256"],
-        "release_notes_sha256": sha256_bytes(
-            safe_file(root, "release-notes.md").read_bytes()),
+        "release_notes_sha256": sha256_bytes(release_body(root).encode("utf-8")),
     }
     return document, canonical_hash(document)
 
@@ -1266,7 +1288,8 @@ def parse_directive(body: str) -> dict:
 def validate_authorization_v2(comments: list, *, owner: str, run_id: int,
                               attempt: int, intent_digest: str, lifecycle: dict,
                               preflight_completed_at: str,
-                              now: dt.datetime) -> dict:
+                              now: dt.datetime,
+                              observed: dict | None = None) -> dict:
     """Newest applicable owner directive must be a valid run-bound approval.
 
     Only owner-authored comments carrying the v2 marker take part; anything
@@ -1279,6 +1302,7 @@ def validate_authorization_v2(comments: list, *, owner: str, run_id: int,
     require(isinstance(comments, list), "Approval comments unavailable")
     applicable = []
     seen_ids = set()
+    current: dict = {}
     for comment in comments:
         require(isinstance(comment, dict), "Malformed approval comment")
         body = comment.get("body")
@@ -1301,6 +1325,14 @@ def validate_authorization_v2(comments: list, *, owner: str, run_id: int,
         require(comment.get("updated_at") == comment.get("created_at"),
                 "Publication directive was edited after creation")
         applicable.append((created, ident, directive))
+        current[ident] = (comment["created_at"], sha256_bytes(body.encode("utf-8")))
+    if observed is not None:
+        # Anything this attempt has already seen must still be there, unchanged:
+        # deleting an observed revocation can never silently restore an approval.
+        for ident, signature in observed.items():
+            require(current.get(ident) == signature,
+                    "A previously observed owner directive was deleted or changed")
+        observed.update(current)
     require(bool(applicable), "No run-bound owner publication approval for this run")
     created, _, newest = max(applicable, key=lambda item: (item[0], item[1]))
     require(newest["kind"] == "approve",
@@ -1319,20 +1351,48 @@ def validate_authorization_v2(comments: list, *, owner: str, run_id: int,
     return newest
 
 
-def expected_release(content_digest: str, source_sha: str, root: Path) -> dict:
+TAGGER_NAME = "github-actions[bot]"
+TAGGER_EMAIL = "41898282+github-actions[bot]@users.noreply.github.com"
+
+
+def annotated_tag_sha(expected: dict) -> str:
+    """Git object id of the exact annotated tag this run asks GitHub to create.
+
+    Used only as a read-only probe after a lost response; the fixed tagger
+    time makes it deterministic. If GitHub serializes differently the probe
+    simply finds nothing and the run stops without repeating the write.
+    """
+    raw = ("object " + expected["source_sha"] + "\ntype commit\ntag " + TAG +
+           "\ntagger " + TAGGER_NAME + " <" + TAGGER_EMAIL + "> " +
+           str(expected["tagger_epoch"]) + " +0000\n\n" +
+           expected["tag_message"] + "\n").encode("utf-8")
+    return hashlib.sha1(b"tag " + str(len(raw)).encode() + b"\0" + raw,
+                        usedforsecurity=False).hexdigest()  # git object id
+
+
+def validate_tag_object(tag: object, expected: dict, sha: object) -> None:
+    """The returned annotated tag object must be exactly the approved one."""
+    target = tag.get("object") if isinstance(tag, dict) else None
+    require(valid_sha(sha) and isinstance(tag, dict) and isinstance(target, dict)
+            and tag.get("sha") == sha and tag.get("tag") == TAG
+            and target.get("type") == "commit"
+            and target.get("sha") == expected["source_sha"]
+            and str(tag.get("message", "")).rstrip("\n") == expected["tag_message"],
+            "Annotated tag object differs from the approved publication identity")
+
+
+def expected_release(content_digest: str, source_sha: str, root: Path,
+                     tagger_epoch: int | None = None) -> dict:
     return {
         "source_sha": source_sha, "content_digest": content_digest,
+        "tagger_epoch": int(time.time()) if tagger_epoch is None else tagger_epoch,
         "tag_message": ("Fox Den Media " + TAG +
                         " - separately approved immutable release\n\n"
                         "foxden-release-content: " + content_digest),
         "title": RELEASE_TITLE,
-        "notes": safe_file(root, "release-notes.md").read_text(encoding="utf-8"),
+        "notes": release_body(root),
         "assets": expected_assets(root),
     }
-
-
-def _norm(text: object) -> str:
-    return str(text).replace("\r\n", "\n").strip()
 
 
 def classify_remote_state(snapshot: dict, expected: dict) -> dict:
@@ -1376,7 +1436,7 @@ def classify_remote_state(snapshot: dict, expected: dict) -> dict:
     if not (isinstance(release, dict) and release.get("tag_name") == TAG
             and release.get("name") == expected["title"]
             and release.get("prerelease") is False
-            and _norm(release.get("body")) == _norm(expected["notes"])):
+            and release.get("body") == expected["notes"]):
         return result(CONFLICT, "Release metadata or notes differ from the approved content")
     assets = release.get("assets")
     if not isinstance(assets, list):
@@ -1411,47 +1471,123 @@ def _progress(state: dict) -> tuple[int, int]:
     return STATE_RANK[state["state"]], state["present"]
 
 
+def _fingerprint(snapshot: dict, release_id: object) -> str | None:
+    """Identity of the exact release (and its assets) an action targets."""
+    for release in snapshot.get("releases", []):
+        if isinstance(release, dict) and release.get("id") == release_id:
+            return canonical_hash({
+                "id": release_id, "draft": release.get("draft"),
+                "name": release.get("name"), "body": release.get("body"),
+                "assets": sorted((str(a.get("id")), str(a.get("name")),
+                                  str(a.get("digest")), str(a.get("state")))
+                                 for a in release.get("assets") or []
+                                 if isinstance(a, dict))})
+    return None
+
+
+def select_action(state: dict, snapshot: dict, tag_object: str | None,
+                  tag_attempted: bool) -> dict:
+    """The single next write for an observed state, and what identifies it."""
+    name = state["state"]
+    if name == ABSENT:
+        require(not (tag_attempted and tag_object is None),
+                "Annotated tag object outcome is unknown; not repeating the write")
+        if tag_object is None:
+            return {"step": "create annotated tag object", "key": ("tag-object",)}
+        return {"step": "create annotated tag reference",
+                "key": ("tag-ref", tag_object)}
+    if name == TAG_ONLY:
+        return {"step": "create draft release", "key": ("draft",)}
+    fingerprint = _fingerprint(snapshot, state["release_id"])
+    if name == DRAFT_PARTIAL:
+        asset = state["missing"][0]
+        return {"step": "upload asset " + asset,
+                "key": ("upload", state["release_id"], asset, fingerprint)}
+    return {"step": "publish draft release",
+            "key": ("publish", state["release_id"], fingerprint)}
+
+
+def _observe(remote, expected: dict) -> tuple[dict, dict]:
+    snapshot = remote.snapshot()
+    return snapshot, classify_remote_state(snapshot, expected)
+
+
 def reconcile_publication(*, expected: dict, remote, authorize,
                           assets_dir: Path) -> list[str]:
-    """Drive remote state forward one authorized mutation at a time.
+    """Drive remote state forward, one independently authorized write at a time.
 
-    ``authorize(step)`` runs immediately before every write and raises to
-    stop. After every write, successful or not, the authoritative remote
-    state is re-read and re-classified; a write that did not visibly advance
-    the state is never repeated.
+    Every actual GitHub write (tag object, tag reference, draft, each asset,
+    publish) follows the same sequence: select from the observed state;
+    ``authorize(step)`` (slow, re-verifies everything); **re-observe** and
+    require the very same action and target; write; re-read and re-classify.
+    A write that did not visibly advance the state is never repeated. Orphaned
+    tag objects are left in place; nothing is deleted or force-moved. The
+    interval between the final re-observation and the write cannot be made
+    atomic over the REST API.
     """
     writes: list[str] = []
-    state = classify_remote_state(remote.snapshot(), expected)
-    for _ in range(len(expected["assets"]) + 8):
-        name = state["state"]
-        if name == PUBLISHED:
+    tag_object = None
+    tag_attempted = False
+    snapshot, state = _observe(remote, expected)
+    for _ in range(len(expected["assets"]) + 10):
+        if state["state"] == PUBLISHED:
             return writes
-        require(name != CONFLICT,
+        require(state["state"] != CONFLICT,
                 "Remote release state conflict; no mutation performed: " +
                 state["reason"])
-        if name == ABSENT:
-            step, action = "create annotated tag", lambda: remote.create_tag(expected)
-        elif name == TAG_ONLY:
-            step, action = "create draft release", lambda: remote.create_draft(expected)
-        elif name == DRAFT_PARTIAL:
-            asset = state["missing"][0]
+        action = select_action(state, snapshot, tag_object, tag_attempted)
+        step = action["step"]
+        authorize(step)
+        snapshot, state = _observe(remote, expected)   # freshest read before the write
+        require(state["state"] != CONFLICT,
+                "Remote release state conflict before '" + step + "': " +
+                state["reason"])
+        require(state["state"] != PUBLISHED and
+                select_action(state, snapshot, tag_object, tag_attempted)["key"]
+                == action["key"],
+                "Remote state changed while authorizing; '" + step +
+                "' is no longer applicable")
+        before = _progress(state)
+        failure = None
+        if action["key"][0] == "tag-object":
+            tag_attempted = True
+            try:
+                tag_object = remote.create_tag_object(expected)
+            except (ReleaseBlocked, OSError) as exc:
+                failure = exc
+                probe = annotated_tag_sha(expected)
+                if remote.read_tag_object(probe) is None:
+                    raise ReleaseBlocked(
+                        "'" + step + "' had no observable effect (" + str(exc) +
+                        "); not repeating the write") from exc
+                tag_object = probe
+            writes.append(step)
+            validate_tag_object(remote.read_tag_object(tag_object), expected, tag_object)
+            snapshot, state = _observe(remote, expected)
+            continue
+        if action["key"][0] == "tag-ref":
+            validate_tag_object(remote.read_tag_object(tag_object), expected, tag_object)
+            action_call = lambda: remote.create_tag_ref(tag_object)
+        elif action["key"][0] == "draft":
+            action_call = lambda: remote.create_draft(expected)
+        elif action["key"][0] == "upload":
+            asset = action["key"][2]
             path = assets_dir / asset
             require(path.is_file() and not path.is_symlink()
                     and hash_file(path) == expected["assets"][asset],
                     "Local release asset differs from approved content: " + asset)
-            step = "upload asset " + asset
-            action = lambda: remote.upload_asset(state["release_id"], asset, path)
+            action_call = lambda: remote.upload_asset(action["key"][1], asset, path)
         else:
-            step, action = "publish draft release", lambda: remote.publish(state["release_id"])
-        authorize(step)
-        before = _progress(state)
-        failure = None
+            action_call = lambda: remote.publish(action["key"][1])
         try:
-            action()
+            action_call()
         except (ReleaseBlocked, OSError) as exc:
             failure = exc
         writes.append(step)
-        state = classify_remote_state(remote.snapshot(), expected)
+        if action["key"][0] == "tag-ref":
+            tag_object = None
+            tag_attempted = False
+        snapshot, state = _observe(remote, expected)
         require(state["state"] != CONFLICT,
                 "Remote release state conflict after '" + step + "': " + state["reason"])
         require(_progress(state) > before,
@@ -1509,16 +1645,27 @@ class GitHubRemote:
                 releases.append(item)
         return {"tag_ref": ref, "tag": tag, "releases": releases}
 
-    def create_tag(self, expected: dict) -> None:
-        stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    def create_tag_object(self, expected: dict) -> str:
+        stamp = dt.datetime.fromtimestamp(
+            expected["tagger_epoch"], dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         created = api_write("POST", API_ROOT + self.base + "git/tags", body={
-            "tag": TAG, "message": expected["tag_message"],
+            "tag": TAG, "message": expected["tag_message"] + "\n",
             "object": expected["source_sha"], "type": "commit",
-            "tagger": {"name": "github-actions[bot]", "date": stamp,
-                       "email": "41898282+github-actions[bot]@users.noreply.github.com"}})
+            "tagger": {"name": TAGGER_NAME, "email": TAGGER_EMAIL, "date": stamp}})
         require(valid_sha(created.get("sha")), "Malformed annotated tag response")
+        return created["sha"]
+
+    def read_tag_object(self, sha: str) -> dict | None:
+        require(valid_sha(sha), "Malformed annotated tag object id")
+        found = api(self.base + "git/tags/" + sha, missing_ok=True)
+        require(found is None or isinstance(found, dict),
+                "Malformed annotated tag object")
+        return found
+
+    def create_tag_ref(self, sha: str) -> None:
+        require(valid_sha(sha), "Malformed annotated tag object id")
         api_write("POST", API_ROOT + self.base + "git/refs",
-                  body={"ref": "refs/tags/" + TAG, "sha": created["sha"]})
+                  body={"ref": "refs/tags/" + TAG, "sha": sha})
 
     def create_draft(self, expected: dict) -> None:
         api_write("POST", API_ROOT + self.base + "releases", body={
@@ -1537,15 +1684,28 @@ class GitHubRemote:
                   body={"draft": False, "prerelease": False})
 
 
-# --- environment self-verification (before any write) ---------------------
+# --- protection self-verification (before, and at, every write) -----------
+#
+# Mandatory (fail closed): required reviewers present; deployment restricted
+# to the single branch policy ``main``; an active ``refs/tags/v*`` ruleset
+# with no exclusions, no bypass actors, restricting update and deletion;
+# immutable releases enabled. Advisory (warnings, owner policy choice, never
+# blocking so the sole-owner approval model stays possible):
+# ``prevent_self_review`` and ``can_admins_bypass`` on the environment, and a
+# reviewer list that does not include the repository owner.
 
-def validate_publication_environment(env: object, policies: object) -> None:
+def validate_publication_environment(env: object, policies: object) -> list[str]:
     require(isinstance(env, dict) and env.get("name") == PUBLICATION_ENVIRONMENT,
             "Publication environment is unavailable")
     rules = [r for r in env.get("protection_rules") or []
              if isinstance(r, dict) and r.get("type") == "required_reviewers"]
-    require(any(isinstance(r.get("reviewers"), list) and r["reviewers"]
-                for r in rules), "Publication environment has no required reviewers")
+    reviewers = [item for r in rules if isinstance(r.get("reviewers"), list)
+                 for item in r["reviewers"]]
+    require(bool(reviewers) and all(
+        isinstance(item, dict) and item.get("type") in ("User", "Team")
+        and isinstance(item.get("reviewer"), dict)
+        and type(item["reviewer"].get("id")) is int for item in reviewers),
+        "Publication environment has no identifiable required reviewers")
     branch_policy = env.get("deployment_branch_policy")
     require(isinstance(branch_policy, dict)
             and branch_policy.get("custom_branch_policies") is True
@@ -1557,6 +1717,19 @@ def validate_publication_environment(env: object, policies: object) -> None:
             and listed[0].get("type", "branch") == "branch"
             and policies.get("total_count") == 1,
             "Publication environment is not restricted to main only")
+    warnings = []
+    if not any(r.get("prevent_self_review") for r in rules):
+        warnings.append("prevent_self_review is off (required for the sole-owner "
+                        "approval model; owner policy choice)")
+    if env.get("can_admins_bypass") is not False:
+        warnings.append("administrators can bypass environment protection "
+                        "(owner policy choice; not enforced here)")
+    owner = REPOSITORY.split("/")[0].casefold()
+    if not any(item.get("type") == "User" and
+               str(item["reviewer"].get("login", "")).casefold() == owner
+               for item in reviewers):
+        warnings.append("the repository owner is not a required reviewer")
+    return warnings
 
 
 def validate_tag_ruleset(rulesets: object) -> None:
@@ -1568,13 +1741,17 @@ def validate_tag_ruleset(rulesets: object) -> None:
         ref_name = (ruleset.get("conditions") or {}).get("ref_name") or {}
         types = {r.get("type") for r in ruleset.get("rules") or []
                  if isinstance(r, dict)}
-        if ("refs/tags/v*" in (ref_name.get("include") or [])
-                and not ref_name.get("exclude")
+        include = ref_name.get("include") or []
+        if (("refs/tags/v*" in include or "~ALL" in include)
+                and ref_name.get("exclude") == []
                 and ruleset.get("bypass_actors") == []
+                and ruleset.get("current_user_can_bypass", "never") == "never"
                 and {"deletion", "update"} <= types):
             return
     raise ReleaseBlocked("No active release tag ruleset restricts update and "
-                         "deletion of refs/tags/v* without bypass")
+                         "deletion of refs/tags/v* without exclusion or bypass "
+                         "(bypass actors are visible only to tokens with write "
+                         "access to the ruleset)")
 
 
 def validate_immutable_releases(doc: object) -> None:
@@ -1582,35 +1759,66 @@ def validate_immutable_releases(doc: object) -> None:
             "Immutable releases are not enabled")
 
 
-def verify_environment() -> None:
+def verify_environment() -> list[str]:
+    """Live protection check; never cached, repeated before every write."""
     base = "repos/" + REPOSITORY + "/"
     env_path = base + "environments/" + PUBLICATION_ENVIRONMENT
-    validate_publication_environment(
+    warnings = validate_publication_environment(
         api(env_path), api(env_path + "/deployment-branch-policies"))
-    listing = api(base + "rulesets?targets=tag&per_page=100")
-    require(isinstance(listing, list) and len(listing) < 100,
-            "Release tag rulesets are unavailable or incomplete")
-    detailed = [api(base + "rulesets/" + str(item["id"]))
-                for item in listing if isinstance(item, dict)
-                and type(item.get("id")) is int]
+    detailed = []
+    for item in pages(base + "rulesets?targets=tag&includes_parents=true"):
+        require(isinstance(item, dict) and type(item.get("id")) is int
+                and item.get("source_type") in ("Repository", "Organization"),
+                "Release tag ruleset listing is malformed")
+        if item["source_type"] == "Organization":
+            require(isinstance(item.get("source"), str) and item["source"],
+                    "Inherited ruleset source is unavailable")
+            path = "orgs/" + item["source"] + "/rulesets/" + str(item["id"])
+        else:
+            path = base + "rulesets/" + str(item["id"])
+        detailed.append(api(path))
     validate_tag_ruleset(detailed)
     validate_immutable_releases(api(base + "immutable-releases"))
+    return warnings
+
+
+RATE_FLOOR = 150
+
+
+def check_rate_budget() -> None:
+    """Stop before a write when too little API budget remains to finish safely.
+
+    ``/rate_limit`` does not itself consume the rate limit. A partial,
+    non-conflicting publication simply resumes under a new approval later.
+    """
+    data = api("rate_limit")
+    core = (data.get("resources") or {}).get("core") if isinstance(data, dict) else None
+    require(isinstance(core, dict) and type(core.get("remaining")) is int,
+            "GitHub API rate budget is unavailable")
+    require(core["remaining"] >= RATE_FLOOR,
+            "GitHub API budget too low to continue safely (" +
+            str(core["remaining"]) + " remaining); resume in a new attempt")
 
 
 # --- authorization before every mutation ------------------------------------
 
 class AuthorizationContext:
-    """Everything needed to re-authorize one run before each mutation.
+    """Everything needed to re-authorize one run before each actual write.
 
-    ``recheck()`` must re-verify, from live sources, the F-04 lifecycle, the
-    protected-source state and the release evidence, and return
-    ``{"lifecycle": {...}, "content": {...}}``. The authorization intent is
-    then recomputed from those fresh values, so any change makes the owner's
-    approved intent stop matching.
+    ``recheck(critical)`` must re-verify, from live sources, the F-04
+    lifecycle, the protected-source state and the release evidence, and
+    return ``{"lifecycle": {...}, "content": {...}}``. The authorization
+    intent is then recomputed from those fresh values.
+
+    Revocation is sticky within an attempt: once any authorization check
+    fails, every later call fails without re-reading, and a directive that
+    was observed once may never disappear or change. A new attempt always
+    needs a new explicit owner approval.
     """
 
     def __init__(self, *, owner, run_id, attempt, approval_issue,
-                 preflight_completed_at, fetch_comments, recheck, now=None):
+                 preflight_completed_at, fetch_comments, recheck, now=None,
+                 rate_check=None):
         self.owner = owner
         self.run_id, self.attempt = run_id, attempt
         self.approval_issue = approval_issue
@@ -1618,26 +1826,41 @@ class AuthorizationContext:
         self.fetch_comments = fetch_comments
         self.recheck = recheck
         self.now = now or (lambda: dt.datetime.now(dt.timezone.utc))
+        self.rate_check = rate_check or (lambda: None)
+        self.failed: str | None = None
+        self.observed: dict = {}
 
 
-def authorize_mutation(ctx: AuthorizationContext, step: str) -> dict:
-    fresh = ctx.recheck()
-    content = fresh["content"]
-    _, intent = authorization_intent(
-        content, canonical_hash(content), fresh["lifecycle"], ctx.run_id,
-        ctx.attempt, ctx.approval_issue)
-    return validate_authorization_v2(
-        ctx.fetch_comments(), owner=ctx.owner, run_id=ctx.run_id,
-        attempt=ctx.attempt, intent_digest=intent, lifecycle=fresh["lifecycle"],
-        preflight_completed_at=ctx.preflight_completed_at, now=ctx.now())
+def authorize_mutation(ctx: AuthorizationContext, step: str,
+                       verify_protections=lambda: None) -> dict:
+    """Authorize exactly one GitHub write; raises to stop publication."""
+    require(ctx.failed is None, "Authorization already failed in this attempt (" +
+            str(ctx.failed) + "); a new attempt and a new approval are required")
+    critical = not step.startswith("upload asset ")
+    try:
+        ctx.rate_check()
+        verify_protections()
+        fresh = ctx.recheck(critical)
+        content = fresh["content"]
+        _, intent = authorization_intent(
+            content, canonical_hash(content), fresh["lifecycle"], ctx.run_id,
+            ctx.attempt, ctx.approval_issue)
+        return validate_authorization_v2(
+            ctx.fetch_comments(), owner=ctx.owner, run_id=ctx.run_id,
+            attempt=ctx.attempt, intent_digest=intent, lifecycle=fresh["lifecycle"],
+            preflight_completed_at=ctx.preflight_completed_at, now=ctx.now(),
+            observed=ctx.observed)
+    except ReleaseBlocked as exc:
+        ctx.failed = str(exc)
+        raise
 
 
 def run_publication(*, expected: dict, remote, ctx: AuthorizationContext,
                     verify_env, assets_dir: Path) -> list[str]:
-    verify_env()  # structurally precedes every write
+    verify_env()  # fail fast; repeated, uncached, before every single write
     return reconcile_publication(
         expected=expected, remote=remote,
-        authorize=lambda step: authorize_mutation(ctx, step),
+        authorize=lambda step: authorize_mutation(ctx, step, verify_env),
         assets_dir=assets_dir)
 
 
@@ -1702,7 +1925,7 @@ def make_recheck(args, material: dict, authorized: dict):
     require(bool(token), "Missing protected, read-only latest owner-state credential")
     delivery_api = functools.partial(api, token=token)
 
-    def recheck() -> dict:
+    def recheck(critical: bool = True) -> dict:
         state = material["state"]
         try:
             fresh_state = gate.final_gate(
@@ -1718,11 +1941,15 @@ def make_recheck(args, material: dict, authorized: dict):
                 ledger_reader.LedgerError, UnicodeError) as exc:
             raise ReleaseBlocked("Lifecycle or protected-source state no longer "
                                  "acceptable: " + str(exc)) from exc
-        validate_master_acceptance_issue(api("repos/" + REPOSITORY + "/issues/18"))
-        validate_blockers(pages("repos/" + REPOSITORY +
-                                "/issues?state=open&labels=release-blocker"))
-        validate_r4_run(api("repos/" + REPOSITORY + "/actions/runs/" +
-                            str(args.r4_run_id)), args.source_sha, args.r4_run_id)
+        if critical:
+            # Readiness gates change rarely; they are re-read at every write that
+            # is not a plain asset upload (tag, reference, draft, publish) to
+            # bound the per-write API cost.
+            validate_master_acceptance_issue(api("repos/" + REPOSITORY + "/issues/18"))
+            validate_blockers(pages("repos/" + REPOSITORY +
+                                    "/issues?state=open&labels=release-blocker"))
+            validate_r4_run(api("repos/" + REPOSITORY + "/actions/runs/" +
+                                str(args.r4_run_id)), args.source_sha, args.r4_run_id)
         summary = validate_bundle(args.evidence_dir, args.source_sha, args.r4_run_id)
         content, _ = content_identity(summary, args.evidence_dir,
                                       args.source_sha, args.r4_run_id)
@@ -1761,10 +1988,20 @@ def intent_summary(args, summary: dict, lifecycle: dict) -> str:
         str(attempt) + "`", ""))
 
 
+_REPORTED_WARNINGS: set = set()
+
+
+def report_warnings(warnings: list[str]) -> None:
+    for warning in warnings:
+        if warning not in _REPORTED_WARNINGS:
+            _REPORTED_WARNINGS.add(warning)
+            print("::warning::Publication environment advisory: " + warning)
+
+
 def publish_command(args, summary: dict) -> None:
     run_id, attempt = run_identity()
     require(args.approval_issue > 0, "Approval issue required for publication")
-    verify_environment()
+    report_warnings(verify_environment())
     material: dict = {}
     lifecycle = revalidate_current_dispositions(
         args.evidence_dir, summary, args.source_sha, latest=True, capture=material)
@@ -1781,9 +2018,11 @@ def publish_command(args, summary: dict) -> None:
         approval_issue=args.approval_issue,
         preflight_completed_at=preflight_completion(run_id, attempt),
         fetch_comments=lambda: approval_comments(args.approval_issue),
-        recheck=make_recheck(args, material, lifecycle))
+        recheck=make_recheck(args, material, lifecycle),
+        rate_check=check_rate_budget)
     writes = run_publication(expected=expected, remote=GitHubRemote(), ctx=ctx,
-                             verify_env=verify_environment, assets_dir=args.assets_dir)
+                             verify_env=lambda: report_warnings(verify_environment()),
+                             assets_dir=args.assets_dir)
     print("R5 publication reconciled; writes: " + (", ".join(writes) or "none"))
 
 
@@ -1804,7 +2043,7 @@ def main() -> int:
         if args.command == "extracted":
             validate_extracted_artifact(args.evidence_dir)
         elif args.command == "environment":
-            verify_environment()
+            report_warnings(verify_environment())
         elif args.command == "published":
             verify_signed_release_ready(args.evidence_dir, args.source_sha, args.r4_run_id)
             check_published(args.source_sha, args.evidence_dir, args.r4_run_id)

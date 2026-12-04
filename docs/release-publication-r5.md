@@ -175,40 +175,78 @@ The publisher accepts a run only if the newest owner directive naming exactly th
 
 Directives are ordered by `(created_at, comment id)`, so the result does not depend on listing order. The complete comment list is retrieved (pagination that cannot be proven complete fails closed). Comments from other users and directives for other runs are inert, so concurrent runs cannot authorize or revoke each other. Legacy `APPROVE_FOXDEN_RELEASE` text is inert and rejected.
 
-### Authorization before every mutation
+### Authorization before every GitHub write
 
-Immediately before the tag, the draft release, **each asset upload** and the publish flip, the publisher re-runs the merged F-04 `lifecycle_final_gate.final_gate` (main still equals the source, key policy unchanged, a fresh complete ledger yields the same owner state, live delivery variables unchanged), re-checks Issue #18, the release blockers and the R4 run, re-validates and re-hashes the local evidence, recomputes the intent, and re-reads the approval comments. Any failure stops with no further writes. Git tag objects are content addressed, so ledger tag reads are reused within a run; each mutation still costs roughly a dozen REST calls (see limitations).
+Every actual request that changes GitHub is its own write with its own authorization: the annotated tag **object**, the tag **reference**, the draft release, **each** asset upload and the publish flip. For each one the publisher runs, in order:
+
+1. select the next action from the observed remote state;
+2. authorize: API-budget check, live protection verification (below, uncached), the merged F-04 `lifecycle_final_gate.final_gate` (main still equals the source, key policy unchanged, a fresh complete ledger yields the same owner state, live delivery variables unchanged), local evidence re-validation and re-hashing, recomputation of the intent, and a fresh read of the approval comments. Issue #18, the release blockers and the R4 run are re-read at every write except a plain asset upload, to bound API cost;
+3. **re-observe** the remote state and require the very same action on the very same target (tag object, tag reference, release id plus a fingerprint of its metadata and assets);
+4. write, then re-read and re-classify.
+
+Between steps 3 and 4 the REST API offers no transaction: a conflicting change can still land in that final gap. It is narrowed by the immediate re-observation and detected by the post-write reclassification, which stops without further writes; it is not eliminated and no atomicity is claimed. Authorization-time changes of the release (metadata, assets, a substituted release id, a conflicting or newly created reference) stop the run before the write.
+
+**Tag creation** is two separate writes. After the object is created it is read back and must be exactly the approved object (tag name, commit target, content identity) before the reference is authorized; the reference is created only if the tag is still absent. A lost response after object creation is resolved by reading the deterministic object id (fixed tagger time) read-only; if it cannot be found the run stops and does not repeat the write. A lost response after reference creation is resolved by re-reading the reference. Orphaned tag objects are never deleted and references are never force-moved.
+
+### Revocation durability (F03-R03)
+
+Comment evidence cannot be made durable by this publisher alone: a comment can be deleted, and the GitHub comment API keeps no history of deleted comments. Within the approved architecture (no extra storage, credential or permission) the properties actually enforced are:
+
+- **Sticky within an attempt.** After any authorization failure, including an observed revocation, every later authorization in that process fails without re-reading. Deleting the revocation afterwards cannot revive the approval.
+- **Observed directives cannot disappear or change.** Every owner directive for this run read at any earlier write must still be present, unchanged; otherwise publication stops. Deleting a revocation (or approval) between writes therefore stops the next write.
+- **Attempt binding.** An approval names one run and attempt, a run attempt executes the publisher once, and recovery needs a new run or attempt and a new explicit approval. Deleting a revocation is never reauthorization of a different attempt.
+- **Residual.** A revocation created **and deleted** before the publisher's next read is indistinguishable from none. The window is the interval between consecutive per-write reads. Owners who need a hard revoke-all should shorten the approval expiry or issue a new F-04 lifecycle (a newer lifecycle sequence invalidates every outstanding approval, because the approval binds the lifecycle). Whether comment revocation is acceptable as best-effort within the unobserved window is an **owner decision**.
 
 ### Resumable reconciliation
 
 | State | Meaning | Authorized behavior |
 | --- | --- | --- |
-| `ABSENT` | No tag, no release | Create the annotated tag (message embeds the content identity) |
+| `ABSENT` | No tag, no release | Create the annotated tag object, then (separately) its reference |
 | `TAG_ONLY` | Matching annotated tag to the approved commit, no release | Create the matching **draft** release |
 | `DRAFT_PARTIAL` | Matching draft, some expected assets uploaded and verified | Upload only the missing expected assets |
 | `DRAFT_COMPLETE` | Matching draft with the exact asset set | Publish it |
 | `PUBLISHED` | Matching published release, exact assets and digests | Success, no write, no approval needed |
 | `CONFLICT` | Anything else | Stop, no write |
 
-`CONFLICT` includes a lightweight tag, a tag targeting another commit or recording another content identity, a release without its tag, several releases, wrong title, notes or prerelease flag, a foreign, duplicate, not-fully-uploaded or digest-mismatched asset, a missing digest, and a published release with missing assets. The remote state is re-read and re-classified after every write; a write that had no observable effect is **not** repeated, whatever the response said. Nothing is ever deleted, overwritten, force-moved or repaired automatically. The publisher uses the REST API only (annotated tag object and ref, draft release, asset upload, publish) with the job's `contents: write` token; no `git push` or `gh release create` remains.
+`CONFLICT` includes a lightweight tag, a tag targeting another commit or recording another content identity, a release without its tag, several releases, wrong title, notes or prerelease flag, a foreign, duplicate, not-fully-uploaded or digest-mismatched asset, a missing digest, and a published release with missing assets. A write that had no observable effect is not repeated, whatever the response said. Nothing is ever deleted, overwritten, force-moved or repaired automatically. The publisher uses the REST API only with the job's `contents: write` token; no `git push` or `gh release create` remains.
 
-### Environment self-verification
+### Release-note content contract (F03-R06)
 
-The `environment` command, the first protected step after the confirmation gate, and again inside `publish` before any write, requires from live GitHub state: the `release-publication` environment has required reviewers and a single custom deployment policy `main`; an **active** tag ruleset on `refs/tags/v*` with no exclusions and no bypass actors that restricts updates and deletions; and immutable releases are enabled. It fails closed on any gap or API error. `RELEASE_PUBLICATION_ARMED` is still checked by the existing step.
+The approved body is the exact UTF-8 text of `release-notes.md` with trailing newlines removed (`release_body`). Carriage returns, NUL bytes, invalid UTF-8 and empty notes are refused, not normalized. The release-content identity hashes exactly those bytes, the draft is created with exactly that string, and classification (preflight, recovery and final verification alike) compares it for **exact equality**; any remote difference, including added whitespace or a trailing newline, is `CONFLICT`. The raw file is separately bound as a release asset. GitHub is not documented to rewrite release bodies, so no tolerance is built in; if GitHub were found to alter a body, publication would stop (fail closed) pending an owner-reviewed, explicit canonical form.
+
+### Protection model (F03-R04/R05)
+
+Verified live, uncached, before the first write **and again immediately before every write**, with any missing, malformed, unauthorized or incomplete response failing closed:
+
+| Control | Classification | Check |
+| --- | --- | --- |
+| Environment has identifiable required reviewers | **Mandatory** | at least one `User`/`Team` reviewer with an id |
+| Deployment restricted to exactly the branch policy `main` | **Mandatory** | custom policy, exactly one policy named `main` |
+| Active tag ruleset covering `refs/tags/v*` (or all tags) restricting update and deletion, no exclusions, no bypass actors | **Mandatory** | repository and inherited rulesets, paginated, detail read per ruleset |
+| Immutable releases enabled | **Mandatory** | `GET /immutable-releases` |
+| `RELEASE_PUBLICATION_ARMED` | Mandatory (existing) | confirmation step |
+| `prevent_self_review` | Owner policy choice, **warning only** | with a single owner it must normally stay off so the owner can approve their own deployment; requiring it would make the model impossible |
+| `can_admins_bypass` | Owner policy choice, **warning only** | reported, not enforced |
+| Owner is a required reviewer | Owner policy choice, **warning only** | reported; the independent owner approval comment is always required |
+
+Environment approval stays the human gate in GitHub; the owner's run-bound comment is an independent second boundary. Nothing here changes any GitHub setting.
 
 ### Operational prerequisites (all UNVERIFIED; none configured by this change)
 
-1. Tag ruleset on `refs/tags/v*` restricting update and deletion (no bypass actors).
+1. Tag ruleset on `refs/tags/v*` restricting update and deletion (no bypass actors, no exclusions).
 2. Immutable releases enabled for the repository (plan availability UNVERIFIED).
 3. `release-publication` environment: required reviewers, deployment restricted to the single branch policy `main`, environment-only `RELEASE_PUBLICATION_ARMED=enabled`, environment-only `SECURITY_DISPOSITION_STATE_READ_TOKEN`.
 4. F-04 owner provisioning (pinned key, genesis, ledger rulesets, delivery variables) from [owner lifecycle v2](security/owner-lifecycle-v2.md).
-5. **Token capability to verify:** the self-verification reads the environment, its branch policies, repository rulesets and the immutable-releases setting with the job's `github.token`. Whether `GITHUB_TOKEN` may read those endpoints could not be verified here. If it cannot, publication stays fail-closed and the owner must separately authorize an additional environment-only read credential; none was introduced.
+5. **Endpoint permissions (documented findings and gaps).** GitHub documents `GET environments/{name}` and `.../deployment-branch-policies` as requiring the fine-grained permission *Actions: read* (the publish job already has `actions: read`; GITHUB_TOKEN support is not stated and is UNVERIFIED), and `GET rulesets` as *Metadata: read* (or no authentication for public repositories). The ruleset response includes `bypass_actors` **only to a caller with write access to the ruleset**, which the job token does not have, so the bypass-actor requirement is expected to fail closed. The permission for `GET immutable-releases` could not be confirmed from the documentation reachable here. **Least-privilege proposal (not implemented, needs owner and coordinator review):** an environment-only credential limited to *Administration: read* on this repository, used solely by the protection check. Without it publication stays fail-closed.
+
+### Workflow reruns
+
+The R5 evidence artifact is named per attempt (`r5-validated-evidence-<run_attempt>`) in both jobs, and the publisher requires that the `preflight` job it binds the approval to ran successfully **in the same attempt**. "Re-run all jobs" produces a fresh preflight, artifact and intent; "Re-run failed jobs" cannot reuse the previous attempt's preflight or artifact and fails closed. Evidence is re-extracted and fully re-verified (signed R4 root, hashes) in the publish job regardless.
 
 ### Limitations
 
 - Concurrency: the existing group `foxden-r5-publish-v1.0.0` (no cancellation) is preserved. Authorization is per run, so even without it only the approved run could write.
-- The interval between a final re-read and the following GitHub write cannot be made atomic; the per-mutation re-read and the post-write reclassification narrow it.
+- The interval between the last re-observation and the write cannot be made atomic over REST; see the sequence above.
 - A failed upload that leaves a partial asset is `CONFLICT` (never overwritten or deleted); remediation is a separately authorized manual action.
-- Rate budget: each mutation costs roughly a dozen REST calls on the job token, so a full publication of the current asset set stays well under the hourly limit only while the lifecycle ledger remains small (see the D6 capacity notes).
-- Release-notes comparison normalizes line endings and surrounding whitespace only.
+- API budget: each write costs roughly 15 to 25 REST calls on the job token (variable reads use the separate state-read token). Before every write the publisher reads `/rate_limit` (not itself counted) and stops below a floor; a stopped publication resumes under a new approval. A full publication of the current asset set is expected to fit, while a large lifecycle ledger would not (see the D6 capacity notes).
 - R3 candidate approval hardening remains deferred until after 1.0.0 (D5). A compromised owner account remains out of scope.

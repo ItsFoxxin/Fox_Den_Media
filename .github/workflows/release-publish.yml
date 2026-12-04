@@ -122,7 +122,7 @@ jobs:
       - name: Carry verified evidence to the gated publisher
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: r5-validated-evidence
+          name: r5-validated-evidence-${{ github.run_attempt }}
           path: release-evidence/
           retention-days: 1
           if-no-files-found: error
@@ -200,7 +200,7 @@ jobs:
           staging="$(mktemp -d "${RUNNER_TEMP}/r5-publish.XXXXXXXX")"
           trap 'rm -rf -- "$staging"' EXIT
           gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" \
-            --name r5-validated-evidence --dir "$staging"
+            --name "r5-validated-evidence-${GITHUB_RUN_ATTEMPT}" --dir "$staging"
           python -m scripts.release_publication extracted \
             --source-sha "$SOURCE_SHA" --r4-run-id "$R4_RUN_ID" \
             --evidence-dir "$staging"
