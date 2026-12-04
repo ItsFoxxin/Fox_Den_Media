@@ -1694,18 +1694,40 @@ class GitHubRemote:
 # ``prevent_self_review`` and ``can_admins_bypass`` on the environment, and a
 # reviewer list that does not include the repository owner.
 
-def validate_publication_environment(env: object, policies: object) -> list[str]:
+def validate_publication_environment(env: object, policies: object) -> None:
+    """Enforce the owner-approved single-owner environment policy (D-F03-03).
+
+    Every condition is mandatory and fail-closed: a missing, malformed or
+    ambiguous field is a refusal, never a default. Environment approval and the
+    owner's run-bound comment are two controls operated by the same human; this
+    check does not present them as independent human authorization.
+    """
     require(isinstance(env, dict) and env.get("name") == PUBLICATION_ENVIRONMENT,
             "Publication environment is unavailable")
     rules = [r for r in env.get("protection_rules") or []
              if isinstance(r, dict) and r.get("type") == "required_reviewers"]
-    reviewers = [item for r in rules if isinstance(r.get("reviewers"), list)
-                 for item in r["reviewers"]]
-    require(bool(reviewers) and all(
+    require(len(rules) == 1,
+            "Publication environment must have exactly one required-reviewers rule")
+    rule = rules[0]
+    reviewers = rule.get("reviewers")
+    require(isinstance(reviewers, list) and bool(reviewers) and all(
         isinstance(item, dict) and item.get("type") in ("User", "Team")
         and isinstance(item.get("reviewer"), dict)
-        and type(item["reviewer"].get("id")) is int for item in reviewers),
+        and type(item["reviewer"].get("id")) is int
+        and isinstance(item["reviewer"].get("login", ""), str)
+        for item in reviewers),
         "Publication environment has no identifiable required reviewers")
+    require(rule.get("prevent_self_review") is False,
+            "Publication environment must explicitly set prevent_self_review=false "
+            "(approved single-owner approval model)")
+    require(env.get("can_admins_bypass") is False,
+            "Publication environment must explicitly disable administrator bypass")
+    owner = REPOSITORY.split("/")[0].casefold()
+    require(any(item.get("type") == "User" and
+                str(item["reviewer"].get("login", "")).casefold() == owner
+                for item in reviewers),
+            "The repository owner must be a required reviewer of the "
+            "publication environment")
     branch_policy = env.get("deployment_branch_policy")
     require(isinstance(branch_policy, dict)
             and branch_policy.get("custom_branch_policies") is True
@@ -1717,19 +1739,6 @@ def validate_publication_environment(env: object, policies: object) -> list[str]
             and listed[0].get("type", "branch") == "branch"
             and policies.get("total_count") == 1,
             "Publication environment is not restricted to main only")
-    warnings = []
-    if not any(r.get("prevent_self_review") for r in rules):
-        warnings.append("prevent_self_review is off (required for the sole-owner "
-                        "approval model; owner policy choice)")
-    if env.get("can_admins_bypass") is not False:
-        warnings.append("administrators can bypass environment protection "
-                        "(owner policy choice; not enforced here)")
-    owner = REPOSITORY.split("/")[0].casefold()
-    if not any(item.get("type") == "User" and
-               str(item["reviewer"].get("login", "")).casefold() == owner
-               for item in reviewers):
-        warnings.append("the repository owner is not a required reviewer")
-    return warnings
 
 
 def validate_tag_ruleset(rulesets: object) -> None:
@@ -1759,11 +1768,11 @@ def validate_immutable_releases(doc: object) -> None:
             "Immutable releases are not enabled")
 
 
-def verify_environment() -> list[str]:
+def verify_environment() -> None:
     """Live protection check; never cached, repeated before every write."""
     base = "repos/" + REPOSITORY + "/"
     env_path = base + "environments/" + PUBLICATION_ENVIRONMENT
-    warnings = validate_publication_environment(
+    validate_publication_environment(
         api(env_path), api(env_path + "/deployment-branch-policies"))
     detailed = []
     for item in pages(base + "rulesets?targets=tag&includes_parents=true"):
@@ -1779,7 +1788,6 @@ def verify_environment() -> list[str]:
         detailed.append(api(path))
     validate_tag_ruleset(detailed)
     validate_immutable_releases(api(base + "immutable-releases"))
-    return warnings
 
 
 RATE_FLOOR = 150
@@ -1805,8 +1813,10 @@ def check_rate_budget() -> None:
 class AuthorizationContext:
     """Everything needed to re-authorize one run before each actual write.
 
-    ``recheck(critical)`` must re-verify, from live sources, the F-04
-    lifecycle, the protected-source state and the release evidence, and
+    ``recheck()`` must re-verify, from live sources and for every write
+    without exception (asset uploads included), the F-04 lifecycle, the
+    protected-source state, every release readiness gate (source checks,
+    Issue #18, release blockers, the R4 run) and the release evidence, and
     return ``{"lifecycle": {...}, "content": {...}}``. The authorization
     intent is then recomputed from those fresh values.
 
@@ -1836,11 +1846,10 @@ def authorize_mutation(ctx: AuthorizationContext, step: str,
     """Authorize exactly one GitHub write; raises to stop publication."""
     require(ctx.failed is None, "Authorization already failed in this attempt (" +
             str(ctx.failed) + "); a new attempt and a new approval are required")
-    critical = not step.startswith("upload asset ")
     try:
         ctx.rate_check()
         verify_protections()
-        fresh = ctx.recheck(critical)
+        fresh = ctx.recheck()
         content = fresh["content"]
         _, intent = authorization_intent(
             content, canonical_hash(content), fresh["lifecycle"], ctx.run_id,
@@ -1915,7 +1924,13 @@ def tag_object_cache():
 
 
 def make_recheck(args, material: dict, authorized: dict):
-    """Late F-04 gate, source, blocker and evidence recheck for each write."""
+    """Complete late gate for each write: F-04, source, readiness, evidence.
+
+    No write kind is exempt: every tag, reference, draft, asset upload and
+    publish runs the identical chain. Request-budget pressure is handled by
+    the rate floor (fail closed and resume under a new approval), never by
+    skipping a check.
+    """
     import functools
     from scripts import lifecycle_final_gate as gate
     from scripts import lifecycle_ledger as ledger_reader
@@ -1925,7 +1940,7 @@ def make_recheck(args, material: dict, authorized: dict):
     require(bool(token), "Missing protected, read-only latest owner-state credential")
     delivery_api = functools.partial(api, token=token)
 
-    def recheck(critical: bool = True) -> dict:
+    def recheck() -> dict:
         state = material["state"]
         try:
             fresh_state = gate.final_gate(
@@ -1941,15 +1956,10 @@ def make_recheck(args, material: dict, authorized: dict):
                 ledger_reader.LedgerError, UnicodeError) as exc:
             raise ReleaseBlocked("Lifecycle or protected-source state no longer "
                                  "acceptable: " + str(exc)) from exc
-        if critical:
-            # Readiness gates change rarely; they are re-read at every write that
-            # is not a plain asset upload (tag, reference, draft, publish) to
-            # bound the per-write API cost.
-            validate_master_acceptance_issue(api("repos/" + REPOSITORY + "/issues/18"))
-            validate_blockers(pages("repos/" + REPOSITORY +
-                                    "/issues?state=open&labels=release-blocker"))
-            validate_r4_run(api("repos/" + REPOSITORY + "/actions/runs/" +
-                                str(args.r4_run_id)), args.source_sha, args.r4_run_id)
+        # The same live readiness check the preflight uses: workflow identity,
+        # VERSION, adopted policy, main tip, complete source check history,
+        # Issue #18, release blockers and the R4 run.
+        live_check(args.source_sha, args.r4_run_id)
         summary = validate_bundle(args.evidence_dir, args.source_sha, args.r4_run_id)
         content, _ = content_identity(summary, args.evidence_dir,
                                       args.source_sha, args.r4_run_id)
@@ -1988,20 +1998,10 @@ def intent_summary(args, summary: dict, lifecycle: dict) -> str:
         str(attempt) + "`", ""))
 
 
-_REPORTED_WARNINGS: set = set()
-
-
-def report_warnings(warnings: list[str]) -> None:
-    for warning in warnings:
-        if warning not in _REPORTED_WARNINGS:
-            _REPORTED_WARNINGS.add(warning)
-            print("::warning::Publication environment advisory: " + warning)
-
-
 def publish_command(args, summary: dict) -> None:
     run_id, attempt = run_identity()
     require(args.approval_issue > 0, "Approval issue required for publication")
-    report_warnings(verify_environment())
+    verify_environment()
     material: dict = {}
     lifecycle = revalidate_current_dispositions(
         args.evidence_dir, summary, args.source_sha, latest=True, capture=material)
@@ -2021,7 +2021,7 @@ def publish_command(args, summary: dict) -> None:
         recheck=make_recheck(args, material, lifecycle),
         rate_check=check_rate_budget)
     writes = run_publication(expected=expected, remote=GitHubRemote(), ctx=ctx,
-                             verify_env=lambda: report_warnings(verify_environment()),
+                             verify_env=verify_environment,
                              assets_dir=args.assets_dir)
     print("R5 publication reconciled; writes: " + (", ".join(writes) or "none"))
 
@@ -2043,7 +2043,7 @@ def main() -> int:
         if args.command == "extracted":
             validate_extracted_artifact(args.evidence_dir)
         elif args.command == "environment":
-            report_warnings(verify_environment())
+            verify_environment()
         elif args.command == "published":
             verify_signed_release_ready(args.evidence_dir, args.source_sha, args.r4_run_id)
             check_published(args.source_sha, args.evidence_dir, args.r4_run_id)
