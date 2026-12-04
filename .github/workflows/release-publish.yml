@@ -50,6 +50,7 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       SOURCE_SHA: ${{ inputs.source_sha }}
       R4_RUN_ID: ${{ inputs.r4_run_id }}
+      APPROVAL_ISSUE: ${{ inputs.approval_issue }}
       # Read-only preview uses the current owner-managed repository variables.
       SECURITY_DISPOSITION_TRUST_B64: ${{ vars.SECURITY_DISPOSITION_TRUST_B64 }}
       SECURITY_DISPOSITION_LIFECYCLE_B64: ${{ vars.SECURITY_DISPOSITION_LIFECYCLE_B64 }}
@@ -106,8 +107,11 @@ jobs:
           set -euo pipefail
           # This is the PR #93 verifier, not a second scanner or approval source.
           python -m pip install cryptography==50.0.2
+          # Also emits this attempt's run-bound publication intent for the
+          # owner's separate approval (job summary). Read-only.
           python -m scripts.release_publication dispositions \
-            --source-sha "$SOURCE_SHA" --r4-run-id "$R4_RUN_ID"
+            --source-sha "$SOURCE_SHA" --r4-run-id "$R4_RUN_ID" \
+            --approval-issue "$APPROVAL_ISSUE" --emit-intent
       - name: Verify published GHCR manifest identities and signed provenance/SBOM
         shell: bash
         run: |
@@ -172,6 +176,14 @@ jobs:
             echo "::error::Explicit publication confirmation or protected release environment configuration is missing"
             exit 1
           fi
+      - name: Verify publication environment and release protections before any write
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Fails closed unless the live environment (reviewers, main only),
+          # the refs/tags/v* ruleset and immutable releases are established.
+          python -m scripts.release_publication environment \
+            --source-sha "$SOURCE_SHA" --r4-run-id "$R4_RUN_ID"
       - name: Require patched gh CLI before any artifact download
         shell: bash
         run: |
@@ -195,7 +207,7 @@ jobs:
           test ! -e release-evidence && test ! -L release-evidence
           mv -- "$staging" release-evidence
           trap - EXIT
-      - name: Revalidate latest main, statuses, R4 evidence and owner comment
+      - name: Revalidate latest main, statuses, R4 evidence and release assets
         shell: bash
         run: |
           set -euo pipefail
@@ -205,39 +217,25 @@ jobs:
             --compose deploy/compose.yaml \
             --rendered release-evidence/rendered-release-compose.json \
             --source-sha "$SOURCE_SHA"
-          python -m scripts.release_publication approval --source-sha "$SOURCE_SHA" \
-            --r4-run-id "$R4_RUN_ID" --approval-issue "$APPROVAL_ISSUE"
           printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
           python -m scripts.release_publication registry --source-sha "$SOURCE_SHA" --r4-run-id "$R4_RUN_ID"
           docker logout ghcr.io
           mkdir -p release-assets
           python -m scripts.release_publication assets --source-sha "$SOURCE_SHA" \
             --r4-run-id "$R4_RUN_ID"
-      - name: Reauthenticate current reviewer trust, revocations and publication GO
+      - name: Reconcile and publish under a fresh run-bound owner approval
         shell: bash
         run: |
           set -euo pipefail
           python -m pip install cryptography==50.0.2
-          # CURRENT owner variables are re-read via GitHub's Variables API
-          # using an environment-only credential; stale or changed means NO-GO.
-          python -m scripts.release_publication dispositions \
+          # Re-verifies live reviewer trust, the F-04 lifecycle ledger and the
+          # protected source, then classifies the remote tag/release state.
+          # Before EVERY write (tag, draft, each asset, publish) it re-reads
+          # the owner's approval for exactly this run and attempt, recomputes
+          # the intent and re-runs the F-04 final gate. No git push or gh
+          # release create is used; no tag, release or asset is ever deleted,
+          # overwritten or force-moved.
+          python -m scripts.release_publication publish \
             --source-sha "$SOURCE_SHA" --r4-run-id "$R4_RUN_ID" \
-            --approval-issue "$APPROVAL_ISSUE" --final
-      - name: Create immutable annotated tag and GitHub Release from verified assets
-        shell: bash
-        run: |
-          set -euo pipefail
-          # A race or existing tag is a hard failure. No force push, tag move,
-          # rebuild, GHCR retag or production access in this workflow.
-          gh auth setup-git
-          git config user.name 'github-actions[bot]'
-          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-          git tag -a v1.0.0 "$SOURCE_SHA" -m "Fox Den Media v1.0.0 — separately approved immutable release"
-          git push origin refs/tags/v1.0.0
-          gh release create v1.0.0 release-assets/* \
-            --repo "$GITHUB_REPOSITORY" --verify-tag --target "$SOURCE_SHA" \
-            --title 'Fox Den Media v1.0.0' \
-            --notes-file release-evidence/release-notes.md
-          test "$(gh release view v1.0.0 --repo "$GITHUB_REPOSITORY" \
-            --json tagName --jq '.tagName')" = v1.0.0
-          echo "GitHub Release published; NO NAS deployment was triggered."
+            --approval-issue "$APPROVAL_ISSUE"
+          echo "GitHub Release reconciled; NO NAS deployment was triggered."

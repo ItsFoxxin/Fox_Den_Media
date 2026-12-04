@@ -1127,7 +1127,7 @@ class R5RequiredCheckProvenanceTests(unittest.TestCase):
         ]), self.assertRaises(R5.ReleaseBlocked):
             R5.fetch_all_check_runs(SHA)
 
-    def test_live_and_final_approval_both_query_full_check_history(self):
+    def test_preflight_and_publication_both_query_full_check_history(self):
         checks = self.authentic() + [
             {"id": 2000 + i, "name": "unrelated-" + str(i),
              "head_sha": SHA, "status": "completed", "conclusion": "success"}
@@ -1150,10 +1150,6 @@ class R5RequiredCheckProvenanceTests(unittest.TestCase):
                         "head_branch": "main", "head_sha": SHA,
                         "status": "completed", "conclusion": "success",
                         "updated_at": "2026-11-12T00:00:00Z"}
-            if path.endswith("/issues/123"):
-                return {"number": 123, "state": "open"}
-            if "/git/ref/tags/" in path or "/releases/tags/" in path:
-                return None
             raise AssertionError("unexpected synthetic API request: " + path)
         with patch.dict(os.environ, {
             "GITHUB_REPOSITORY": R5.REPOSITORY,
@@ -1163,13 +1159,13 @@ class R5RequiredCheckProvenanceTests(unittest.TestCase):
             R5, "validate_adopted_policy"
         ), patch.object(R5, "api", side_effect=fake_api), patch.object(
             R5, "pages", return_value=[]
-        ), patch.object(R5, "validate_approval") as approval:
+        ):
             R5.live_check(SHA, R4)
-            R5.live_check(SHA, R4, approval_issue=123,
-                          lock_sha="f" * 64, require_approval=True)
-            approval.assert_called_once()
+            R5.live_check(SHA, R4)
         requests = [path for path in calls if "/check-runs?" in path]
         self.assertEqual(len(requests), 4)
+        self.assertFalse([p for p in calls if "/git/ref/tags/" in p
+                          or "/releases" in p or "/comments" in p])
         self.assertTrue(all("filter=all" in path for path in requests))
 
 
@@ -1294,8 +1290,8 @@ class R5CleanEnvironmentCliTests(unittest.TestCase):
         expected = {
             "preflight": ("live", "extracted", "bundle",
                           "dispositions", "registry"),
-            "publish": ("extracted", "bundle", "approval",
-                        "registry", "assets", "dispositions"),
+            "publish": ("environment", "extracted", "bundle",
+                        "registry", "assets", "publish"),
         }
         commands = re.findall(
             r"(?m)^\s*python(?:3)?\s+(?:-m\s+scripts\.release_publication|"
@@ -1370,15 +1366,6 @@ class ExternalGateTests(unittest.TestCase):
                 with self.assertRaises(R5.ReleaseBlocked):
                     R5.validate_checks(check, SHA)
 
-    def test_existing_release_tag_or_release_blocks_publication(self):
-        R5.validate_release_absence(None, None)
-        with self.assertRaises(R5.ReleaseBlocked):
-            R5.validate_release_absence(
-                {"ref": "refs/tags/v1.0.0"}, None)
-        with self.assertRaises(R5.ReleaseBlocked):
-            R5.validate_release_absence(
-                None, {"tag_name": "v1.0.0"})
-
     def test_master_issue_18_cannot_be_bypassed_by_label_removal(self):
         R5.validate_master_acceptance_issue({"number": 18, "state": "closed"})
         for issue in (
@@ -1414,25 +1401,6 @@ class ExternalGateTests(unittest.TestCase):
             tampered = dict(good, **{field: replacement})
             with self.subTest(field=field), self.assertRaises(R5.ReleaseBlocked):
                 R5.validate_r4_run(tampered, SHA, R4)
-
-    def test_owner_approval_requires_exact_fresh_statement(self):
-        statement = ("APPROVE_FOXDEN_RELEASE v1.0.0 main=" + SHA +
-                     " lock_sha256=" + "f" * 64 + " r4_run_id=" + str(R4))
-        approval = {"user": {"login": "ItsFoxxin"}, "body": statement,
-                    "created_at": "2026-11-08T01:10:00Z"}
-        R5.validate_approval([approval], "ItsFoxxin", SHA, "f" * 64, R4,
-                             "2026-11-08T01:00:00Z")
-        for altered in (
-            dict(approval, user={"login": "OtherUser"}),
-            dict(approval, body="Approved"),
-            dict(approval, created_at="2026-11-07T01:00:00Z"),
-        ):
-            with self.assertRaises(R5.ReleaseBlocked):
-                R5.validate_approval([altered], "ItsFoxxin", SHA, "f" * 64, R4,
-                                     "2026-11-08T01:00:00Z")
-        with self.assertRaises(R5.ReleaseBlocked):
-            R5.validate_approval([], "ItsFoxxin", SHA, "f" * 64, R4,
-                                 "2026-11-08T01:00:00Z")
 
     def test_registry_manifest_tag_drift_blocks(self):
         lock = {"images": [{
@@ -1470,6 +1438,964 @@ class ExternalGateTests(unittest.TestCase):
         self.assertNotIn("docker compose up", workflow)
         self.assertIn("persist-credentials: false", workflow)
         self.assertNotIn("packages: write", workflow)
+
+
+
+# ---------------------------------------------------------------------------
+# F-03 (Issue #100): run-bound publication authorization v2 and the
+# resumable reconciler. Synthetic keys-free fixtures, an in-memory fake of
+# GitHub's release API and mocked authorization sources only. No network, tag,
+# release or credential is touched.
+# ---------------------------------------------------------------------------
+ISSUE = 321
+OWNER = "ItsFoxxin"
+LIFECYCLE = {"lifecycle_sequence": 7, "lifecycle_sha256": "sha256:" + "c" * 64}
+PREFLIGHT_DONE = "2026-12-04T10:00:00Z"
+APPROVED_AT = "2026-12-04T10:05:00Z"
+NOW = dt.datetime(2026, 12, 4, 10, 10, tzinfo=dt.timezone.utc)
+EXPIRES = "2026-12-05T10:00:00Z"
+RUN = 5550001
+
+
+class FakeRemote:
+    """In-memory GitHub tag/release state with write recording and faults."""
+
+    def __init__(self, source_sha=SHA):
+        self.source_sha = source_sha
+        self.tag_ref = None
+        self.tag = None
+        self.releases = []
+        self.events = []
+        self.fail_before = {}   # event index -> exception (write not applied)
+        self.fail_after = {}    # event index -> exception (write applied)
+        self.after_write = None  # callable(remote) run after each applied write
+
+    def snapshot(self):
+        return json.loads(json.dumps({"tag_ref": self.tag_ref, "tag": self.tag,
+                                      "releases": self.releases}))
+
+    def _write(self, name, apply):
+        index = len(self.events)
+        self.events.append(name)
+        if index in self.fail_before:
+            raise self.fail_before[index]
+        apply()
+        if self.after_write:
+            self.after_write(self)
+        if index in self.fail_after:
+            raise self.fail_after[index]
+
+    def create_tag(self, expected):
+        def apply():
+            self.tag_ref = {"ref": "refs/tags/v1.0.0",
+                            "object": {"type": "tag", "sha": "7" * 40}}
+            self.tag = {"tag": "v1.0.0", "sha": "7" * 40,
+                        "object": {"type": "commit", "sha": expected["source_sha"]},
+                        "message": expected["tag_message"] + "\n"}
+        self._write("tag", apply)
+
+    def create_draft(self, expected):
+        def apply():
+            self.releases.append({
+                "id": 9, "tag_name": "v1.0.0", "name": expected["title"],
+                "body": expected["notes"], "draft": True, "prerelease": False,
+                "assets": []})
+        self._write("draft", apply)
+
+    def upload_asset(self, release_id, name, path):
+        def apply():
+            self.releases[0]["assets"].append({
+                "name": name, "state": "uploaded",
+                "digest": "sha256:" + R5.hash_file(path)})
+        self._write("asset:" + name, apply)
+
+    def publish(self, release_id):
+        def apply():
+            self.releases[0]["draft"] = False
+        self._write("publish", apply)
+
+
+class PublicationHarness(unittest.TestCase):
+    """Real bundle, real identities and real authorization validation."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name) / "evidence"
+        self.root.mkdir()
+        make_bundle(self.root)
+        self.assets = Path(self.tmp.name) / "assets"
+        self.assets.mkdir()
+        R5.stage_assets(self.root, self.assets)
+        self.summary = R5.validate_bundle(self.root, SHA, R4)
+        self.content, self.content_digest = R5.content_identity(
+            self.summary, self.root, SHA, R4)
+        self.expected = R5.expected_release(self.content_digest, SHA, self.root)
+        self.comments = []
+        self.lifecycle = dict(LIFECYCLE)
+        self.recheck_error = None
+        self.now = NOW
+
+    def intent(self, run=RUN, attempt=1, lifecycle=None, content=None):
+        content = content or self.content
+        return R5.authorization_intent(
+            content, R5.canonical_hash(content), lifecycle or self.lifecycle,
+            run, attempt, ISSUE)[1]
+
+    def directive(self, run=RUN, attempt=1, *, intent=None, lifecycle=None,
+                  expires=EXPIRES):
+        lifecycle = lifecycle or self.lifecycle
+        return ("APPROVE_FOXDEN_RELEASE_V2 v1.0.0 run=" + str(run) + "." +
+                str(attempt) + " intent=" + (intent or self.intent(run, attempt)) +
+                " lifecycle=" + str(lifecycle["lifecycle_sequence"]) + ":" +
+                lifecycle["lifecycle_sha256"] + " expires=" + expires)
+
+    def comment(self, body, *, ident=None, created=APPROVED_AT, updated=None,
+                login=OWNER, association="OWNER"):
+        item = {"id": ident or len(self.comments) + 1, "body": body,
+                "user": {"login": login}, "author_association": association,
+                "created_at": created, "updated_at": updated or created}
+        self.comments.append(item)
+        return item
+
+    def approve(self, run=RUN, attempt=1, **kw):
+        return self.comment(self.directive(run, attempt), **kw)
+
+    def ctx(self, run=RUN, attempt=1):
+        def recheck():
+            if self.recheck_error:
+                raise self.recheck_error
+            content, _ = R5.content_identity(self.summary, self.root, SHA, R4)
+            return {"lifecycle": dict(self.lifecycle), "content": content}
+        return R5.AuthorizationContext(
+            owner=OWNER, run_id=run, attempt=attempt, approval_issue=ISSUE,
+            preflight_completed_at=PREFLIGHT_DONE,
+            fetch_comments=lambda: json.loads(json.dumps(self.comments)),
+            recheck=recheck, now=lambda: self.now)
+
+    def publish(self, remote, run=RUN, attempt=1, verify_env=lambda: None):
+        return R5.run_publication(
+            expected=self.expected, remote=remote, ctx=self.ctx(run, attempt),
+            verify_env=verify_env, assets_dir=self.assets)
+
+    def total_writes(self):
+        return 2 + len(self.expected["assets"]) + 1
+
+    def seed(self, stage):
+        remote = FakeRemote()
+        if stage >= 1:
+            remote.create_tag(self.expected)
+        if stage >= 2:
+            remote.create_draft(self.expected)
+        if stage >= 3:
+            for name in sorted(self.expected["assets"]):
+                remote.upload_asset(9, name, self.assets / name)
+        if stage >= 4:
+            remote.publish(9)
+        remote.events.clear()
+        return remote
+
+    def assert_published(self, remote):
+        state = R5.classify_remote_state(remote.snapshot(), self.expected)
+        self.assertEqual(state["state"], R5.PUBLISHED, state)
+
+
+class AuthorizationV2Tests(PublicationHarness):
+    def test_p1_valid_first_publication_completes_and_verifies(self):
+        self.approve()
+        remote = FakeRemote()
+        writes = self.publish(remote)
+        expected_steps = (["create annotated tag", "create draft release"] +
+                          ["upload asset " + n for n in sorted(self.expected["assets"])] +
+                          ["publish draft release"])
+        self.assertEqual(writes, expected_steps)
+        self.assert_published(remote)
+        self.assertEqual(remote.tag["object"]["sha"], SHA)
+
+    def assert_rejected_without_writes(self, pattern, *, run=RUN, attempt=1):
+        remote = FakeRemote()
+        with self.assertRaisesRegex(R5.ReleaseBlocked, pattern):
+            self.publish(remote, run, attempt)
+        self.assertEqual(remote.events, [])
+
+    def test_p2_approval_replayed_by_another_run_is_rejected(self):
+        self.approve(RUN)
+        self.assert_rejected_without_writes("No run-bound", run=RUN + 1)
+
+    def test_p3_same_run_new_attempt_cannot_use_old_approval(self):
+        self.approve(RUN, 1)
+        self.assert_rejected_without_writes("No run-bound", attempt=2)
+        self.publish(FakeRemote(), attempt=1)  # attempt 1 itself was valid
+
+    def test_p4_expired_approval_is_rejected(self):
+        self.approve()
+        self.now = dt.datetime(2026, 12, 5, 10, 0, 0, tzinfo=dt.timezone.utc)
+        self.assert_rejected_without_writes("expired")
+
+    def test_p5_wrong_source_tag_version_or_evidence_identity_is_rejected(self):
+        self.approve()
+        for field, value in (
+            ("source_sha", "b" * 40), ("tag", "v1.0.1"), ("version", "1.0.1"),
+            ("r4_run_id", R4 + 1), ("r4_evidence_sha256", "sha256:" + "1" * 64),
+            ("asset_manifest_sha256", "sha256:" + "2" * 64),
+            ("release_notes_sha256", "sha256:" + "3" * 64),
+        ):
+            with self.subTest(field=field):
+                wrong = dict(self.content, **{field: value})
+                ctx = self.ctx()
+                ctx.recheck = lambda wrong=wrong: {
+                    "lifecycle": dict(self.lifecycle), "content": wrong}
+                remote = FakeRemote()
+                with self.assertRaisesRegex(R5.ReleaseBlocked, "recomputed"):
+                    R5.run_publication(expected=self.expected, remote=remote,
+                                       ctx=ctx, verify_env=lambda: None,
+                                       assets_dir=self.assets)
+                self.assertEqual(remote.events, [])
+
+    def test_p6_release_lock_or_image_identity_change_is_rejected(self):
+        self.approve()
+        lock_path = self.root / "release-lock.json"
+        lock = json.loads(lock_path.read_text())
+        lock["images"]["portal"]["ref"] = (
+            R5.FIRST_PARTY["portal"] + "@sha256:" + "9" * 64)
+        lock_path.write_text(json.dumps(lock))
+        # The recheck recomputes identity from the (now changed) lock.
+        self.summary = dict(self.summary, lock_sha256=R5.hash_file(lock_path))
+        self.assert_rejected_without_writes("recomputed")
+
+    def test_p7_edited_or_non_owner_association_approval_is_rejected(self):
+        self.approve(updated="2026-12-04T10:06:00Z")
+        self.assert_rejected_without_writes("edited")
+        self.comments.clear()
+        self.approve(association="COLLABORATOR")
+        self.assert_rejected_without_writes("OWNER")
+        self.comments.clear()
+        self.approve(association="NONE")
+        self.assert_rejected_without_writes("OWNER")
+        self.comments.clear()
+        self.approve(login="SomeoneElse")  # inert: not the owner
+        self.assert_rejected_without_writes("No run-bound")
+
+    def test_p8_newer_revocation_rejects_before_and_between_mutations(self):
+        self.approve()
+        self.comment("REVOKE_FOXDEN_RELEASE_V2 run=%d.1" % RUN,
+                     created="2026-12-04T10:06:00Z")
+        self.assert_rejected_without_writes("revoked")
+        # Revocation arriving between mutations stops the very next write.
+        self.comments.clear()
+        self.approve()
+        remote = FakeRemote()
+        def revoke_after_tag(r):
+            if r.events == ["tag"]:
+                self.comment("REVOKE_FOXDEN_RELEASE_V2 run=%d.1" % RUN,
+                             created="2026-12-04T10:07:00Z")
+        remote.after_write = revoke_after_tag
+        with self.assertRaisesRegex(R5.ReleaseBlocked, "revoked"):
+            self.publish(remote)
+        self.assertEqual(remote.events, ["tag"])
+
+    def test_p8b_revocation_between_individual_asset_uploads(self):
+        self.approve()
+        remote = self.seed(2)
+        def revoke_after_second_upload(r):
+            if len(r.events) == 2:
+                self.comment("REVOKE_FOXDEN_RELEASE_V2 run=%d.1" % RUN,
+                             created="2026-12-04T10:07:00Z")
+        remote.after_write = revoke_after_second_upload
+        with self.assertRaisesRegex(R5.ReleaseBlocked, "revoked"):
+            self.publish(remote)
+        self.assertEqual(len(remote.events), 2)
+        self.assertTrue(all(e.startswith("asset:") for e in remote.events))
+        self.assertNotIn("publish", remote.events)
+
+    def test_p9_only_the_authorized_run_may_write(self):
+        self.approve(RUN)
+        remote = FakeRemote()
+        with self.assertRaises(R5.ReleaseBlocked):
+            self.publish(remote, run=RUN + 7)
+        self.assertEqual(remote.events, [])
+        self.publish(remote, run=RUN)
+        self.assert_published(remote)
+        # Another run later finds PUBLISHED and performs no write at all.
+        before = list(remote.events)
+        self.assertEqual(self.publish(remote, run=RUN + 7), [])
+        self.assertEqual(remote.events, before)
+
+    def test_p9b_directives_for_other_runs_cannot_authorize_or_revoke(self):
+        self.approve(RUN + 1)  # another run's approval
+        self.assert_rejected_without_writes("No run-bound")
+        self.approve(RUN)
+        self.comment("REVOKE_FOXDEN_RELEASE_V2 run=%d.1" % (RUN + 1),
+                     created="2026-12-04T10:08:00Z")
+        self.comment("REVOKE_FOXDEN_RELEASE_V2 run=%d.1" % RUN,
+                     created="2026-12-04T10:09:00Z", login="Stranger")
+        self.publish(FakeRemote())
+
+    def test_p10_matching_tag_without_release_resumes_under_new_approval(self):
+        remote = self.seed(1)
+        self.approve(RUN + 20, 3)  # a brand-new run/attempt
+        writes = self.publish(remote, RUN + 20, 3)
+        self.assertNotIn("create annotated tag", writes)
+        self.assertEqual(writes[0], "create draft release")
+        self.assert_published(remote)
+        # Without a fresh approval nothing resumes.
+        remote2 = self.seed(1)
+        self.comments.clear()
+        with self.assertRaises(R5.ReleaseBlocked):
+            self.publish(remote2)
+        self.assertEqual(remote2.events, [])
+
+    def test_p11_matching_partial_draft_uploads_missing_assets_only(self):
+        remote = self.seed(2)
+        names = sorted(self.expected["assets"])
+        for name in names[:3]:
+            remote.upload_asset(9, name, self.assets / name)
+        remote.events.clear()
+        self.approve()
+        writes = self.publish(remote)
+        self.assertEqual(writes, ["upload asset " + n for n in names[3:]] +
+                         ["publish draft release"])
+        self.assert_published(remote)
+
+    def conflict_cases(self):
+        def lightweight(r):
+            r.tag_ref["object"]["type"] = "commit"
+        def wrong_target(r):
+            r.tag["object"]["sha"] = "b" * 40
+        def nested_tag(r):
+            r.tag["object"]["type"] = "tag"
+        def other_identity(r):
+            r.tag["message"] = "foxden-release-content: sha256:" + "0" * 64
+        def foreign_asset(r):
+            r.releases[0]["assets"].append(
+                {"name": "evil.bin", "state": "uploaded", "digest": "sha256:" + "0" * 64})
+        def bad_digest(r):
+            r.releases[0]["assets"][0]["digest"] = "sha256:" + "0" * 64
+        def missing_digest(r):
+            r.releases[0]["assets"][0]["digest"] = None
+        def duplicate_asset(r):
+            r.releases[0]["assets"].append(dict(r.releases[0]["assets"][0]))
+        def starter_asset(r):
+            r.releases[0]["assets"][0]["state"] = "starter"
+        def wrong_title(r):
+            r.releases[0]["name"] = "Another title"
+        def wrong_notes(r):
+            r.releases[0]["body"] += "\nextra"
+        def prerelease(r):
+            r.releases[0]["prerelease"] = True
+        def two_releases(r):
+            r.releases.append(dict(r.releases[0], id=10))
+        def release_without_tag(r):
+            r.tag_ref = r.tag = None
+        return [("lightweight", 2, lightweight), ("wrong target", 2, wrong_target),
+                ("nested tag", 2, nested_tag), ("other content", 2, other_identity),
+                ("foreign asset", 2, foreign_asset), ("bad digest", 3, bad_digest),
+                ("no digest", 3, missing_digest), ("duplicate", 3, duplicate_asset),
+                ("not uploaded", 3, starter_asset), ("title", 2, wrong_title),
+                ("notes", 2, wrong_notes), ("prerelease", 2, prerelease),
+                ("two releases", 2, two_releases),
+                ("release without tag", 2, release_without_tag)]
+
+    def test_p12_conflicting_remote_state_stops_without_any_write(self):
+        self.approve()
+        for label, stage, mutate in self.conflict_cases():
+            with self.subTest(label):
+                remote = self.seed(stage)
+                if label == "lightweight":
+                    remote.tag = None
+                mutate(remote)
+                if label == "lightweight":
+                    remote.tag = None
+                with self.assertRaisesRegex(R5.ReleaseBlocked, "conflict"):
+                    self.publish(remote)
+                self.assertEqual(remote.events, [])
+
+    def test_conflicts_in_published_and_complete_drafts_never_publish(self):
+        self.approve()
+        for stage in (3, 4):
+            with self.subTest(stage=stage):
+                remote = self.seed(stage)
+                remote.releases[0]["assets"][1]["digest"] = "sha256:" + "0" * 64
+                with self.assertRaises(R5.ReleaseBlocked):
+                    self.publish(remote)
+                self.assertEqual(remote.events, [])
+        remote = self.seed(4)
+        remote.releases[0]["assets"].pop()
+        with self.assertRaisesRegex(R5.ReleaseBlocked, "incomplete"):
+            self.publish(remote)
+        self.assertEqual(remote.events, [])
+
+    def test_p13_valid_published_release_succeeds_without_writes_or_approval(self):
+        remote = self.seed(4)
+        self.comments.clear()  # no approval needed to merely verify
+        self.assertEqual(self.publish(remote), [])
+        self.assertEqual(remote.events, [])
+
+    def test_p14_api_unavailable_or_incomplete_results_fail_closed(self):
+        self.approve()
+        class Broken(FakeRemote):
+            def snapshot(self):
+                raise R5.ReleaseBlocked("GitHub verification API unavailable")
+        with self.assertRaises(R5.ReleaseBlocked):
+            self.publish(Broken())
+        for bad in ({}, {"releases": None}, {"tag_ref": None, "releases": "x"}):
+            with self.assertRaises(R5.ReleaseBlocked):
+                R5.classify_remote_state(bad, self.expected)
+        # An approval listing that cannot be completed stops before any write.
+        def unavailable():
+            raise R5.ReleaseBlocked("GitHub pagination limit hit")
+        ctx = self.ctx()
+        ctx.fetch_comments = unavailable
+        remote = FakeRemote()
+        with self.assertRaises(R5.ReleaseBlocked):
+            R5.run_publication(expected=self.expected, remote=remote, ctx=ctx,
+                               verify_env=lambda: None, assets_dir=self.assets)
+        self.assertEqual(remote.events, [])
+        # Real paginator: a never-ending page stream cannot be proven complete.
+        with patch.object(R5, "api", return_value=[{}] * 100), \
+                self.assertRaisesRegex(R5.ReleaseBlocked, "pagination limit"):
+            R5.pages("repos/x/y/releases")
+        with patch.object(R5, "api", return_value={"not": "a list"}), \
+                self.assertRaisesRegex(R5.ReleaseBlocked, "Malformed paginated"):
+            R5.pages("repos/x/y/releases")
+
+    # -- supplemental -------------------------------------------------------
+    def test_stable_content_identity_but_distinct_authorization_identities(self):
+        digests = {self.intent(run, attempt) for run in (RUN, RUN + 1)
+                   for attempt in (1, 2)}
+        self.assertEqual(len(digests), 4)
+        for run, attempt in ((RUN, 1), (RUN + 1, 2)):
+            content, digest = R5.content_identity(self.summary, self.root, SHA, R4)
+            self.assertEqual(digest, self.content_digest)
+            self.assertEqual(set(content), {
+                "schema", "repository", "version", "tag", "source_sha",
+                "release_lock_sha256", "r4_run_id", "r4_evidence_sha256",
+                "asset_manifest_sha256", "release_notes_sha256"})
+        # Only the R4 run is bound; no R5 run, attempt or lifecycle data.
+        for forbidden in ("r5", "attempt", "lifecycle", "approval", "expires"):
+            self.assertFalse([k for k in self.content if forbidden in k])
+        # A different lifecycle changes the authorization, never the content.
+        other = dict(LIFECYCLE, lifecycle_sequence=8)
+        self.assertNotEqual(self.intent(lifecycle=other), self.intent())
+        # The tag records only the stable content identity.
+        self.assertIn(self.content_digest, self.expected["tag_message"])
+        self.assertNotIn(self.intent(), self.expected["tag_message"])
+
+    def test_recovery_run_matches_interrupted_publication_via_stable_identity(self):
+        self.approve(RUN, 1)
+        remote = FakeRemote()
+        remote.fail_before[3] = R5.ReleaseBlocked("connection reset")
+        with self.assertRaises(R5.ReleaseBlocked):
+            self.publish(remote, RUN, 1)
+        self.assertEqual(R5.classify_remote_state(
+            remote.snapshot(), self.expected)["state"], R5.DRAFT_PARTIAL)
+        # New run, new attempt, new authorization identity, same content.
+        self.assertNotEqual(self.intent(RUN + 1, 1), self.intent(RUN, 1))
+        self.approve(RUN + 1, 1)
+        remote.fail_before.clear()
+        self.publish(remote, RUN + 1, 1)
+        self.assert_published(remote)
+
+    def test_approval_created_before_preflight_completion_is_rejected(self):
+        self.approve(created="2026-12-04T09:59:59Z")
+        self.assert_rejected_without_writes("predates")
+        self.comments.clear()
+        self.approve(created=PREFLIGHT_DONE)  # not strictly after
+        self.assert_rejected_without_writes("predates")
+
+    def test_expiration_beyond_24_hours_or_before_creation_is_rejected(self):
+        created = dt.datetime(2026, 12, 4, 10, 5, tzinfo=dt.timezone.utc)
+        for delta, ok in ((dt.timedelta(hours=24), True),
+                          (dt.timedelta(hours=24, seconds=1), False),
+                          (dt.timedelta(days=7), False),
+                          (dt.timedelta(0), False), (dt.timedelta(minutes=-5), False)):
+            with self.subTest(delta=delta):
+                self.comments.clear()
+                stamp = (created + delta).strftime("%Y-%m-%dT%H:%M:%SZ")
+                self.comment(self.directive(expires=stamp))
+                if ok:
+                    self.publish(FakeRemote())
+                else:
+                    self.assert_rejected_without_writes("lifetime|expired")
+
+    def test_malformed_or_ambiguous_owner_directives_are_rejected(self):
+        good = self.directive()
+        cases = [
+            good + "\nextra line", "prefix " + good, good.replace("V2 v1", "V2 v2"),
+            good.replace("run=%d.1" % RUN, "run=%d" % RUN),
+            good.replace("run=%d.1" % RUN, "run=0%d.1" % RUN),
+            good.replace("sha256:", "sha1:", 1),
+            good.replace(" expires=" + EXPIRES, ""),
+            good.replace(EXPIRES, "2026-12-05T10:00:00+00:00"),
+            good + " expires=" + EXPIRES, good.lower(),
+            "REVOKE_FOXDEN_RELEASE_V2 run=%d" % RUN,
+            "REVOKE_FOXDEN_RELEASE_V2 run=%d.1 please" % RUN,
+            "APPROVE_FOXDEN_RELEASE_V2",
+        ]
+        for body in cases:
+            with self.subTest(body=body):
+                self.comments.clear()
+                self.comment(body)
+                self.assert_rejected_without_writes(
+                    "Malformed|No run-bound")
+
+    def test_malformed_owner_directive_cannot_be_hidden_behind_a_valid_one(self):
+        self.approve()
+        self.comment("REVOKE_FOXDEN_RELEASE_V2 run=oops",
+                     created="2026-12-04T10:06:00Z")
+        self.assert_rejected_without_writes("Malformed")
+
+    def test_legacy_reusable_approval_is_not_accepted_anywhere(self):
+        legacy = ("APPROVE_FOXDEN_RELEASE v1.0.0 main=" + SHA + " lock_sha256=" +
+                  self.summary["lock_sha256"] + " r4_run_id=" + str(R4))
+        self.comment(legacy)
+        self.assert_rejected_without_writes("No run-bound")
+        self.assertFalse(hasattr(R5, "validate_approval"))
+        self.assertFalse(hasattr(R5, "validate_release_absence"))
+        source = (ROOT / "scripts/release_publication.py").read_text()
+        self.assertNotIn("APPROVE_FOXDEN_RELEASE v", source.replace(
+            "APPROVE_FOXDEN_RELEASE_V2", ""))
+        result = R5CleanEnvironmentCliTests.invoke("approval", "--source-sha", SHA,
+                                                   "--r4-run-id", "1")
+        self.assertNotEqual(result.returncode, 0)
+
+    def test_newest_directive_wins_deterministically(self):
+        self.approve(ident=10)
+        self.comment("REVOKE_FOXDEN_RELEASE_V2 run=%d.1" % RUN, ident=11,
+                     created=APPROVED_AT)  # same second, higher id: revoke wins
+        self.assert_rejected_without_writes("revoked")
+        self.comments.clear()
+        self.comment("REVOKE_FOXDEN_RELEASE_V2 run=%d.1" % RUN, ident=3,
+                     created="2026-12-04T10:04:00Z")  # older revoke is inert
+        self.approve(ident=4)
+        self.publish(FakeRemote())
+        order = list(self.comments)
+        self.comments[:] = list(reversed(order))  # listing order is irrelevant
+        self.publish(FakeRemote())
+
+    def test_lifecycle_advancement_after_approval_rejects(self):
+        self.approve()
+        self.lifecycle = dict(LIFECYCLE, lifecycle_sequence=8,
+                              lifecycle_sha256="sha256:" + "d" * 64)
+        self.assert_rejected_without_writes("lifecycle|recomputed")
+
+    def test_lifecycle_expiry_or_revocation_after_approval_rejects_midway(self):
+        self.approve()
+        remote = self.seed(2)
+        def lifecycle_revoked(r):
+            if len(r.events) == 1:
+                self.recheck_error = R5.ReleaseBlocked(
+                    "Lifecycle or protected-source state no longer acceptable")
+        remote.after_write = lifecycle_revoked
+        with self.assertRaisesRegex(R5.ReleaseBlocked, "no longer acceptable"):
+            self.publish(remote)
+        self.assertEqual(len(remote.events), 1)
+
+    def test_changed_protected_source_state_before_mutation_rejects(self):
+        self.approve()
+        self.recheck_error = R5.ReleaseBlocked("Protected main advanced")
+        self.assert_rejected_without_writes("Protected main advanced")
+
+    def test_interrupted_at_every_mutating_boundary_then_recovered(self):
+        for boundary in range(self.total_writes()):
+            for mode in ("fail_before", "fail_after"):
+                with self.subTest(boundary=boundary, mode=mode):
+                    self.comments.clear()
+                    self.approve(RUN, 1)
+                    remote = FakeRemote()
+                    getattr(remote, mode)[boundary] = R5.ReleaseBlocked(
+                        "502 ambiguous response")
+                    if mode == "fail_before":
+                        # No observable effect: stop, do not blindly repeat.
+                        with self.assertRaisesRegex(R5.ReleaseBlocked,
+                                                    "no observable effect"):
+                            self.publish(remote, RUN, 1)
+                        self.assertEqual(len(remote.events), boundary + 1)
+                        self.approve(RUN + 1, 1, ident=500)
+                        remote.fail_before.clear()
+                        self.publish(remote, RUN + 1, 1)
+                    else:
+                        # Applied but ambiguous: re-read and carry on, once each.
+                        self.publish(remote, RUN, 1)
+                        self.assertEqual(len(remote.events), self.total_writes())
+                    self.assert_published(remote)
+                    self.assertEqual(len(set(
+                        e for e in remote.events if e.startswith("asset:"))),
+                        len(self.expected["assets"]))
+
+    def test_environment_verification_failure_precedes_every_mutation(self):
+        self.approve()
+        remote = FakeRemote()
+        def failing():
+            raise R5.ReleaseBlocked("Publication environment has no required reviewers")
+        with self.assertRaisesRegex(R5.ReleaseBlocked, "required reviewers"):
+            self.publish(remote, verify_env=failing)
+        self.assertEqual(remote.events, [])
+
+    def test_local_asset_tampering_blocks_upload(self):
+        self.approve()
+        remote = self.seed(2)
+        victim = sorted(self.expected["assets"])[0]
+        (self.assets / victim).write_bytes(b"tampered")
+        with self.assertRaisesRegex(R5.ReleaseBlocked, "Local release asset"):
+            self.publish(remote)
+        self.assertEqual(remote.events, [])
+
+    def test_expected_assets_match_the_staged_release_assets(self):
+        staged = {p.name: R5.hash_file(p) for p in self.assets.iterdir()}
+        self.assertEqual(staged, self.expected["assets"])
+        self.assertIn("assets.sha256", staged)
+
+    def test_no_destructive_operations_exist_in_the_remote_client(self):
+        for forbidden in ("delete", "remove", "overwrite", "force"):
+            self.assertFalse([n for n in dir(R5.GitHubRemote)
+                              if forbidden in n.lower()])
+        source = (ROOT / "scripts/release_publication.py").read_text()
+        self.assertNotIn('"DELETE"', source)
+        self.assertNotIn("--force", source)
+
+
+class GitHubRemoteClientTests(PublicationHarness):
+    def test_writes_use_expected_endpoints_and_payloads(self):
+        calls = []
+        def record(method, url, **kw):
+            calls.append((method, url, kw))
+            return {"sha": "7" * 40, "id": 9}
+        remote = R5.GitHubRemote()
+        with patch.object(R5, "api_write", side_effect=record):
+            remote.create_tag(self.expected)
+            remote.create_draft(self.expected)
+            remote.upload_asset(9, "release-lock.json", self.assets / "release-lock.json")
+            remote.publish(9)
+        (m1, u1, k1), (m2, u2, k2), (m3, u3, k3), (m4, u4, k4), (m5, u5, k5) = calls
+        self.assertEqual((m1, u1), ("POST", R5.API_ROOT + "repos/" + R5.REPOSITORY + "/git/tags"))
+        self.assertEqual(k1["body"]["object"], SHA)
+        self.assertEqual(k1["body"]["type"], "commit")
+        self.assertEqual(k1["body"]["message"], self.expected["tag_message"])
+        self.assertEqual(u2, R5.API_ROOT + "repos/" + R5.REPOSITORY + "/git/refs")
+        self.assertEqual(k2["body"], {"ref": "refs/tags/v1.0.0", "sha": "7" * 40})
+        self.assertEqual(m3, "POST")
+        self.assertTrue(k3["body"]["draft"] and not k3["body"]["prerelease"])
+        self.assertEqual(k3["body"]["target_commitish"], SHA)
+        self.assertEqual(k3["body"]["body"], self.expected["notes"])
+        self.assertTrue(u4.startswith(R5.UPLOAD_ROOT + "repos/" + R5.REPOSITORY +
+                                      "/releases/9/assets?name=release-lock.json"))
+        self.assertEqual(k4["raw"], (self.assets / "release-lock.json").read_bytes())
+        self.assertEqual((m5, k5["body"]), ("PATCH", {"draft": False, "prerelease": False}))
+
+    def test_snapshot_assembles_drafts_assets_and_annotated_tag(self):
+        def fake_api(path, **kw):
+            if path.endswith("git/ref/tags/v1.0.0"):
+                return {"ref": "refs/tags/v1.0.0",
+                        "object": {"type": "tag", "sha": "7" * 40}}
+            if path.endswith("git/tags/" + "7" * 40):
+                return {"tag": "v1.0.0", "sha": "7" * 40,
+                        "object": {"type": "commit", "sha": SHA}, "message": "m"}
+            raise AssertionError(path)
+        def fake_pages(path):
+            if path.endswith("/releases"):
+                return [{"id": 9, "tag_name": "v1.0.0", "draft": True},
+                        {"id": 8, "tag_name": "v0.9.0"}]
+            if path.endswith("/releases/9/assets"):
+                return [{"name": "a"}]
+            raise AssertionError(path)
+        with patch.object(R5, "api", side_effect=fake_api), \
+                patch.object(R5, "pages", side_effect=fake_pages):
+            snapshot = R5.GitHubRemote().snapshot()
+        self.assertEqual([r["id"] for r in snapshot["releases"]], [9])
+        self.assertEqual(snapshot["releases"][0]["assets"], [{"name": "a"}])
+        self.assertEqual(snapshot["tag"]["object"]["sha"], SHA)
+
+    def test_snapshot_fails_closed_on_malformed_listing(self):
+        with patch.object(R5, "api", return_value=None), \
+                patch.object(R5, "pages", return_value=["not-a-dict"]), \
+                self.assertRaises(R5.ReleaseBlocked):
+            R5.GitHubRemote().snapshot()
+
+    def test_write_failures_are_reported_not_swallowed(self):
+        import urllib.error
+        err = urllib.error.HTTPError("u", 502, "bad", {}, None)
+        with patch.dict(os.environ, {"GH_TOKEN": "x"}), \
+                patch.object(R5.urllib.request, "urlopen", side_effect=err), \
+                self.assertRaisesRegex(R5.ReleaseBlocked, "HTTP 502"):
+            R5.api_write("POST", "https://api.github.com/x", body={})
+        with patch.dict(os.environ, {"GH_TOKEN": "x"}), \
+                patch.object(R5.urllib.request, "urlopen", side_effect=TimeoutError()), \
+                self.assertRaisesRegex(R5.ReleaseBlocked, "unknown"):
+            R5.api_write("POST", "https://api.github.com/x", body={})
+
+
+class EnvironmentVerificationTests(unittest.TestCase):
+    ENV = {"name": "release-publication",
+           "protection_rules": [{"type": "required_reviewers",
+                                 "reviewers": [{"type": "User"}]}],
+           "deployment_branch_policy": {"protected_branches": False,
+                                        "custom_branch_policies": True}}
+    POLICIES = {"total_count": 1, "branch_policies": [{"name": "main", "type": "branch"}]}
+    RULESET = {"target": "tag", "enforcement": "active", "bypass_actors": [],
+               "conditions": {"ref_name": {"include": ["refs/tags/v*"], "exclude": []}},
+               "rules": [{"type": "deletion"}, {"type": "update"},
+                         {"type": "non_fast_forward"}]}
+
+    def test_complete_protection_set_passes(self):
+        R5.validate_publication_environment(self.ENV, self.POLICIES)
+        R5.validate_tag_ruleset([{"target": "branch"}, self.RULESET])
+        R5.validate_immutable_releases({"enabled": True})
+
+    def test_environment_gaps_fail_closed(self):
+        import copy
+        def env(**changes):
+            e = copy.deepcopy(self.ENV)
+            e.update(changes)
+            return e
+        cases = [
+            (None, self.POLICIES),
+            (env(protection_rules=[]), self.POLICIES),
+            (env(protection_rules=[{"type": "required_reviewers", "reviewers": []}]),
+             self.POLICIES),
+            (env(deployment_branch_policy={"protected_branches": True,
+                                           "custom_branch_policies": False}),
+             self.POLICIES),
+            (env(deployment_branch_policy=None), self.POLICIES),
+            (self.ENV, {"total_count": 2, "branch_policies": [
+                {"name": "main"}, {"name": "dev"}]}),
+            (self.ENV, {"total_count": 1, "branch_policies": [{"name": "dev"}]}),
+            (self.ENV, {"total_count": 1, "branch_policies": [
+                {"name": "main", "type": "tag"}]}),
+            (self.ENV, None),
+            (env(name="other"), self.POLICIES),
+        ]
+        for environment, policies in cases:
+            with self.subTest(environment=environment, policies=policies), \
+                    self.assertRaises(R5.ReleaseBlocked):
+                R5.validate_publication_environment(environment, policies)
+
+    def test_tag_ruleset_gaps_fail_closed(self):
+        import copy
+        def variant(**changes):
+            r = copy.deepcopy(self.RULESET)
+            r.update(changes)
+            return r
+        bad = [
+            [], None, [variant(enforcement="disabled")], [variant(target="branch")],
+            [variant(bypass_actors=[{"actor_id": 5}])],
+            [variant(rules=[{"type": "deletion"}])],
+            [variant(rules=[{"type": "update"}])],
+            [variant(conditions={"ref_name": {"include": ["refs/tags/release-*"],
+                                              "exclude": []}})],
+            [variant(conditions={"ref_name": {"include": ["refs/tags/v*"],
+                                              "exclude": ["refs/tags/v1.0.0"]}})],
+            [variant(conditions={})],
+        ]
+        for rulesets in bad:
+            with self.subTest(rulesets=rulesets), self.assertRaises(R5.ReleaseBlocked):
+                R5.validate_tag_ruleset(rulesets)
+
+    def test_immutable_releases_must_be_enabled(self):
+        for doc in (None, {}, {"enabled": False}, {"enabled": "true"}, []):
+            with self.subTest(doc=doc), self.assertRaises(R5.ReleaseBlocked):
+                R5.validate_immutable_releases(doc)
+
+    def test_verify_environment_reads_live_state_and_fails_on_api_error(self):
+        responses = {
+            "environments/release-publication": self.ENV,
+            "environments/release-publication/deployment-branch-policies": self.POLICIES,
+            "rulesets?targets=tag&per_page=100": [{"id": 4}],
+            "rulesets/4": self.RULESET,
+            "immutable-releases": {"enabled": True},
+        }
+        def fake(path, **kw):
+            return responses[path.split("repos/" + R5.REPOSITORY + "/", 1)[1]]
+        with patch.object(R5, "api", side_effect=fake):
+            R5.verify_environment()
+        def unavailable(path, **kw):
+            raise R5.ReleaseBlocked("GitHub verification API unavailable (HTTP 403)")
+        with patch.object(R5, "api", side_effect=unavailable), \
+                self.assertRaises(R5.ReleaseBlocked):
+            R5.verify_environment()
+
+
+class ProductionWiringTests(PublicationHarness):
+    def args(self):
+        import types
+        return types.SimpleNamespace(
+            source_sha=SHA, r4_run_id=R4, evidence_dir=self.root,
+            assets_dir=self.assets, approval_issue=ISSUE)
+
+    def test_preflight_completion_requires_this_attempt_success(self):
+        job = {"name": R5.PREFLIGHT_JOB_NAME, "status": "completed",
+               "conclusion": "success", "run_attempt": 2,
+               "completed_at": PREFLIGHT_DONE}
+        def reply(jobs):
+            return {"total_count": len(jobs), "jobs": jobs}
+        with patch.object(R5, "api", return_value=reply([job])) as call:
+            self.assertEqual(R5.preflight_completion(RUN, 2), PREFLIGHT_DONE)
+            self.assertIn("/actions/runs/%d/attempts/2/jobs" % RUN, call.call_args.args[0])
+        for jobs in ([], [dict(job, conclusion="failure")],
+                     [dict(job, run_attempt=1)], [job, job],
+                     [dict(job, completed_at=None)],
+                     [dict(job, name="another job")]):
+            with self.subTest(jobs=jobs), patch.object(R5, "api", return_value=reply(jobs)), \
+                    self.assertRaises(R5.ReleaseBlocked):
+                R5.preflight_completion(RUN, 2)
+        with patch.object(R5, "api", return_value={"total_count": 3, "jobs": [job]}), \
+                self.assertRaises(R5.ReleaseBlocked):
+            R5.preflight_completion(RUN, 2)
+
+    def test_approval_target_must_be_an_open_issue(self):
+        for issue in ({"state": "closed", "pull_request": None},
+                      {"state": "open", "pull_request": {}}, None):
+            with self.subTest(issue=issue), \
+                    patch.object(R5, "api", return_value=issue), \
+                    self.assertRaises(R5.ReleaseBlocked):
+                R5.approval_comments(ISSUE)
+        with patch.object(R5, "api", return_value={"state": "open", "pull_request": None}), \
+                patch.object(R5, "pages", return_value=[1]) as pages:
+            self.assertEqual(R5.approval_comments(ISSUE), [1])
+            self.assertIn("/issues/%d/comments" % ISSUE, pages.call_args.args[0])
+
+    def test_run_identity_is_taken_from_the_workflow_environment_only(self):
+        with patch.dict(os.environ, {"GITHUB_RUN_ID": "77", "GITHUB_RUN_ATTEMPT": "3"}):
+            self.assertEqual(R5.run_identity(), (77, 3))
+        for env in ({}, {"GITHUB_RUN_ID": "77"},
+                    {"GITHUB_RUN_ID": "0", "GITHUB_RUN_ATTEMPT": "1"},
+                    {"GITHUB_RUN_ID": "7x", "GITHUB_RUN_ATTEMPT": "1"}):
+            with self.subTest(env=env), patch.dict(os.environ, env, clear=True), \
+                    self.assertRaises(R5.ReleaseBlocked):
+                R5.run_identity()
+
+    def test_recheck_reuses_the_merged_f04_gate_and_rejects_its_failure(self):
+        from scripts import lifecycle_final_gate as gate
+        material = {
+            "state": {"SECURITY_DISPOSITION_TRUST_B64": b"t",
+                      "SECURITY_DISPOSITION_LIFECYCLE_B64": b"l",
+                      "SECURITY_DISPOSITION_LIFECYCLE_SIG_B64": b"s"},
+            "key_policy": b"{}", "owner_state": {"synthetic": True}}
+        fresh = {"lifecycle_sequence": 7, "lifecycle_sha256": LIFECYCLE["lifecycle_sha256"]}
+        run = {"id": R4, "repository": {"full_name": R5.REPOSITORY},
+               "path": R5.R4_WORKFLOW, "event": "workflow_dispatch",
+               "head_branch": "main", "head_sha": SHA, "status": "completed",
+               "conclusion": "success"}
+        def fake_api(path, **kw):
+            if path.endswith("/issues/18"):
+                return {"number": 18, "state": "closed", "pull_request": None}
+            return run
+        env = {"SECURITY_DISPOSITION_STATE_READ_TOKEN": "tok", "GITHUB_SHA": SHA}
+        with patch.dict(os.environ, env), patch.object(R5, "api", side_effect=fake_api), \
+                patch.object(R5, "pages", return_value=[]), \
+                patch.object(gate, "final_gate", return_value=fresh) as final:
+            recheck = R5.make_recheck(self.args(), material, LIFECYCLE)
+            result = recheck()
+            self.assertEqual(result["lifecycle"], LIFECYCLE)
+            self.assertEqual(result["content"], self.content)
+            kwargs = final.call_args.kwargs
+            self.assertEqual(kwargs["owner_state"], {"synthetic": True})
+            self.assertEqual(kwargs["bound_results"], [])
+            self.assertEqual(kwargs["source_sha"], SHA)
+            self.assertIsNotNone(kwargs["delivery_api"])
+            final.side_effect = gate.FinalGateError("Protected main advanced")
+            with self.assertRaisesRegex(R5.ReleaseBlocked, "no longer acceptable"):
+                recheck()
+            final.side_effect = None
+            # A reopened blocker, changed R4 run or modified evidence also stops it.
+            with patch.object(R5, "pages", return_value=[{"number": 5, "state": "open"}]), \
+                    self.assertRaises(R5.ReleaseBlocked):
+                recheck()
+        with patch.dict(os.environ, {"GITHUB_SHA": SHA}, clear=True), \
+                self.assertRaisesRegex(R5.ReleaseBlocked, "credential"):
+            R5.make_recheck(self.args(), material, LIFECYCLE)
+
+    def test_intent_summary_prints_the_exact_owner_directive(self):
+        snapshot = FakeRemote()
+        with patch.dict(os.environ, {"GITHUB_RUN_ID": str(RUN), "GITHUB_RUN_ATTEMPT": "1"}), \
+                patch.object(R5.GitHubRemote, "snapshot", return_value=snapshot.snapshot()):
+            text = R5.intent_summary(self.args(), self.summary, LIFECYCLE)
+        self.assertIn(self.directive(expires="<UTC YYYY-MM-DDTHH:MM:SSZ>"), text)
+        self.assertIn(self.content_digest, text)
+        self.assertIn("REVOKE_FOXDEN_RELEASE_V2 run=%d.1" % RUN, text)
+        broken = FakeRemote()
+        broken.create_tag(self.expected)
+        broken.tag["object"]["sha"] = "b" * 40
+        with patch.dict(os.environ, {"GITHUB_RUN_ID": str(RUN), "GITHUB_RUN_ATTEMPT": "1"}), \
+                patch.object(R5.GitHubRemote, "snapshot", return_value=broken.snapshot()), \
+                self.assertRaisesRegex(R5.ReleaseBlocked, "conflict"):
+            R5.intent_summary(self.args(), self.summary, LIFECYCLE)
+
+    def test_f04_interface_is_consumed_not_reimplemented(self):
+        import inspect
+        parameters = inspect.signature(R5.revalidate_current_dispositions).parameters
+        self.assertIsNone(parameters["capture"].default)
+        source = (ROOT / "scripts/release_publication.py").read_text()
+        self.assertIn("from scripts import lifecycle_final_gate as gate", source)
+        self.assertNotIn("def verify_owner_state", source)
+        self.assertNotIn("def verify_ledger_history", source)
+
+
+class R5WorkflowStaticTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        import yaml
+        cls.text = (ROOT / ".github/workflows/release-publish.yml").read_text()
+        cls.workflow = yaml.safe_load(cls.text)
+        cls.publish = cls.workflow["jobs"]["publish"]
+        cls.preflight = cls.workflow["jobs"]["preflight"]
+
+    def step_index(self, job, needle):
+        for index, step in enumerate(job["steps"]):
+            if needle in step.get("run", "") or needle in step.get("name", ""):
+                return index
+        self.fail("missing workflow step: " + needle)
+
+    def test_environment_verification_precedes_evidence_and_every_write(self):
+        steps = self.publish["steps"]
+        armed = self.step_index(self.publish, "PUBLISH v1.0.0")
+        environment = self.step_index(self.publish, "release_publication environment")
+        download = self.step_index(self.publish, "gh run download")
+        publish = self.step_index(self.publish, "release_publication publish")
+        self.assertLess(armed, environment)
+        self.assertLess(environment, download)
+        self.assertLess(download, publish)
+        self.assertEqual(publish, len(steps) - 1)
+        writers = [i for i, s in enumerate(steps)
+                   if "release_publication publish" in s.get("run", "")]
+        self.assertEqual(writers, [publish])
+
+    def test_no_shell_level_mutation_or_legacy_approval_remains(self):
+        for forbidden in ("git push", "git tag", "gh release create",
+                          "gh release upload", "gh release delete",
+                          "release_publication approval", "--force", "gh auth setup-git",
+                          "APPROVE_FOXDEN_RELEASE v1"):
+            code = "\n".join(line for line in self.text.splitlines()
+                             if not line.lstrip().startswith("#"))
+            self.assertNotIn(forbidden, code)
+
+    def test_permissions_concurrency_environment_and_secrets_are_preserved(self):
+        self.assertEqual(self.workflow["permissions"], {})
+        self.assertEqual(self.workflow["concurrency"], {
+            "group": "foxden-r5-publish-v1.0.0", "cancel-in-progress": False})
+        read_only = {"contents": "read", "actions": "read", "checks": "read",
+                     "issues": "read", "packages": "read", "attestations": "read"}
+        self.assertEqual(self.preflight["permissions"], read_only)
+        self.assertEqual(self.publish["permissions"], dict(read_only, contents="write"))
+        self.assertEqual(self.publish["environment"], {"name": "release-publication"})
+        self.assertEqual(self.publish["needs"], "preflight")
+        self.assertEqual(self.preflight["name"], R5.PREFLIGHT_JOB_NAME)
+        self.assertEqual(sorted(set(re.findall(r"secrets\.([A-Z_]+)", self.text))),
+                         ["RELEASE_PUBLICATION_ARMED",
+                          "SECURITY_DISPOSITION_STATE_READ_TOKEN"])
+        triggers = self.workflow.get("on", self.workflow.get(True))
+        self.assertEqual(list(triggers), ["workflow_dispatch"])
+        for forbidden in ("packages: write", "id-token", "actions: write",
+                          "administration", "pull-requests: write"):
+            self.assertNotIn(forbidden, self.text)
+
+    def test_preflight_emits_the_intent_read_only(self):
+        step = self.step_index(self.preflight, "--emit-intent")
+        self.assertIn("release_publication dispositions", self.preflight["steps"][step]["run"])
+        self.assertEqual(self.preflight["env"]["APPROVAL_ISSUE"],
+                         "${{ inputs.approval_issue }}")
+        self.assertNotIn("contents: write", json.dumps(self.preflight))
+        self.assertNotIn("release_publication publish", json.dumps(self.preflight))
 
 
 if __name__ == "__main__":
