@@ -38,3 +38,26 @@ torrents, VPN routing, clients, or prior images until an authorized rehearsal.
 8. Start prior databases/applications only after their exact state is restored.
 9. Start prior Jellyfin against its restored config and unchanged internal media paths.
 10. Validate authentication, counts, history, queues, seeding, VPN and clients.
+
+## Recovery metadata source identity
+
+`scripts/migration.py` binds backup manifests (`platform_version`, `source_commit`) and
+readiness reports to the source actually executing, never to a typed-in value:
+
+- **Version** is read from the source tree's root `VERSION` file (not a hard-coded constant).
+- **Commit** is the `HEAD` of a Git checkout whose top level is exactly the source tree and
+  whose tracked files are unmodified. A supplied `--source-commit` must be a full 40-character
+  lowercase SHA and must equal that `HEAD`; any other well-formed SHA is rejected.
+- **Exported source trees** (for example `git archive`) have a `VERSION` but no verifiable commit.
+  Backups record the version, `source_commit: unknown` (or the supplied SHA) and
+  `source_identity.commit_verified: false`.
+- **Packaged execution** without a `VERSION` file records `unknown` for both.
+- `--require-exact-source` (backup and readiness) is for acceptance-grade evidence. It requires a
+  clean Git checkout and rejects unknown, malformed, mismatched, dirty and unverifiable identities,
+  including exported or packaged trees. It also applies to dry runs. Use it with real acceptance runs.
+
+The manifest stays `schema: 2`; `source_identity` (`origin`, `commit_verified`) is an additive
+optional field. Older archives (for example `platform_version: 0.9.1`, `source_commit: unknown`)
+are still verified and restored unchanged. Verification and restoration never compare a manifest's
+historical source against the current tool; restore reports show both `backup_source` (historical)
+and `restore_utility_version` (the running tool).

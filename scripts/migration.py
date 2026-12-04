@@ -20,7 +20,10 @@ from typing import Any, Callable
 
 from foxden import ConfigError, load_env, validate
 
-PLATFORM_VERSION = "0.9.1"
+REPO_ROOT = Path(__file__).resolve().parents[1]
+VERSION_RE = re.compile(r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$")
+COMMIT_RE = re.compile(r"^[0-9a-f]{40}$")
+UNKNOWN = "unknown"
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 SAFE_ID_ENV = {"PUID", "PGID", "UID", "GID", "TZ", "UMASK", "UMASK_SET"}
 
@@ -440,7 +443,66 @@ def backup_sources(values: dict[str, str]) -> dict[str, Path]:
     return sources
 
 
-def _source_manifest(sources: dict[str, Path], source_commit: str) -> dict[str, Any]:
+def _git(root: Path, *args: str) -> str | None:
+    env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+    try:
+        result = subprocess.run(["git", "-C", str(root), *args], capture_output=True, text=True,
+                                env=env, timeout=30, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return result.stdout.strip() if result.returncode == 0 else None
+
+
+def resolve_source_identity(root: Path = REPO_ROOT, *, supplied_commit: str | None = None,
+                            supplied_version: str | None = None,
+                            require_exact: bool = False) -> dict[str, Any]:
+    """Bind recovery metadata to the source actually executing, never to a typed-in value.
+
+    The version always comes from the source tree's root VERSION file. The commit comes only
+    from Git HEAD of a clean checkout whose top level is exactly ``root``. An exported or
+    packaged tree has no verifiable commit: a supplied SHA is recorded as unverified and is
+    rejected when ``require_exact`` (acceptance-grade evidence) is set.
+    """
+    root = root.resolve()
+    if supplied_commit is not None and not COMMIT_RE.fullmatch(supplied_commit) \
+            and supplied_commit != UNKNOWN:
+        raise ConfigError("Source commit must be a full 40-character lowercase hexadecimal SHA.")
+    if supplied_commit == UNKNOWN and require_exact:
+        raise ConfigError("Acceptance-grade records require an exact source commit; 'unknown' is rejected.")
+    version_file = root / "VERSION"
+    version = version_file.read_text(encoding="utf-8").strip() if version_file.is_file() else None
+    if version is not None and not VERSION_RE.fullmatch(version):
+        raise ConfigError("Source VERSION file is not a valid MAJOR.MINOR.PATCH version.")
+    if supplied_version is not None and not VERSION_RE.fullmatch(supplied_version):
+        raise ConfigError("Source version must be MAJOR.MINOR.PATCH.")
+    if supplied_version is not None and version is not None and supplied_version != version \
+            and require_exact:
+        raise ConfigError(f"Supplied source version {supplied_version} does not match the source tree VERSION {version}.")
+    toplevel = _git(root, "rev-parse", "--show-toplevel")
+    head = _git(root, "rev-parse", "HEAD") if toplevel and Path(toplevel).resolve() == root else None
+    commit_verified = False
+    if head is not None and COMMIT_RE.fullmatch(head):
+        dirty = _git(root, "status", "--porcelain", "--untracked-files=no")
+        if dirty is None or dirty:
+            if require_exact:
+                raise ConfigError("Source checkout has uncommitted changes to tracked files; exact identity is impossible.")
+            origin, commit = "git-dirty", UNKNOWN
+        else:
+            if supplied_commit not in (None, UNKNOWN) and supplied_commit != head:
+                raise ConfigError(f"Supplied source commit {supplied_commit} does not match checkout HEAD {head}.")
+            origin, commit, commit_verified = "git", head, True
+    else:
+        origin = "export" if version is not None else "packaged"
+        commit = supplied_commit or UNKNOWN
+        if require_exact:
+            raise ConfigError("Exact source commit cannot be verified outside a clean Git checkout of this source tree.")
+    if require_exact and version is None:
+        raise ConfigError("Source VERSION file is missing; exact source version cannot be established.")
+    return {"version": version or supplied_version or UNKNOWN, "commit": commit,
+            "commit_verified": commit_verified, "origin": origin}
+
+
+def _source_manifest(sources: dict[str, Path], identity: dict[str, Any]) -> dict[str, Any]:
     files, roles = [], []
     for role, source in sorted(sources.items()):
         count, size = 0, 0
@@ -461,12 +523,17 @@ def _source_manifest(sources: dict[str, Path], source_commit: str) -> dict[str, 
                       "uid": getattr(source_details, "st_uid", None),
                       "gid": getattr(source_details, "st_gid", None),
                       "mtime_ns": source_details.st_mtime_ns})
-    return {"schema": 2, "platform_version": PLATFORM_VERSION, "source_commit": source_commit,
+    return {"schema": 2, "platform_version": identity["version"], "source_commit": identity["commit"],
+            "source_identity": {"origin": identity["origin"], "commit_verified": identity["commit_verified"]},
             "created_at": _utc(), "consistency": "writers-stopped", "roles": roles, "files": files}
 
 
 def create_backup(values: dict[str, str], destination: Path, *, execute: bool,
-                  writers_stopped: bool, source_commit: str = "unknown") -> Path | None:
+                  writers_stopped: bool, source_commit: str | None = None,
+                  require_exact_source: bool = False, source_root: Path = REPO_ROOT) -> Path | None:
+    identity = resolve_source_identity(source_root, supplied_commit=source_commit,
+                                       require_exact=require_exact_source) if (
+        execute or require_exact_source or source_commit is not None) else None
     sources = backup_sources(values)
     if not sources:
         raise ConfigError("No existing state directories were configured.")
@@ -475,6 +542,9 @@ def create_backup(values: dict[str, str], destination: Path, *, execute: bool,
         if destination == source or destination.is_relative_to(source) or source.is_relative_to(destination):
             raise ConfigError("Backup destination must not overlap a source directory.")
     print("Backup source plan (contents are not printed):")
+    if identity:
+        print(f"  source identity: version={identity['version']} commit={identity['commit']} "
+              f"verified={identity['commit_verified']} origin={identity['origin']}")
     for role, source in sources.items():
         print(f"  {role}: {source}")
     if not execute:
@@ -482,7 +552,8 @@ def create_backup(values: dict[str, str], destination: Path, *, execute: bool,
         return None
     if not writers_stopped:
         raise ConfigError("Refusing backup without --writers-stopped confirmation; live SQLite copying is unsafe.")
-    manifest = _source_manifest(sources, source_commit)
+    assert identity is not None
+    manifest = _source_manifest(sources, identity)
     manifest_bytes = (json.dumps(manifest, indent=2, sort_keys=True) + "\n").encode()
     destination.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
@@ -599,6 +670,10 @@ def _restore(archive: Path, destination: Path, *, apply_ownership: bool = False)
             "files_verified": len(manifest["files"]) - len(failures), "failures": failures,
             "result": "pass" if not failures else "fail",
             "ownership_applied": apply_ownership,
+            "backup_source": {"platform_version": manifest.get("platform_version", UNKNOWN),
+                              "source_commit": manifest.get("source_commit", UNKNOWN),
+                              "identity": manifest.get("source_identity")},
+            "restore_utility_version": resolve_source_identity(REPO_ROOT)["version"],
             "ownership_note": "Numeric ownership is recorded in the manifest; apply it only during operator-reviewed production restore."}
 
 
@@ -732,7 +807,15 @@ def load_evidence(path: Path | None) -> list[dict[str, Any]]:
 
 
 def readiness(values: dict[str, str], mode: str, evidence: list[dict[str, Any]] | None = None,
-              *, source_version: str = PLATFORM_VERSION, source_commit: str | None = None) -> dict[str, Any]:
+              *, source_version: str | None = None, source_commit: str | None = None,
+              require_exact_source: bool = False, source_root: Path = REPO_ROOT) -> dict[str, Any]:
+    identity = resolve_source_identity(source_root, supplied_commit=source_commit,
+                                       supplied_version=source_version, require_exact=require_exact_source)
+    source_version = source_version or identity["version"]
+    if source_version == UNKNOWN:
+        raise ConfigError("Source version is unknown; supply --source-version or run from a tree with a VERSION file.")
+    if require_exact_source:
+        source_commit = identity["commit"]
     checks: list[dict[str, Any]] = []
     try:
         validate(mode, values)
@@ -828,12 +911,16 @@ def main() -> int:
     ready.add_argument("--output", type=Path, required=True)
     ready.add_argument("--human-output", type=Path)
     ready.add_argument("--evidence", type=Path)
-    ready.add_argument("--source-version", default=PLATFORM_VERSION)
+    ready.add_argument("--source-version")
     ready.add_argument("--source-commit")
+    ready.add_argument("--require-exact-source", action="store_true",
+                       help="acceptance-grade: require a clean Git checkout and match supplied identity to it")
     backup = sub.add_parser("backup")
     backup.add_argument("--env", type=Path, required=True)
     backup.add_argument("--destination", type=Path, required=True)
-    backup.add_argument("--source-commit", default="unknown")
+    backup.add_argument("--source-commit")
+    backup.add_argument("--require-exact-source", action="store_true",
+                        help="acceptance-grade: require a clean Git checkout and reject unknown identity")
     backup.add_argument("--writers-stopped", action="store_true")
     backup.add_argument("--execute", action="store_true")
     verify = sub.add_parser("verify")
@@ -871,14 +958,16 @@ def main() -> int:
             _write_json(args.output, discover_sqlite_state(args.state_root), private=True)
         elif args.command == "readiness":
             report = readiness(load_env(args.env.resolve()), args.mode, load_evidence(args.evidence),
-                               source_version=args.source_version, source_commit=args.source_commit)
+                               source_version=args.source_version, source_commit=args.source_commit,
+                               require_exact_source=args.require_exact_source)
             _write_json(args.output, report)
             if args.human_output:
                 args.human_output.parent.mkdir(parents=True, exist_ok=True)
                 args.human_output.write_text(human_readiness(report), encoding="utf-8")
         elif args.command == "backup":
             create_backup(load_env(args.env.resolve()), args.destination, execute=args.execute,
-                          writers_stopped=args.writers_stopped, source_commit=args.source_commit)
+                          writers_stopped=args.writers_stopped, source_commit=args.source_commit,
+                          require_exact_source=args.require_exact_source)
         elif args.command == "verify":
             verify_backup(args.archive)
         elif args.command == "prepare-rehearsal":

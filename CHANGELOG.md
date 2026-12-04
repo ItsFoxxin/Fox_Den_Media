@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.9.11 - 2026-12-04
+
+### Fixed
+
+- Fixes #105: Bind recovery metadata to the actual reviewed source. Backup manifests and readiness reports no longer record the stale hard-coded platform version 0.9.1 or default to an unknown commit; the version comes from the source tree VERSION and the commit from the clean Git checkout HEAD, and a supplied SHA that does not match is rejected.
+
+### Validation and rollback
+
+- Add `--require-exact-source` for acceptance-grade backup and readiness: it rejects unknown, malformed, mismatched, dirty-checkout and unverifiable (exported or packaged) identities. Existing schema 2 manifests, including historical 0.9.1/unknown ones, still verify and restore unchanged, and restore reports now separate the historical backup source from the current restore utility version.
+- Regression tests use disposable synthetic Git repositories and fixtures only; no NAS, real backup or restore is involved.
+- Roll back through a separately reviewed source revision; no runtime image, NAS state or production service changes.
+
 ## 0.9.10 - 2026-12-04
 
 ### Fixed
