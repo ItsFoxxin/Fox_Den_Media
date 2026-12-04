@@ -19,7 +19,7 @@
 | **Integrated release source (R1–R5, NOT dispatched)** | R1/R2 metadata, immutable lock foundation [PR #79](https://github.com/ItsFoxxin/Fox_Den_Media/pull/79); R3 candidate publisher/R4 signed v2 consumer [PR #81](https://github.com/ItsFoxxin/Fox_Den_Media/pull/81); independent A/C security producer [PR #84](https://github.com/ItsFoxxin/Fox_Den_Media/pull/84), B verifier [PR #93](https://github.com/ItsFoxxin/Fox_Den_Media/pull/93) and finite-decimal fix [PR #95](https://github.com/ItsFoxxin/Fox_Den_Media/pull/95); R5 manual publication gate [PR #80](https://github.com/ItsFoxxin/Fox_Den_Media/pull/80). **All named source PRs merged to `dev`**, not permission to run their workflows. R6 production remains an independent approval boundary |
 | Current candidate hosted CI | [Monorepo](https://github.com/ItsFoxxin/Fox_Den_Media/actions/runs/43310773853), [CodeQL](https://github.com/ItsFoxxin/Fox_Den_Media/actions/runs/43310774108), [advisory Trivy](https://github.com/ItsFoxxin/Fox_Den_Media/actions/runs/43310773890) succeeded for observed `460cd507...` source; **PASS IN CI only**. Advisory Trivy builds and scans actual first-party container images on CI runners, but these results are **not authenticated R3-published OCI manifest-digest evidence**, do **not** establish independent signed R4 release-security acceptance, and are **not** isolated NAS runtime PASS or owner acceptance |
 | Historical NAS | Test51/Test57 used **older** code and images; their evidence is context only. Never attach their mount paths, credentials, project names, volumes or container instances to the new test. No new exact-SHA copied-state acceptance has been established |
-| Distinct security blockers | [#76 unresolved actual HIGH/CRITICAL image-CVE disposition](https://github.com/ItsFoxxin/Fox_Den_Media/issues/76); [#83 authentic R4 digest-security producer and A/B/C real-provenance acceptance](https://github.com/ItsFoxxin/Fox_Den_Media/issues/83); [F-03 reusable owner GO and partial-publication authorization](ghcr-publisher.md); [F-04 independent monotonic lifecycle continuity](release-publication-r5.md). Source implementations do not resolve actual release-security authorization |
+| Distinct security blockers | [#76 unresolved actual HIGH/CRITICAL image-CVE disposition](https://github.com/ItsFoxxin/Fox_Den_Media/issues/76); [#83 authentic R4 digest-security producer and A/B/C real-provenance acceptance](https://github.com/ItsFoxxin/Fox_Den_Media/issues/83); [F-03 publication authorization and recovery](release-publication-r5.md#f-03-run-bound-publication-authorization-v2-issue-100) (source implemented by Issue #100; operational acceptance and review pending); [F-04 independent monotonic lifecycle continuity](release-publication-r5.md). Source implementations do not resolve actual release-security authorization |
 | Operator references | [Earlier detailed NAS checklist](nas-current-dev-acceptance.md), [release checklist](release-1.0-checklist.md), [readiness](production-readiness.md), [compatibility](production-compatibility-0.9.md), [migration](production-migration-rehearsal.md), [recovery](recovery.md) |
 
 **Observed candidate ≠ authorized test freeze ≠ OWNER ACCEPTED.** A0 can inventory the current host and candidate deployment topology without freezing an executable rehearsal commit. For any later copied-state run, obtain a new explicit source/image/config/rollback approval and retain the exact commit in each result. If `dev` advances, do not silently relabel previous evidence as current.
@@ -296,12 +296,16 @@ an actual production deployment or an owner-approved test baseline.
   provenance, owner-controlled protected-environment/signer/trust settings,
   authorized R3 → A collection → independent B human review → C finalization,
   signed R4 acceptance and live owner-lifecycle proof remain unaccepted.
-- **[F-03 — reusable authorization/partial retry](ghcr-publisher.md)** and
-  [R5 publication GO reuse](release-publication-r5.md): existing source-/SHA-
-  scoped GO is **not guaranteed one-shot**. Partial candidate publication
-  or a stopped publication attempt may leave an authorization reusable.
-  Revoke/disable and independently review a scoped recovery plan; do
-  not silently re-dispatch or claim automatic single-use safeguards.
+- **[F-03 — publication authorization and recovery](release-publication-r5.md#f-03-run-bound-publication-authorization-v2-issue-100):**
+  Issue #100 replaces the reusable R5 approval with an approval bound to the
+  exact workflow run and attempt, and replaces the absence-only retry rule with
+  a resumable, fail-closed remote-state reconciler, in source. It remains a
+  release-security NO-GO until the owner configures the `refs/tags/v*` tag
+  ruleset, immutable releases and the `release-publication` environment, the
+  token capability for the environment self-check is established, and an
+  independent review completes. The **R3 candidate** approval is unchanged
+  (post-1.0.0, D5): keep "dispatch once, then revoke"; do not claim
+  single-use R3 safeguards.
 - **[F-04 — lifecycle continuity](security/owner-lifecycle-v2.md):**
   Issue #99 adds pinned owner lifecycle keys and an append-only lifecycle
   tag ledger in source. It remains a release-security NO-GO until the owner
@@ -320,7 +324,8 @@ complete consistent copied-state backup/empty restore, real VPN fail-closed,
 Auth/OIDC/live WebSocket, browser, Jellyfin/user history, client and rollback
 checks with redacted artifact hashes. Resolve or explicitly disposition #23
 and retain #76/#83/F-03/F-04 as independent release-security NO-GO until
-their own evidence/decisions. Obtain signed owner acceptance **before**
+their own evidence/decisions (F-03 and F-04: source implemented, operational
+acceptance and independent review pending). Obtain signed owner acceptance **before**
 separately approved `dev` → `main` source promotion.
 
 **Post-promotion sequence (not authorized):** only after separate source GO

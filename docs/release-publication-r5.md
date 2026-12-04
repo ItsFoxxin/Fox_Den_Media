@@ -1,6 +1,6 @@
 # Fox Den Media v1.0.0 — R5 controlled publication
 
-**Status: implementation proposal, not release authorization.** The artifact-first order was adopted in PR #63. Source promotion, release publication and NAS production remain independent, explicitly recorded approvals. This R5 PR changes no production system.
+**Status: implementation proposal, not release authorization.** The artifact-first order was adopted in PR #63. Source promotion, release publication and NAS production remain independent, explicitly recorded approvals. This R5 PR changes no production system. **Issue #100 source change (F-03):** publication authorization is now run-bound and publication is resumable; see [F-03 run-bound publication authorization v2](#f-03-run-bound-publication-authorization-v2-issue-100). Source implemented is **not** operational acceptance.
 
 ## Audited prerequisites
 
@@ -13,7 +13,7 @@ R5 is deliberately **fail closed** until approved R3 image publication and appro
 ## Included
 
 - `.github/workflows/release-publish.yml`: manually dispatched, main-only R5 workflow. No automatic push, tag, registry or Release triggers.
-- `scripts/release_publication.py`: current main/CI/blocker/R4/asset/registry validations, owner approval and digest-based release assets.
+- `scripts/release_publication.py`: current main/CI/blocker/R4/asset/registry validations, run-bound owner approval v2, release-content and authorization identities, the resumable remote-state reconciler, environment self-verification and digest-based release assets.
 - `tests/platform/test_release_publication.py`: offline failure fixtures, included in existing monorepo platform CI.
 - `docs/release-notes-1.0-template.md`: professional editable release-notes outline.
 - `docs/production-publication-boundary.md`: future R6 architecture without production credentials or deploy jobs.
@@ -28,9 +28,7 @@ R5 is deliberately **fail closed** until approved R3 image publication and appro
 4. Authorize R3 `.github/workflows/ghcr-candidates.yml` to build first-party Portal, Music (shared web/worker) and Media exactly once from the approved main SHA and publish **commit-identified candidate digests**, not a release tag.
 5. Implement/approve R4 `.github/workflows/ghcr-verify.yml` using the **shared** Trivy/SBOM/vulnerability policy. It must verify real published digests, upstream images, SBOM, trusted provenance, security findings, expiring exceptions, and no-rebuild integration. An R4 workflow-dispatch run against exact main SHA must complete `success`.
 6. Configure GitHub environment `release-publication` separately, restricting to `main` and requiring human reviewer(s), and set **environment-only** secret `RELEASE_PUBLICATION_ARMED` to `enabled`. Never set this secret at repository scope. **GitHub environment protections depend on repository visibility/plan; if required reviewers are unsupported, do not arm publication** until an equivalent separately reviewed control is available. This PR does not configure any repository settings.
-7. **After R4 success**, create a *dedicated release approval issue* and record an exact comment authored by repository owner `ItsFoxxin`, newer than the R4 verification, identifying the main SHA, lock checksum and R4 run:
-
-   `APPROVE_FOXDEN_RELEASE v1.0.0 main=<40-character-main-sha> lock_sha256=<64-character-sha256> r4_run_id=<run-id>`
+7. **After R4 success and after this run's preflight completes**, the owner posts a run-bound approval on the dedicated release approval issue for the exact workflow run and attempt (see the F-03 section below). The legacy reusable `APPROVE_FOXDEN_RELEASE v1.0.0 main=… lock_sha256=… r4_run_id=…` comment is **no longer accepted** and has no fallback. Every new run or rerun attempt needs a new approval.
 
    Owner approval does **not** replace environment required-reviewer approval, nor does it authorize NAS production.
 
@@ -65,13 +63,13 @@ R5 reconstructs the flattened original proofs in a private temporary directory, 
 
 **Owner configuration (not applied by this PR):** Repository variables `SECURITY_DISPOSITION_TRUST_B64`, `SECURITY_DISPOSITION_LIFECYCLE_B64`, `SECURITY_DISPOSITION_LIFECYCLE_SIG_B64`, `SECURITY_DISPOSITION_LIFECYCLE_SHA256` must be managed by the repository owner. The base64 fields are the exact trusted JSON and detached signature bytes; `SECURITY_DISPOSITION_LIFECYCLE_SHA256` is `sha256:<64-lowercase-hex>` of the original decoded lifecycle JSON. No review artifact may supply the keys or current lifecycle. The read-only *preview* job consumes its own freshly resolved GitHub Variables values; it cannot publish. **Immediately before the tag**, the required protected `release-publication` job re-reads all four variables from GitHub's live Variables API using **environment-only** secret `SECURITY_DISPOSITION_STATE_READ_TOKEN` with minimum necessary repository **Variables: read** access. It refuses missing permissions, changes since job-start variables, nonmatching lifecycle SHA, expired or revoked review and changes during verification. Never put that token in a repository-level secret, an artifact, a CLI flag or public logs. Owner must confirm the live variable API is accessible in its chosen GitHub plan/permissions; if not, keep publication disabled until a separately approved equivalent *live, owner-authenticated, anti-rollback* source exists.
 
-**New read-only CLI preflight:** `python -m scripts.release_publication dispositions --source-sha <sha> --r4-run-id <id>` runs after cryptographically verified R4 `bundle` and R2 validation. **Final protected publication check:** `python -m scripts.release_publication dispositions --source-sha <sha> --r4-run-id <id> --approval-issue <n> --final` runs after immutable release assets are staged and immediately before any tag/Release write. It also rechecks latest main, required checks, all issue blockers, R4, existing tag/Release absence and independent owner publication approval. Missing PR #93 verifier, R4 v2 evidence, review submission workflow, cryptographic signatures, owner trust/latest revocation source, or protected reviewer settings must **fail closed**; no R5 bypass mode exists.
+**New read-only CLI preflight:** `python -m scripts.release_publication dispositions --source-sha <sha> --r4-run-id <id>` runs after cryptographically verified R4 `bundle` and R2 validation. **Final protected publication check:** `python -m scripts.release_publication dispositions --source-sha <sha> --r4-run-id <id> --approval-issue <n> --final` runs after immutable release assets are staged and immediately before any tag/Release write. It re-reads the live owner state. Required checks, blockers and R4 are re-verified by `live_check`; the run-bound owner approval and remote tag/Release state are handled by the `publish` reconciler (F-03 section), not by this command. Missing PR #93 verifier, R4 v2 evidence, review submission workflow, cryptographic signatures, owner trust/latest revocation source, or protected reviewer settings must **fail closed**; no R5 bypass mode exists.
 
 **Integration status:** The independent A/B/C and R4 v2 source is merged into `dev`. R5 now checks the authenticated R3 → collection A → independent B → finalized C → R4 dispatch chain and binds each signed root/review/scan/C subject to its exact run attempt and raw original bytes. Synthetic tests exercise real merged verifier/producer handoff functions, including CRITICAL, HIGH and zero-record cases, but cannot certify live GitHub OIDC, signer custody, actual upstream vulnerability clearance or the complete real workflow. Future R5 publication and NAS/R6 production authorizations remain separate.
 
 ## Unresolved independent security-review limitations: F-03 and F-04
 
-**F-03 — reusable-GO:** The existing exact-text owner publication approval can remain reusable for the same main SHA, release lock and R4 run if an attempted operation stops before a tag/Release is published. Checking that the Issue comment is authentic and later than R4 does **not** make it a single-use authorization. This remains a **release-authorization design/operational blocker**; no automatic consumption/nonce/one-shot semantics were added to PR #80. A later owner decision and independently reviewed mitigation must precede real publication.
+**F-03 — reusable-GO: source corrected by Issue #100.** The legacy exact-text, SHA-scoped, reusable approval and the absence-only replay barrier have been removed; see the next section. **Operational acceptance is still pending:** the tag ruleset, immutable releases, environment protections and an independent review remain owner or reviewer actions, so F-03 is **implemented in source, not closed**.
 
 **F-04 — lifecycle anti-rollback:** Even an authentic, owner-signed, unexpired lifecycle can be replayed within its allowed window unless a separate independently anchored, monotonic latest-state channel is established. The protected publisher's Variables API re-read only *narrows stale-state exposure*. **Issue #99 source change:** lifecycle v2 is now verified against pinned owner lifecycle-signing keys read from the authenticated source commit and against the append-only `refs/tags/lifecycle/v2/` ledger head at B, C, R4 and both R5 `dispositions` modes; the variables are delivery copies only, and the final R5 check re-reads the ledger and rejects any change during verification. See [owner lifecycle v2](security/owner-lifecycle-v2.md). **F-04 remains open/NO-GO operationally** until the owner provisions the pinned key, genesis record, ledger rulesets and delivery variables and an independent review completes. The committed key policy is intentionally empty, so every lifecycle acceptance point fails closed until then.
 
@@ -105,7 +103,7 @@ R5 reconstructs the flattened original proofs in a private temporary directory, 
 | --- | --- | --- |
 | `source_sha` | Exact immutable 40-lowercase-hex `main` SHA, root VERSION=1.0.0 | Same SHA, still current main HEAD |
 | `r4_run_id` | Positive successful `ghcr-verify.yml` run ID for that SHA | Same authenticated run/artifact |
-| `approval_issue` | Dedicated release-approval GitHub Issue number | Same **open** non-PR Issue with owner approval |
+| `approval_issue` | Dedicated release-approval GitHub Issue number | Same **open** non-PR Issue holding the run-bound owner approval |
 | `publish` | `false` | `true` |
 | `confirmation` | Empty | `PUBLISH v1.0.0` exactly |
 
@@ -115,20 +113,20 @@ GitHub Actions supplies `GH_TOKEN` from `github.token`, plus `GITHUB_REPOSITORY`
 
 - Source-promotion approval on the R4 source authorization Issue: `FOX_DEN_SOURCE_PROMOTION_CONFIRMED <source_sha>`
 - Rollback verification on that same source Issue: `FOX_DEN_ROLLBACK_VERIFIED <source_sha> <previous_lock_sha256> <rollback_report_sha256>`
-- **Separate R5 publication approval** on the dedicated open release-approval Issue **after** successful R4: `APPROVE_FOXDEN_RELEASE v1.0.0 main=<source_sha> lock_sha256=<raw_release_lock_sha256> r4_run_id=<r4_run_id>`
+- **Separate R5 run-bound publication approval** on the dedicated open release-approval Issue, after this attempt's preflight has completed: `APPROVE_FOXDEN_RELEASE_V2 v1.0.0 run=<run_id>.<attempt> intent=sha256:<digest> lifecycle=<sequence>:sha256:<digest> expires=<UTC>`; revoke with `REVOKE_FOXDEN_RELEASE_V2 run=<run_id>.<attempt>`. The preflight job summary prints the exact values.
 
-The R5 script authenticates owner login `ItsFoxxin`, exact comment text, and a creation timestamp at least as recent as the successful R4 run's last update. Environment reviewer approval is an **additional** independent gate. These records are not NAS/R6 production authorization.
+The R5 script authenticates owner login `ItsFoxxin` **and** `author_association == OWNER`, requires an unedited comment, and applies the rules below. The environment reviewer approval is an **additional gate, not independent human authorization**: under the approved single-owner model the repository owner operates both the environment approval and this comment. These records are not NAS/R6 production authorization.
 
-**Pre-publication read-only checks:** Current `main` SHA and `1.0.0` metadata; Monorepo strict gate, CodeQL (python), CodeQL (javascript-typescript) and CodeQL required contexts on that SHA; merged PR #63 ordering; Issue #18 **closed** and no open `release-blocker`; exact successful R4 run; signed `foxden-r4-release-ready-v1.0.0` root bytes and complete SHA-256 manifest; authoritative R2 lock, rendered Compose, shared Music web/worker digest, each enabled upstream signer and report, accepted security/rollback/no-rebuild and real first-party GHCR manifest/provenance/SPDX. Independently verify `release-publication` reviewers, artifact retention, supported `gh >= 2.102.0`, and **absence** of any existing `v1.0.0` tag or Release. No authorized live R4/R5 handshake exists yet.
+**Pre-publication read-only checks:** Current `main` SHA and `1.0.0` metadata; Monorepo strict gate, CodeQL (python), CodeQL (javascript-typescript) and CodeQL required contexts on that SHA; merged PR #63 ordering; Issue #18 **closed** and no open `release-blocker`; exact successful R4 run; signed `foxden-r4-release-ready-v1.0.0` root bytes and complete SHA-256 manifest; authoritative R2 lock, rendered Compose, shared Music web/worker digest, each enabled upstream signer and report, accepted security/rollback/no-rebuild and real first-party GHCR manifest/provenance/SPDX. Independently verify `release-publication` reviewers, artifact retention, supported `gh >= 2.102.0`, and the live remote tag/Release state (`ABSENT`, `TAG_ONLY`, `DRAFT_PARTIAL`, `DRAFT_COMPLETE`, `PUBLISHED`; anything else is `CONFLICT`). No authorized live R4/R5 handshake exists yet.
 
 ## Manual runbook — when all dependencies are complete
 
 1. Select the R5 workflow on `main` and enter **full source SHA**, trusted `r4_run_id` and dedicated approval issue. Set `publish=false` to perform read-only evidence preflight.
 2. Verify the exact main SHA has successful **Monorepo strict gate**, **CodeQL (python)**, **CodeQL (javascript-typescript)** and **CodeQL** checks; no open release-blocker issues; successful trusted R4 run; approved shared security policy; complete checksum-bound evidence.
 3. Review supported architecture, no-rebuild integration, all real GHCR/upstream digests, provenance/SBOM verifications, final rollback identities, release notes and public sensitivity.
-4. Record the **separate owner release-publication approval** comment after R4 completes. Dispatch again with `publish=true` and `confirmation=PUBLISH v1.0.0`. Wait for human environment reviewer approval.
-5. The guarded publisher rechecks **live** main SHA, CI, blocker issues, R4 run, evidence, owner comment, registry digests and attestations before creating an annotated `v1.0.0` tag and GitHub Release with `--verify-tag`. It uploads locked release references, evidence and `assets.sha256`. It never rebuilds or retags GHCR images.
-6. If a tag or Release already exists, publication **fails without overwrite**. A partial tagged-but-unpublished result needs separately reviewed manual recovery, not an automatic retry. Read-only preview/verifier checks are repeatable.
+4. Dispatch with `publish=true` and `confirmation=PUBLISH v1.0.0`. When the preflight job finishes, compare the printed lifecycle with your own record, post the run-bound approval for exactly that run and attempt, and approve the protected environment.
+5. The guarded publisher verifies the environment protections, then reconciles remote state and, before every write (tag, draft, each asset, publish), re-reads the approval and re-verifies the lifecycle, protected source and evidence. It never rebuilds or retags GHCR images.
+6. After an interruption, dispatch a **new** run (or re-run all jobs) and post a **new** approval for it. Matching partial state resumes; anything else stops as `CONFLICT` and needs separately authorized manual remediation. Read-only preview/verifier checks are repeatable.
 
 **Idempotent read-only verification after publication:** given the preserved trusted R4 artifact at `release-evidence/`, run `python -m scripts.release_publication published --source-sha <approved-main-sha> --r4-run-id <r4-run-id>` with read-only GitHub access. This verifies the existing annotated `v1.0.0` tag's peeled commit SHA, public non-draft/non-prerelease Release identity, complete expected asset set and each GitHub asset SHA-256. It performs **no upload, tag move, update or new publication**; repeating it has the same result. Missing GitHub asset digests fail closed rather than claiming unverifiable integrity.
 
@@ -148,3 +146,109 @@ Publication has no production environment, production secrets, NAS runner, SSH/D
 - Obtain documented source-promotion and publication decisions, clear master issue #18 and all open release-blocker issues, and configure a reviewed, supported protected GitHub publication environment. All remain independent of R5 implementation CI.
 
 A fully green infrastructure PR is **not** authorization to release `v1.0.0`, publish packages, or access NAS production.
+
+## F-03 run-bound publication authorization v2 (Issue #100)
+
+**Status: implemented in source for independent review. Not operationally accepted, not a release authorization.** Nothing here was dispatched, configured or published.
+
+### Two identities, deliberately separate
+
+| Identity | Schema | Binds | Stability | Security purpose |
+| --- | --- | --- | --- | --- |
+| **Release-content identity** | `foxden.r5.release-content.v1` | repository, version, tag, exact source commit, release-lock digest, R4 run ID, SHA-256 of the signed `release-ready.json` root, SHA-256 of `assets.sha256` (the exact asset manifest) and SHA-256 of the release notes | Identical across every legitimate recovery attempt for the same content | Recorded in the annotated tag message, so a newly authorized retry can recognize an interrupted publication of exactly this content and refuse anything else |
+| **Run-specific authorization identity** | `foxden.r5.publication-authorization.v2` | the full content document and digest, the freshly verified F-04 lifecycle `(sequence, sha256)`, the R5 run ID, the run attempt and the approval issue | Changes whenever the run, attempt, lifecycle or any content field changes | The only value the owner's approval names (`intent=`); it makes an approval useless to any other run, attempt, lifecycle or content |
+
+Both are canonical-JSON SHA-256 digests (sorted keys, no whitespace). The run-specific digest is never the sole identity of the release tag, so a new run can legitimately resume. Lifecycle freshness is **not** inherited from the tag: every attempt verifies the F-04 lifecycle again, and a newer lifecycle cannot legitimize content whose R4, signed-review, source or lock evidence no longer verifies.
+
+### Approval directives
+
+`APPROVE_FOXDEN_RELEASE_V2 v1.0.0 run=<run_id>.<attempt> intent=sha256:<digest> lifecycle=<sequence>:sha256:<digest> expires=<UTC YYYY-MM-DDTHH:MM:SSZ>`
+
+`REVOKE_FOXDEN_RELEASE_V2 run=<run_id>.<attempt>`
+
+The publisher accepts a run only if the newest owner directive naming exactly this run and attempt is an approval that is:
+
+- authored by `ItsFoxxin` with `author_association == OWNER`, never edited (`updated_at == created_at`), and exactly matching the grammar (any other owner-authored comment carrying the `FOXDEN_RELEASE_V2` marker is rejected, not guessed at);
+- created strictly after this attempt's `preflight` job completed successfully in the same attempt (checked from the Actions jobs API);
+- unexpired, with `created < expires <= created + 24h`;
+- naming the recomputed authorization-intent digest and the freshly verified lifecycle `(sequence, sha256)`.
+
+Directives are ordered by `(created_at, comment id)`, so the result does not depend on listing order. The complete comment list is retrieved (pagination that cannot be proven complete fails closed). Comments from other users and directives for other runs are inert, so concurrent runs cannot authorize or revoke each other. Legacy `APPROVE_FOXDEN_RELEASE` text is inert and rejected.
+
+### Authorization before every GitHub write
+
+Every actual request that changes GitHub is its own write with its own authorization: the annotated tag **object**, the tag **reference**, the draft release, **each** asset upload and the publish flip. For each one the publisher runs, in order:
+
+1. select the next action from the observed remote state;
+2. authorize: API-budget check, live protection verification (below, uncached), the merged F-04 `lifecycle_final_gate.final_gate` (main still equals the source, key policy unchanged, a fresh complete ledger yields the same owner state, live delivery variables unchanged), local evidence re-validation and re-hashing, recomputation of the intent, and a fresh read of the approval comments. the complete live readiness check (`live_check`: workflow identity, `VERSION`, adopted policy, main tip, the complete source check history, Issue #18, release blockers and the R4 run) runs before **every** write, asset uploads included; no write kind is exempt (R07).
+3. **re-observe** the remote state and require the very same action on the very same target (tag object, tag reference, release id plus a fingerprint of its metadata and assets);
+4. write, then re-read and re-classify.
+
+Between steps 3 and 4 the REST API offers no transaction: a conflicting change can still land in that final gap. It is narrowed by the immediate re-observation and detected by the post-write reclassification, which stops without further writes; it is not eliminated and no atomicity is claimed. Authorization-time changes of the release (metadata, assets, a substituted release id, a conflicting or newly created reference) stop the run before the write.
+
+**Tag creation** is two separate writes. After the object is created it is read back and must be exactly the approved object (tag name, commit target, content identity) before the reference is authorized; the reference is created only if the tag is still absent. A lost response after object creation is resolved by reading the deterministic object id (fixed tagger time) read-only; if it cannot be found the run stops and does not repeat the write. A lost response after reference creation is resolved by re-reading the reference. Orphaned tag objects are never deleted and references are never force-moved.
+
+### Revocation durability (F03-R03)
+
+Comment evidence cannot be made durable by this publisher alone: a comment can be deleted, and the GitHub comment API keeps no history of deleted comments. Within the approved architecture (no extra storage, credential or permission) the properties actually enforced are:
+
+- **Sticky within an attempt.** After any authorization failure, including an observed revocation, every later authorization in that process fails without re-reading. Deleting the revocation afterwards cannot revive the approval.
+- **Observed directives cannot disappear or change.** Every owner directive for this run read at any earlier write must still be present, unchanged; otherwise publication stops. Deleting a revocation (or approval) between writes therefore stops the next write.
+- **Attempt binding.** An approval names one run and attempt, a run attempt executes the publisher once, and recovery needs a new run or attempt and a new explicit approval. Deleting a revocation is never reauthorization of a different attempt.
+- **Residual.** A revocation created **and deleted** before the publisher's next read is indistinguishable from none. The window is the interval between consecutive per-write reads. Owners who need a hard revoke-all should shorten the approval expiry or issue a new F-04 lifecycle (a newer lifecycle sequence invalidates every outstanding approval, because the approval binds the lifecycle). Whether comment revocation is acceptable as best-effort within the unobserved window is an **owner decision**.
+
+### Resumable reconciliation
+
+| State | Meaning | Authorized behavior |
+| --- | --- | --- |
+| `ABSENT` | No tag, no release | Create the annotated tag object, then (separately) its reference |
+| `TAG_ONLY` | Matching annotated tag to the approved commit, no release | Create the matching **draft** release |
+| `DRAFT_PARTIAL` | Matching draft, some expected assets uploaded and verified | Upload only the missing expected assets |
+| `DRAFT_COMPLETE` | Matching draft with the exact asset set | Publish it |
+| `PUBLISHED` | Matching published release, exact assets and digests | Success, no write, no approval needed |
+| `CONFLICT` | Anything else | Stop, no write |
+
+`CONFLICT` includes a lightweight tag, a tag targeting another commit or recording another content identity, a release without its tag, several releases, wrong title, notes or prerelease flag, a foreign, duplicate, not-fully-uploaded or digest-mismatched asset, a missing digest, and a published release with missing assets. A write that had no observable effect is not repeated, whatever the response said. Nothing is ever deleted, overwritten, force-moved or repaired automatically. The publisher uses the REST API only with the job's `contents: write` token; no `git push` or `gh release create` remains.
+
+### Release-note content contract (F03-R06)
+
+The approved body is the exact UTF-8 text of `release-notes.md` with trailing newlines removed (`release_body`). Carriage returns, NUL bytes, invalid UTF-8 and empty notes are refused, not normalized. The release-content identity hashes exactly those bytes, the draft is created with exactly that string, and classification (preflight, recovery and final verification alike) compares it for **exact equality**; any remote difference, including added whitespace or a trailing newline, is `CONFLICT`. The raw file is separately bound as a release asset. GitHub is not documented to rewrite release bodies, so no tolerance is built in; if GitHub were found to alter a body, publication would stop (fail closed) pending an owner-reviewed, explicit canonical form.
+
+### Protection model (F03-R04/R05)
+
+Verified live, uncached, before the first write **and again immediately before every write**, with any missing, malformed, unauthorized or incomplete response failing closed:
+
+| Control | Classification | Check |
+| --- | --- | --- |
+| Environment has identifiable required reviewers | **Mandatory** | at least one `User`/`Team` reviewer with an id |
+| Deployment restricted to exactly the branch policy `main` | **Mandatory** | custom policy, exactly one policy named `main` |
+| Active tag ruleset covering `refs/tags/v*` (or all tags) restricting update and deletion, no exclusions, no bypass actors | **Mandatory** | repository and inherited rulesets, paginated, detail read per ruleset |
+| Immutable releases enabled | **Mandatory** | `GET /immutable-releases` |
+| `RELEASE_PUBLICATION_ARMED` | Mandatory (existing) | confirmation step |
+| `prevent_self_review` | **Mandatory** (D-F03-03) | must be explicitly `false` in the single required-reviewers rule (single-owner approval model); missing, null or any other value fails closed |
+| `can_admins_bypass` | **Mandatory** | must be explicitly `false`; missing, null or truthy fails closed |
+| Repository owner is a required reviewer | **Mandatory** | a `User` reviewer whose login is the repository owner; exactly one required-reviewers rule (more than one is ambiguous and refused) |
+
+These checks run in `verify_environment`, the single protection boundary: the standalone `environment` workflow step, the up-front check, and before every write.
+
+The owner has intentionally chosen a single-owner approval model. The environment approval and the owner's run-bound comment are therefore two controls operated by the same human; they are **not** independent human authorization, and the comment is not a second person. Nothing here changes any GitHub setting.
+
+### Operational prerequisites (all UNVERIFIED; none configured by this change)
+
+1. Tag ruleset on `refs/tags/v*` restricting update and deletion (no bypass actors, no exclusions).
+2. Immutable releases enabled for the repository (plan availability UNVERIFIED).
+3. `release-publication` environment: required reviewers that include the repository owner, `prevent_self_review=false`, administrator bypass disabled, deployment restricted to the single branch policy `main`, environment-only `RELEASE_PUBLICATION_ARMED=enabled`, environment-only `SECURITY_DISPOSITION_STATE_READ_TOKEN`.
+4. F-04 owner provisioning (pinned key, genesis, ledger rulesets, delivery variables) from [owner lifecycle v2](security/owner-lifecycle-v2.md).
+5. **Endpoint permissions (documented findings and gaps).** GitHub documents `GET environments/{name}` and `.../deployment-branch-policies` as requiring the fine-grained permission *Actions: read* (the publish job already has `actions: read`; GITHUB_TOKEN support is not stated and is UNVERIFIED), and `GET rulesets` as *Metadata: read* (or no authentication for public repositories). The ruleset response includes `bypass_actors` **only to a caller with write access to the ruleset**, which the job token does not have, so the bypass-actor requirement is expected to fail closed. The permission for `GET immutable-releases` could not be confirmed from the documentation reachable here. **Least-privilege proposal (not implemented, needs owner and coordinator review):** an environment-only credential limited to *Administration: read* on this repository, used solely by the protection check. Without it publication stays fail-closed. Owner decision D-F03-02 approves the design of a dedicated read-only protection-check credential only; sufficiency of *Administration: read* for the complete contract (including `bypass_actors == []`, which is never defaulted when the field is omitted) is not established, nothing is provisioned, and **operational publication remains blocked** until that separate design problem is resolved without weakening any requirement.
+
+### Workflow reruns
+
+The R5 evidence artifact is named per attempt (`r5-validated-evidence-<run_attempt>`) in both jobs, and the publisher requires that the `preflight` job it binds the approval to ran successfully **in the same attempt**. "Re-run all jobs" produces a fresh preflight, artifact and intent; "Re-run failed jobs" cannot reuse the previous attempt's preflight or artifact and fails closed. Evidence is re-extracted and fully re-verified (signed R4 root, hashes) in the publish job regardless.
+
+### Limitations
+
+- Concurrency: the existing group `foxden-r5-publish-v1.0.0` (no cancellation) is preserved. Authorization is per run, so even without it only the approved run could write.
+- The interval between the last re-observation and the write cannot be made atomic over REST; see the sequence above.
+- A failed upload that leaves a partial asset is `CONFLICT` (never overwritten or deleted); remediation is a separately authorized manual action.
+- API budget (R07): with the complete chain at every write, one write costs about 28 job-token REST calls (protections 5, F-04 gate about 4 plus the ledger tag objects once per attempt, live readiness 5, approval comments 2, three remote observations 12); delivery variables use the separate state-read token. The `GITHUB_TOKEN` primary limit is 1,000 requests per hour per repository (15,000 on GitHub Enterprise Cloud; plan UNVERIFIED). Before every write the publisher reads `/rate_limit` (not itself counted) and stops below a floor of 150, so one attempt completes roughly 28 writes (the three tag/draft writes, the publish flip, and about 24 asset uploads); a larger asset set, or other workflows spending the same hourly budget, stops the run cleanly and it resumes under a new attempt and a new approval. No check is ever skipped to save budget. Scoped optimization proposals (none implemented) are in the private report.
+- R3 candidate approval hardening remains deferred until after 1.0.0 (D5). A compromised owner account remains out of scope.
