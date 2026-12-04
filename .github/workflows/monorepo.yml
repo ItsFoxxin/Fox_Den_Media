@@ -199,12 +199,26 @@ jobs:
         run: mkdir -p reports && python -m pytest tests/platform/test_migration.py -q --junitxml=reports/migration.xml
       - name: Exercise CLI archive restore and rollback with synthetic state
         run: |
-          mkdir -p "$RUNNER_TEMP/source/music" "$RUNNER_TEMP/source/qbit/BT_backup" "$RUNNER_TEMP/backups" reports
+          mkdir -p "$RUNNER_TEMP/backups" reports
+          for role in secrets portal music staging downloads media qbit/BT_backup gluetun; do
+            mkdir -p "$RUNNER_TEMP/source/$role"
+          done
           printf 'synthetic-sqlite-fixture' > "$RUNNER_TEMP/source/music/foxden-music.db"
           printf 'synthetic-resume-fixture' > "$RUNNER_TEMP/source/qbit/BT_backup/example.fastresume"
-          printf 'MUSIC_CONFIG_PATH=%s\nQBIT_CONFIG_PATH=%s\n' \
-            "$RUNNER_TEMP/source/music" "$RUNNER_TEMP/source/qbit" > "$RUNNER_TEMP/rehearsal.env"
-          python scripts/migration.py backup --env "$RUNNER_TEMP/rehearsal.env" \
+          for role in secrets portal staging downloads media gluetun; do
+            printf 'synthetic-%s-fixture' "$role" > "$RUNNER_TEMP/source/$role/state.bin"
+          done
+          {
+            printf 'FOXDEN_SECRETS_DIR=%s\n' "$RUNNER_TEMP/source/secrets"
+            printf 'PORTAL_CONFIG_PATH=%s\n' "$RUNNER_TEMP/source/portal"
+            printf 'MUSIC_CONFIG_PATH=%s\n' "$RUNNER_TEMP/source/music"
+            printf 'MUSIC_STAGING_PATH=%s\n' "$RUNNER_TEMP/source/staging"
+            printf 'MUSIC_DOWNLOAD_PATH=%s\n' "$RUNNER_TEMP/source/downloads"
+            printf 'MEDIA_CONFIG_PATH=%s\n' "$RUNNER_TEMP/source/media"
+            printf 'QBIT_CONFIG_PATH=%s\n' "$RUNNER_TEMP/source/qbit"
+            printf 'GLUETUN_CONFIG_PATH=%s\n' "$RUNNER_TEMP/source/gluetun"
+          } > "$RUNNER_TEMP/rehearsal.env"
+          python scripts/migration.py backup --mode full-managed --env "$RUNNER_TEMP/rehearsal.env" \
             --destination "$RUNNER_TEMP/backups" --source-commit "$GITHUB_SHA" --writers-stopped --execute
           archive="$(find "$RUNNER_TEMP/backups" -maxdepth 1 -name 'foxden-state-*.tar.gz' -print -quit)"
           python scripts/migration.py verify "$archive"

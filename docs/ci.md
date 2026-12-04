@@ -85,7 +85,7 @@ a required codec is unavailable, installation fails. Recover by reviewing a
 new package version and its signed index; never fall back to whatever FFmpeg
 is preinstalled. Ubuntu Noble's repository is maintained for its supported
 life, but permanent retention of a specific historical package is not
-guaranteed. The 0.9.11 Compose image defaults in this draft reference images
+guaranteed. The 0.9.12 Compose image defaults in this draft reference images
 that have not been published; they do not authorize image publication or use.
 
 ## Version and release process

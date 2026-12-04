@@ -132,8 +132,8 @@ Acceptance-grade runs must use a clean dedicated checkout of the exact approved 
 
 Migration CLI examples (the second, fourth and fifth commands **write** only in the separately authorized isolated rehearsal; replace ALL placeholders, do NOT run now):
 
-    python -B scripts/migration.py backup --env "$REHEARSAL_ENV" --destination /ABSOLUTE/PRIVATE/acceptance-backups
-    python -B scripts/migration.py backup --env "$REHEARSAL_ENV" --destination /ABSOLUTE/PRIVATE/acceptance-backups --source-commit EXACT_APPROVED_SHA --require-exact-source --writers-stopped --execute
+    python -B scripts/migration.py backup --mode full-managed --env "$REHEARSAL_ENV" --destination /ABSOLUTE/PRIVATE/acceptance-backups
+    python -B scripts/migration.py backup --mode full-managed --env "$REHEARSAL_ENV" --destination /ABSOLUTE/PRIVATE/acceptance-backups --source-commit EXACT_APPROVED_SHA --require-exact-source --writers-stopped --execute
     python -B scripts/migration.py verify /ABSOLUTE/PRIVATE/acceptance-backups/foxden-state-TIMESTAMP.tar.gz
     python -B scripts/migration.py restore-rehearsal /ABSOLUTE/PRIVATE/acceptance-backups/foxden-state-TIMESTAMP.tar.gz --destination /ABSOLUTE/EMPTY/restore --report /ABSOLUTE/PRIVATE/reports/restore.json --execute
     python -B scripts/migration.py rollback-rehearsal /ABSOLUTE/PRIVATE/acceptance-backups/foxden-state-TIMESTAMP.tar.gz --destination /ABSOLUTE/EMPTY/rollback --report /ABSOLUTE/PRIVATE/reports/rollback.json --execute

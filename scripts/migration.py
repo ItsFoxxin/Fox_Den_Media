@@ -18,7 +18,7 @@ from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 from typing import Any, Callable
 
-from foxden import ConfigError, load_env, validate
+from foxden import MODES, ConfigError, load_env, validate
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 VERSION_RE = re.compile(r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$")
@@ -433,14 +433,159 @@ def docker_inventory(runner: Callable[..., Any] = subprocess.run) -> dict[str, A
     }
 
 
-def backup_sources(values: dict[str, str]) -> dict[str, Path]:
-    sources = {}
+JELLYFIN_ROLES = frozenset({"jellyfin-config", "jellyfin-cache", "jellyfin-media"})
+COVERAGE_SCHEMA = 1
+_COVERAGE_HINTS = {
+    "missing-key": "Set the variable in the environment file.",
+    "blank": "Set the variable to an absolute host directory.",
+    "placeholder": "Replace the CHANGE_ME placeholder with the real absolute host directory.",
+    "not-absolute": "Use an absolute host directory.",
+    "nonexistent": "Restore or create the directory before backing up; it is never treated as disabled.",
+    "not-directory": "The path must be a directory, not another kind of filesystem object.",
+    "inaccessible": "Grant the backup user read and traverse access; coverage is never reduced.",
+    "unreadable-entry": "Grant the backup user read access to every entry in the role.",
+    "contains-symlink": "Backup source contains a symlink; review it explicitly and remove or replace it.",
+    "inapplicable-configured": ("The role is configured but is not part of the declared deployment. "
+                                "Declare it (--with-jellyfin for Jellyfin roles, or the --mode "
+                                "matching the deployed Compose profiles) or unset the variable."),
+    "ambiguous-service-configuration": ("PORTAL_MODULES_JSON disagrees with --mode. Declare the mode "
+                                        "that matches the deployed services, or correct the variable."),
+}
+
+
+def required_backup_roles(mode: str, with_jellyfin: bool = False) -> set[str]:
+    """Application recovery datasets a backup of this declared deployment must contain.
+
+    Derived only from the supported deployment modes (the same table host-inventory uses, which
+    mirrors the Compose profiles in foxden.MODES) intersected with BACKUP_ROLES. Whether a
+    service is enabled comes from the declared mode, never from whether its path exists.
+    """
+    if mode not in MODE_INVENTORY_ROLES:
+        raise ConfigError("Unknown deployment mode; choose one of: " + ", ".join(sorted(MODE_INVENTORY_ROLES)) + ".")
+    selected = set(MODE_INVENTORY_ROLES[mode]) | (set(JELLYFIN_ROLES) if with_jellyfin else set())
+    return selected & BACKUP_ROLES
+
+
+def large_data_roles_for(mode: str, with_jellyfin: bool = False) -> set[str]:
+    """Large-data roles of the declared deployment: protected separately, never in the archive."""
+    required = set(MODE_INVENTORY_ROLES[mode]) | (set(JELLYFIN_ROLES) if with_jellyfin else set())
+    return required & LARGE_DATA_ROLES
+
+
+def _check_required_root(raw: str | None) -> tuple[Path | None, str | None]:
+    """Return (resolved directory, failure code) for one required role's configured value."""
+    if raw is None:
+        return None, "missing-key"
+    raw = raw.strip()
+    if not raw:
+        return None, "blank"
+    if raw.startswith("CHANGE_ME"):
+        return None, "placeholder"
+    path = Path(raw).expanduser()
+    if not path.is_absolute():
+        return None, "not-absolute"
+    try:
+        details = os.stat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return None, "nonexistent"
+    except OSError:
+        return None, "inaccessible"
+    if not stat.S_ISDIR(details.st_mode):
+        return None, "not-directory"
+    resolved = path.resolve()
+    if not os.access(resolved, os.R_OK | os.X_OK):
+        return None, "inaccessible"
+    problems: list[OSError] = []
+    for root, dirs, names in os.walk(resolved, onerror=problems.append, followlinks=False):
+        for name in (*dirs, *names):
+            if os.path.islink(os.path.join(root, name)):
+                return None, "contains-symlink"
+        if any(not os.access(os.path.join(root, name), os.R_OK | os.X_OK) for name in dirs) or \
+                any(not os.access(os.path.join(root, name), os.R_OK) for name in names):
+            return None, "unreadable-entry"
+    if problems:
+        return None, "unreadable-entry"
+    return resolved, None
+
+
+def backup_coverage_plan(values: dict[str, str], mode: str, *, with_jellyfin: bool = False) -> dict[str, Any]:
+    """Decide backup coverage for the declared deployment or raise before anything is written.
+
+    Every required role must be configured, a real accessible directory and fully readable. An
+    empty directory is valid. A missing path is a failure, never evidence that a service is
+    disabled. Roles outside the declared deployment must be unconfigured (a configured one is
+    ambiguous). Diagnostics name roles and variables only, never paths or file names.
+    """
+    required = required_backup_roles(mode, with_jellyfin)
+    failures: list[tuple[str, str, str]] = []
+    sources: dict[str, Path] = {}
+    empty: list[str] = []
     for role, key in PATH_ROLES.items():
-        if role in BACKUP_ROLES and values.get(key, "").strip():
-            path = Path(values[key]).expanduser().resolve()
-            if path.exists():
-                sources[role] = path
-    return sources
+        if role not in BACKUP_ROLES:
+            continue
+        if role in required:
+            resolved, code = _check_required_root(values.get(key))
+            if code:
+                failures.append((role, key, code))
+            else:
+                assert resolved is not None
+                sources[role] = resolved
+                if not any(resolved.iterdir()):
+                    empty.append(role)
+        elif values.get(key, "").strip():
+            failures.append((role, key, "inapplicable-configured"))
+    raw_modules = values.get("PORTAL_MODULES_JSON", "").strip()
+    if raw_modules:
+        try:
+            decoded = json.loads(raw_modules)
+            ids = {item.get("id") for item in decoded if isinstance(item, dict)} if isinstance(decoded, list) else None
+        except json.JSONDecodeError:
+            ids = None
+        if ids != set(MODES[mode]["modules"]):
+            failures.append(("deployment", "PORTAL_MODULES_JSON", "ambiguous-service-configuration"))
+    if failures:
+        lines = [f"Refusing incomplete or ambiguous backup coverage for mode '{mode}'"
+                 f"{' with Jellyfin' if with_jellyfin else ''}; no archive was created or accepted:"]
+        lines += [f"  - {role} ({key}): {code}. {_COVERAGE_HINTS[code]}" for role, key, code in failures]
+        lines.append("Fix every item above and re-run; there is no option to skip required coverage.")
+        raise ConfigError("\n".join(lines))
+    return {
+        "mode": mode, "with_jellyfin": with_jellyfin, "sources": sources, "empty_roles": sorted(empty),
+        "coverage": {
+            "schema": COVERAGE_SCHEMA, "status": "complete", "mode": mode, "with_jellyfin": with_jellyfin,
+            "required_roles": sorted(required), "covered_roles": sorted(sources),
+            "inapplicable_roles": sorted(BACKUP_ROLES - required),
+            "large_data_roles_excluded": sorted(large_data_roles_for(mode, with_jellyfin)),
+        },
+    }
+
+
+def backup_sources(values: dict[str, str], mode: str, *, with_jellyfin: bool = False) -> dict[str, Path]:
+    return backup_coverage_plan(values, mode, with_jellyfin=with_jellyfin)["sources"]
+
+
+def archive_coverage(manifest: dict[str, Any]) -> dict[str, Any]:
+    """Coverage recorded in a manifest. Archives made before B-02 record none and stay unproven."""
+    if "coverage" not in manifest:
+        return {"status": "not-recorded",
+                "note": "Archive predates required-coverage enforcement; completeness was never established."}
+    record = manifest["coverage"]
+    roles = {item.get("role") for item in manifest.get("roles", []) if isinstance(item, dict)}
+    valid = (isinstance(record, dict) and record.get("schema") == COVERAGE_SCHEMA
+             and record.get("status") == "complete"
+             and record.get("mode") in MODE_INVENTORY_ROLES
+             and isinstance(record.get("with_jellyfin"), bool)
+             and all(isinstance(record.get(key), list) and all(isinstance(item, str) for item in record[key])
+                     for key in ("required_roles", "covered_roles", "inapplicable_roles",
+                                 "large_data_roles_excluded")))
+    if valid:
+        valid = (set(record["required_roles"]) == required_backup_roles(record["mode"], record["with_jellyfin"])
+                 and set(record["covered_roles"]) == set(record["required_roles"]) == roles)
+    if not valid:
+        raise ConfigError("Backup coverage record is invalid or inconsistent with the archived roles.")
+    return {"status": "recorded-complete", "mode": record["mode"], "with_jellyfin": record["with_jellyfin"],
+            "required_roles": record["required_roles"],
+            "large_data_roles_excluded": record["large_data_roles_excluded"]}
 
 
 def _git(root: Path, *args: str) -> str | None:
@@ -569,7 +714,8 @@ def resolve_source_identity(root: Path = REPO_ROOT, *, supplied_commit: str | No
             "commit_verified": verified, "origin": origin, "ambiguity": ambiguity}
 
 
-def _source_manifest(sources: dict[str, Path], identity: dict[str, Any]) -> dict[str, Any]:
+def _source_manifest(sources: dict[str, Path], identity: dict[str, Any],
+                     coverage: dict[str, Any] | None = None) -> dict[str, Any]:
     files, roles = [], []
     for role, source in sorted(sources.items()):
         count, size = 0, 0
@@ -593,18 +739,18 @@ def _source_manifest(sources: dict[str, Path], identity: dict[str, Any]) -> dict
     return {"schema": 2, "platform_version": identity["version"], "source_commit": identity["commit"],
             "source_identity": {"origin": identity["origin"], "commit_verified": identity["commit_verified"],
                                 "ambiguity": identity["ambiguity"]},
-            "created_at": _utc(), "consistency": "writers-stopped", "roles": roles, "files": files}
+            "created_at": _utc(), "consistency": "writers-stopped", "roles": roles, "files": files,
+            **({"coverage": coverage} if coverage is not None else {})}
 
 
-def create_backup(values: dict[str, str], destination: Path, *, execute: bool,
-                  writers_stopped: bool, source_commit: str | None = None,
+def create_backup(values: dict[str, str], destination: Path, *, mode: str, execute: bool,
+                  writers_stopped: bool, with_jellyfin: bool = False, source_commit: str | None = None,
                   require_exact_source: bool = False, source_root: Path = REPO_ROOT) -> Path | None:
     identity = resolve_source_identity(source_root, supplied_commit=source_commit,
                                        require_exact=require_exact_source) if (
         execute or require_exact_source or source_commit is not None) else None
-    sources = backup_sources(values)
-    if not sources:
-        raise ConfigError("No existing state directories were configured.")
+    plan = backup_coverage_plan(values, mode, with_jellyfin=with_jellyfin)
+    sources = plan["sources"]
     destination = destination.expanduser().resolve()
     for source in sources.values():
         if destination == source or destination.is_relative_to(source) or source.is_relative_to(destination):
@@ -615,13 +761,21 @@ def create_backup(values: dict[str, str], destination: Path, *, execute: bool,
               f"verified={identity['commit_verified']} origin={identity['origin']}")
     for role, source in sources.items():
         print(f"  {role}: {source}")
+    coverage = plan["coverage"]
+    print(f"Required coverage complete for mode={mode} with_jellyfin={with_jellyfin}: "
+          + ", ".join(coverage["required_roles"]))
+    if plan["empty_roles"]:
+        print("  note: required directories that are empty but valid: " + ", ".join(plan["empty_roles"]))
+    if coverage["large_data_roles_excluded"]:
+        print("  large-data roles are NOT in this archive and need separate protection: "
+              + ", ".join(coverage["large_data_roles_excluded"]))
     if not execute:
         print("Dry run only. Quiesce all writers and repeat with --writers-stopped --execute.")
         return None
     if not writers_stopped:
         raise ConfigError("Refusing backup without --writers-stopped confirmation; live SQLite copying is unsafe.")
     assert identity is not None
-    manifest = _source_manifest(sources, identity)
+    manifest = _source_manifest(sources, identity, coverage)
     manifest_bytes = (json.dumps(manifest, indent=2, sort_keys=True) + "\n").encode()
     destination.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
@@ -700,7 +854,14 @@ def verify_backup(archive: Path) -> bool:
                 raise ConfigError("Backup contains an unsafe member.")
             if member.isfile() and member.name not in expected_members:
                 raise ConfigError(f"Backup contains an unmanifested file: {member.name}")
+        recorded = archive_coverage(manifest)
     print(f"Backup verified: {archive.name} ({len(manifest['files'])} files)")
+    if recorded["status"] == "recorded-complete":
+        print("  coverage recorded complete at creation for mode " + recorded["mode"]
+              + " (integrity checks do not re-establish coverage against a live deployment)")
+    else:
+        print("  coverage NOT recorded: this archive predates required-coverage enforcement; "
+              "integrity is verified but completeness is not established")
     return True
 
 
@@ -738,6 +899,7 @@ def _restore(archive: Path, destination: Path, *, apply_ownership: bool = False)
             "files_verified": len(manifest["files"]) - len(failures), "failures": failures,
             "result": "pass" if not failures else "fail",
             "ownership_applied": apply_ownership,
+            "backup_coverage": archive_coverage(manifest),
             "backup_source": {"platform_version": manifest.get("platform_version", UNKNOWN),
                               "source_commit": manifest.get("source_commit", UNKNOWN),
                               "identity": manifest.get("source_identity")},
@@ -998,6 +1160,10 @@ def main() -> int:
     backup = sub.add_parser("backup")
     backup.add_argument("--env", type=Path, required=True)
     backup.add_argument("--destination", type=Path, required=True)
+    backup.add_argument("--mode", choices=tuple(sorted(MODE_INVENTORY_ROLES)), required=True,
+                        help="declared deployment mode; selects the required recovery datasets")
+    backup.add_argument("--with-jellyfin", action="store_true",
+                        help="the deployment also runs the optional Jellyfin profile")
     backup.add_argument("--source-commit")
     backup.add_argument("--require-exact-source", action="store_true",
                         help="acceptance-grade: require a clean Git checkout and reject unknown identity")
@@ -1045,7 +1211,8 @@ def main() -> int:
                 args.human_output.parent.mkdir(parents=True, exist_ok=True)
                 args.human_output.write_text(human_readiness(report), encoding="utf-8")
         elif args.command == "backup":
-            create_backup(load_env(args.env.resolve()), args.destination, execute=args.execute,
+            create_backup(load_env(args.env.resolve()), args.destination, mode=args.mode,
+                          with_jellyfin=args.with_jellyfin, execute=args.execute,
                           writers_stopped=args.writers_stopped, source_commit=args.source_commit,
                           require_exact_source=args.require_exact_source)
         elif args.command == "verify":

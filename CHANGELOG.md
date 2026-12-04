@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.9.12 - 2026-12-04
+
+### Fixed
+
+- Fixes #107: Enforce required backup dataset coverage. `backup_sources()` silently dropped blank, absent or missing application state, so an incomplete archive could be represented as a complete recovery point. `migration.py backup` now requires a declared `--mode` (and `--with-jellyfin` for the optional profile), derives the required recovery datasets from the supported deployment modes, and refuses in both dry-run and execution, before any archive is created, when a required dataset is missing, blank, non-directory, inaccessible, unreadable, symlinked or ambiguously configured.
+
+### Validation and rollback
+
+- Empty valid directories remain covered, large-data roles stay separate, diagnostics name roles and variables without paths or values, new manifests record an additive `coverage` object, and pre-existing archives still verify and restore but are reported as `coverage: not-recorded` rather than complete. B-01 exact source identity, checksum/integrity, overlap and unsafe-path protections are unchanged.
+- Regression tests use disposable synthetic fixtures only (permission cases run as an unprivileged uid); no NAS, real backup or restore is involved. The CI synthetic CLI rehearsal now declares `--mode full-managed` with every required role.
+- Roll back through a separately reviewed source revision; no runtime image, NAS state or production service changes.
+
 ## 0.9.11 - 2026-12-04
 
 ### Fixed
