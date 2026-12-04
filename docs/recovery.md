@@ -42,22 +42,48 @@ torrents, VPN routing, clients, or prior images until an authorized rehearsal.
 ## Recovery metadata source identity
 
 `scripts/migration.py` binds backup manifests (`platform_version`, `source_commit`) and
-readiness reports to the source actually executing, never to a typed-in value:
+readiness reports to the source actually executing, never to a typed-in value.
 
-- **Version** is read from the source tree's root `VERSION` file (not a hard-coded constant).
-- **Commit** is the `HEAD` of a Git checkout whose top level is exactly the source tree and
-  whose tracked files are unmodified. A supplied `--source-commit` must be a full 40-character
-  lowercase SHA and must equal that `HEAD`; any other well-formed SHA is rejected.
-- **Exported source trees** (for example `git archive`) have a `VERSION` but no verifiable commit.
-  Backups record the version, `source_commit: unknown` (or the supplied SHA) and
-  `source_identity.commit_verified: false`.
-- **Packaged execution** without a `VERSION` file records `unknown` for both.
-- `--require-exact-source` (backup and readiness) is for acceptance-grade evidence. It requires a
-  clean Git checkout and rejects unknown, malformed, mismatched, dirty and unverifiable identities,
-  including exported or packaged trees. It also applies to dry runs. Use it with real acceptance runs.
+- **Version** is read from the source tree's root `VERSION` file.
+- **Commit** is `verified` only when it is `HEAD` of a Git checkout whose top level is exactly the
+  source tree **and** the tree is unambiguous: no tracked modification, no assume-unchanged or
+  skip-worktree tracked files, and no untracked or ignored file outside the inert-operational
+  policy below. A supplied `--source-commit` must be a full 40-character lowercase SHA and must
+  equal `HEAD`; any other SHA is rejected. Detached checkouts are supported. Any Git inspection
+  failure counts as ambiguous.
+- **Inert-operational policy.** Untracked or ignored files are tolerated only at `reports/`,
+  `private-reports/`, `.pytest_cache/` and the root files `.env`, `.env.*`, `rehearsal.env`
+  and `migration-evidence.json`, and only if each is a regular, non-executable file with no
+  executable suffix (`.py`, `.pyc`, `.pth`, `.so`, `.sh`, …) and no script or binary magic. File
+  contents are not read beyond four bytes. Everything else, including `__pycache__`, virtualenvs,
+  `sitecustomize.py` or a shadowing module, is ambiguous because it could change what executes.
+  Run acceptance-grade commands from a clean dedicated checkout with `python -B` (or
+  `PYTHONDONTWRITEBYTECODE=1`) so no bytecode is written first.
+- **Exported source trees** (`git archive`) and **packaged execution** cannot verify a commit. Backups
+  record the version, `source_commit: unknown` (or the supplied SHA) and
+  `source_identity.commit_verified: false`; a supplied SHA is only an unverified assertion.
+- **Dirty or ambiguous checkouts** in non-strict mode record `origin: git-ambiguous`, `commit_verified: false`
+  and `ambiguity` reason codes (never file names or contents).
+- `--require-exact-source` (backup and readiness) is for acceptance-grade evidence. It rejects unknown,
+  malformed, mismatched, ambiguous and unverifiable identities, including in dry runs, and rejects a
+  `foxden` module imported from outside the tree.
+- **Readiness.** `CUTOVER_READY` is returned only with a verified source identity, and every evidence
+  record must then carry the checkout's exact version and commit; an omitted `--source-commit` never
+  relaxes this. Without verification the report is `grade: diagnostic` and always `BLOCKED`.
+  Evidence environments, manual approvals, artifact and checksum requirements are unchanged.
 
-The manifest stays `schema: 2`; `source_identity` (`origin`, `commit_verified`) is an additive
-optional field. Older archives (for example `platform_version: 0.9.1`, `source_commit: unknown`)
-are still verified and restored unchanged. Verification and restoration never compare a manifest's
-historical source against the current tool; restore reports show both `backup_source` (historical)
-and `restore_utility_version` (the running tool).
+### What this does not establish
+
+- A local Git checkout identity is not upstream-origin attestation; the local repository may differ from
+  the reviewed remote.
+- `commit_verified` is not owner approval of that commit.
+- Inspection happens when the command starts. It is not a cryptographic measurement of the executing
+  process, and the source tree must remain unchanged during acceptance execution.
+- A pull request head SHA and GitHub's synthetic PR merge-checkout SHA (`GITHUB_SHA` on `pull_request`
+  runs) are different identities. Acceptance records must name the commit actually checked out and used.
+
+The manifest stays `schema: 2`; `source_identity` (`origin`, `commit_verified`, `ambiguity`) is an additive
+optional field. Older archives (for example `platform_version: 0.9.1`, `source_commit: unknown`) are still
+verified and restored unchanged. Verification and restoration never compare a manifest's historical source
+against the current tool; restore reports show `backup_source` (historical) and `restore_utility_version`
+(the running tool).

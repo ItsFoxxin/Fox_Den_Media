@@ -58,7 +58,8 @@ def exported_source(tmp_path: Path, version: str = "9.8.7") -> Path:
 def test_source_identity_matches_reviewed_version_and_head(tmp_path: Path) -> None:
     source, head = git_source(tmp_path)
     identity = resolve_source_identity(source, require_exact=True)
-    assert identity == {"version": "9.8.7", "commit": head, "commit_verified": True, "origin": "git"}
+    assert identity == {"version": "9.8.7", "commit": head, "commit_verified": True, "origin": "git",
+                        "ambiguity": []}
     assert resolve_source_identity(source, supplied_commit=head, supplied_version="9.8.7",
                                    require_exact=True)["commit"] == head
     real = resolve_source_identity(REPO_ROOT)
@@ -100,7 +101,8 @@ def test_unknown_and_missing_identity_rejected_for_acceptance(tmp_path: Path) ->
     with pytest.raises(ConfigError, match="cannot be verified"):
         resolve_source_identity(packaged, require_exact=True)
     assert resolve_source_identity(packaged) == {"version": "unknown", "commit": "unknown",
-                                                 "commit_verified": False, "origin": "packaged"}
+                                                 "commit_verified": False, "origin": "packaged",
+                                                 "ambiguity": ["not-a-git-checkout"]}
 
 
 def test_mismatched_version_and_dirty_checkout_rejected(tmp_path: Path) -> None:
@@ -108,12 +110,136 @@ def test_mismatched_version_and_dirty_checkout_rejected(tmp_path: Path) -> None:
     with pytest.raises(ConfigError, match="does not match the source tree VERSION"):
         resolve_source_identity(source, supplied_version="9.8.6", require_exact=True)
     (source / "VERSION").write_text("9.8.8\n", encoding="utf-8")
-    with pytest.raises(ConfigError, match="uncommitted"):
+    with pytest.raises(ConfigError, match="tracked-modified"):
         resolve_source_identity(source, require_exact=True)
-    assert resolve_source_identity(source)["commit"] == "unknown"
+    diagnostic = resolve_source_identity(source)
+    assert diagnostic["commit"] == "unknown" and diagnostic["commit_verified"] is False
+    assert diagnostic["origin"] == "git-ambiguous" and diagnostic["ambiguity"] == ["tracked-modified"]
     (source / "VERSION").write_text("not-a-version\n", encoding="utf-8")
     with pytest.raises(ConfigError, match="not a valid"):
         resolve_source_identity(source)
+
+
+def commit_all(root: Path, message: str = "more") -> str:
+    git = ["git", "-C", str(root), "-c", "user.name=t", "-c", "user.email=t@example.invalid",
+           "-c", "commit.gpgsign=false"]
+    subprocess.run([*git, "add", "-A"], check=True)
+    subprocess.run([*git, "commit", "-q", "-m", message], check=True)
+    return subprocess.run([*git, "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
+
+
+def test_detached_clean_checkout_is_accepted(tmp_path: Path) -> None:
+    source, head = git_source(tmp_path)
+    subprocess.run(["git", "-C", str(source), "checkout", "-q", "--detach"], check=True)
+    assert resolve_source_identity(source, require_exact=True)["commit"] == head
+
+
+@pytest.mark.parametrize("relative, body", [
+    ("sitecustomize.py", "print('x')\n"),
+    ("scripts/foxden.py", "print('shadow')\n"),
+    ("notes.txt", "plain text still counts outside the operational policy\n"),
+    ("tools/helper.pth", "import os\n"),
+    ("reports/payload.py", "print('x')\n"),
+    ("reports/blob", "#!/bin/sh\necho x\n"),
+    ("reports/elf", "\x7fELF-binary"),
+    ("__pycache__/x.cpython-312.pyc", "pyc"),
+    ("scripts/__pycache__/foxden.cpython-312.pyc", "pyc"),
+])
+def test_untracked_executable_or_unclassified_material_is_rejected(tmp_path: Path, relative: str, body: str) -> None:
+    source, _ = git_source(tmp_path)
+    target = source / relative
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(body, encoding="utf-8")
+    with pytest.raises(ConfigError, match="untracked-source"):
+        resolve_source_identity(source, require_exact=True)
+    report = resolve_source_identity(source)
+    assert report["commit_verified"] is False and report["commit"] == "unknown"
+    assert report["ambiguity"] == ["untracked-source"]
+
+
+def test_ignored_executable_source_is_rejected(tmp_path: Path) -> None:
+    source, _ = git_source(tmp_path)
+    (source / ".gitignore").write_text("generated/\n*.hidden\n", encoding="utf-8")
+    commit_all(source)
+    (source / "generated").mkdir()
+    (source / "generated" / "mod.py").write_text("print('x')\n", encoding="utf-8")
+    (source / "tool.hidden").write_text("print('x')\n", encoding="utf-8")
+    with pytest.raises(ConfigError, match="ignored-source"):
+        resolve_source_identity(source, require_exact=True)
+    assert resolve_source_identity(source)["ambiguity"] == ["ignored-source"]
+
+
+def test_info_exclude_and_hidden_tracked_state_are_not_blind_spots(tmp_path: Path) -> None:
+    source, _ = git_source(tmp_path)
+    (source / ".git" / "info" / "exclude").write_text("secret_mod.py\n", encoding="utf-8")
+    (source / "secret_mod.py").write_text("print('x')\n", encoding="utf-8")
+    with pytest.raises(ConfigError, match="ignored-source"):
+        resolve_source_identity(source, require_exact=True)
+    (source / "secret_mod.py").unlink()
+    (source / "VERSION").write_text("9.8.8\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(source), "update-index", "--assume-unchanged", "VERSION"], check=True)
+    with pytest.raises(ConfigError, match="tracked-state-hidden"):
+        resolve_source_identity(source, require_exact=True)
+
+
+def test_symlink_and_executable_bit_in_operational_paths_rejected(tmp_path: Path) -> None:
+    source, _ = git_source(tmp_path)
+    (source / "reports").mkdir()
+    (source / "reports" / "evidence.json").write_text("{}", encoding="utf-8")
+    (source / "reports" / "link.json").symlink_to(source / "VERSION")
+    with pytest.raises(ConfigError, match="untracked-source"):
+        resolve_source_identity(source, require_exact=True)
+    (source / "reports" / "link.json").unlink()
+    (source / "reports" / "evidence.json").chmod(0o755)
+    with pytest.raises(ConfigError, match="untracked-source"):
+        resolve_source_identity(source, require_exact=True)
+
+
+def test_documented_inert_operational_files_are_supported(tmp_path: Path) -> None:
+    source, head = git_source(tmp_path)
+    (source / "reports").mkdir()
+    (source / "reports" / "readiness.json").write_text("{}", encoding="utf-8")
+    (source / "private-reports").mkdir()
+    (source / "private-reports" / "evidence.json").write_text("{}", encoding="utf-8")
+    (source / ".pytest_cache").mkdir()
+    (source / ".pytest_cache" / "README.md").write_text("cache", encoding="utf-8")
+    (source / ".env").write_text("SYNTHETIC=1\n", encoding="utf-8")
+    (source / "rehearsal.env").write_text("SYNTHETIC=1\n", encoding="utf-8")
+    (source / "migration-evidence.json").write_text("{}", encoding="utf-8")
+    identity = resolve_source_identity(source, require_exact=True)
+    assert identity["commit"] == head and identity["commit_verified"] is True and identity["ambiguity"] == []
+
+
+def test_git_inspection_failure_is_rejected(tmp_path: Path, monkeypatch) -> None:
+    import migration
+    source, _ = git_source(tmp_path)
+    real = migration._git
+
+    def failing(root, *args):
+        return None if args and args[0] in {"status", "ls-files"} else real(root, *args)
+
+    monkeypatch.setattr(migration, "_git", failing)
+    with pytest.raises(ConfigError, match="git-inspection-failed"):
+        resolve_source_identity(source, require_exact=True)
+    diagnostic = resolve_source_identity(source)
+    assert diagnostic["commit_verified"] is False and diagnostic["ambiguity"] == ["git-inspection-failed"]
+    monkeypatch.setattr(migration, "_git", lambda *a, **k: None)
+    with pytest.raises(ConfigError, match="cannot be verified"):
+        resolve_source_identity(source, require_exact=True)
+
+
+def test_ambiguous_checkout_never_stamps_head_or_trusts_supplied_sha(tmp_path: Path) -> None:
+    source, head = git_source(tmp_path)
+    (source / "extra.py").write_text("print('x')\n", encoding="utf-8")
+    values = fixture_values(tmp_path)
+    archive = create_backup(values, tmp_path / "b", execute=True, writers_stopped=True,
+                            source_commit=head, source_root=source)
+    manifest = json.loads(archive.with_suffix(archive.suffix + ".manifest.json").read_text(encoding="utf-8"))
+    assert manifest["source_identity"] == {"origin": "git-ambiguous", "commit_verified": False,
+                                           "ambiguity": ["untracked-source"]}
+    with pytest.raises(ConfigError, match="does not match checkout HEAD"):
+        create_backup(values, tmp_path / "b3", execute=True, writers_stopped=True,
+                      source_commit="a" * 40, source_root=source)
 
 
 def test_exported_source_records_version_and_unverified_commit(tmp_path: Path) -> None:
@@ -123,7 +249,8 @@ def test_exported_source_records_version_and_unverified_commit(tmp_path: Path) -
                             writers_stopped=True, source_root=export)
     manifest = json.loads(archive.with_suffix(archive.suffix + ".manifest.json").read_text(encoding="utf-8"))
     assert manifest["platform_version"] == "9.8.7" and manifest["source_commit"] == "unknown"
-    assert manifest["source_identity"] == {"origin": "export", "commit_verified": False}
+    assert manifest["source_identity"] == {"origin": "export", "commit_verified": False,
+                                           "ambiguity": ["not-a-git-checkout"]}
     with pytest.raises(ConfigError, match="cannot be verified"):
         create_backup(values, tmp_path / "b2", execute=False, writers_stopped=False,
                       require_exact_source=True, source_root=export)
@@ -353,38 +480,99 @@ def test_jellyfin_state_is_backed_up_but_media_is_inventory_only(tmp_path: Path)
     assert not (restore / "jellyfin-media").exists()
 
 
+NAS_GATES = {"inventory_reviewed", "writers_stopped", "final_backup_verified",
+             "client_validation_passed", "cutover_approved"}
+
+
+def evidence_for(commit: str, version: str = "9.8.7", approved: bool = True) -> list[dict]:
+    return [{
+        "test_name": key,
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "environment": "ci" if key == "hosted_ci_passed" else ("nas" if key in NAS_GATES else "isolated-staging"),
+        "source_version": version, "source_commit": commit, "artifact_id": f"artifact-{key}",
+        "result": "pass", "checksums": {"report": "c" * 64},
+        "operator_approval_required": key == "cutover_approved",
+        "operator_approved": approved if key == "cutover_approved" else False,
+        "failure_details": None, "critical": True,
+    } for key in EVIDENCE_GATES]
+
+
 def test_readiness_stays_closed_until_every_evidence_gate_passes(tmp_path: Path) -> None:
     from test_deployment import configured
     values = configured(tmp_path, "music")
-    pending = readiness(values, "music")
-    assert pending["ready_for_cutover"] is False
-    assert pending["decision"] == "BLOCKED"
+    source, head = git_source(tmp_path)
+    pending = readiness(values, "music", source_root=source)
+    assert pending["ready_for_cutover"] is False and pending["decision"] == "BLOCKED"
     assert any(item["status"] == "missing" for item in pending["checks"])
 
-    commit = "b" * 40
-    nas = {"inventory_reviewed", "writers_stopped", "final_backup_verified",
-           "client_validation_passed", "cutover_approved"}
-    evidence = [{
-        "test_name": key,
-        "timestamp": datetime.now(timezone.utc).isoformat(),
-        "environment": "ci" if key == "hosted_ci_passed" else ("nas" if key in nas else "isolated-staging"),
-        "source_version": "9.8.7", "source_commit": commit, "artifact_id": f"artifact-{key}",
-        "result": "pass", "checksums": {"report": "c" * 64},
-        "operator_approval_required": key == "cutover_approved",
-        "operator_approved": key == "cutover_approved", "failure_details": None, "critical": True,
-    } for key in EVIDENCE_GATES]
-    export = exported_source(tmp_path)
-    passed = readiness(values, "music", evidence, source_commit=commit, source_root=export)
-    assert passed["source_version"] == "9.8.7"
-    with pytest.raises(ConfigError, match="cannot be verified"):
-        readiness(values, "music", evidence, source_commit=commit, source_root=export, require_exact_source=True)
-    assert passed["ready_for_cutover"] is True
-    assert passed["decision"] == "CUTOVER_READY"
+    evidence = evidence_for(head)
+    passed = readiness(values, "music", evidence, source_root=source, require_exact_source=True)
+    assert passed["ready_for_cutover"] is True and passed["decision"] == "CUTOVER_READY"
+    assert passed["grade"] == "acceptance" and passed["source_commit"] == head
+    assert passed["source_identity"]["commit_verified"] is True
     assert all(item["status"] == "pass" for item in passed["checks"])
+    # Non-strict invocation on a verified checkout binds to the verified identity as well.
+    assert readiness(values, "music", evidence, source_root=source)["decision"] == "CUTOVER_READY"
 
     next(item for item in evidence if item["test_name"] == "rollback_confirmed")["result"] = "fail"
-    assert readiness(values, "music", evidence, source_commit=commit,
-                     source_root=export)["ready_for_cutover"] is False
+    assert readiness(values, "music", evidence, source_root=source)["ready_for_cutover"] is False
+
+
+def test_readiness_never_ready_for_invalid_source_identity(tmp_path: Path) -> None:
+    from test_deployment import configured
+    values = configured(tmp_path, "music")
+    source, head = git_source(tmp_path)
+    other = "d" * 40
+    # 1/2: omitted commit must not accept evidence from unrelated or mixed commits.
+    assert readiness(values, "music", evidence_for(other), source_root=source)["decision"] == "BLOCKED"
+    mixed = evidence_for(head)
+    mixed[0]["source_commit"] = other
+    mixed_report = readiness(values, "music", mixed, source_root=source)
+    assert mixed_report["decision"] == "BLOCKED"
+    assert any(item["status"] == "fail" for item in mixed_report["checks"])
+    # 3/4: explicit mismatches cannot override the verified identity.
+    with pytest.raises(ConfigError, match="does not match checkout HEAD"):
+        readiness(values, "music", evidence_for(other), source_commit=other, source_root=source)
+    with pytest.raises(ConfigError, match="does not match the source tree VERSION"):
+        readiness(values, "music", evidence_for(head, "9.8.6"), source_version="9.8.6", source_root=source)
+    # Evidence for the right commit but another version is rejected too.
+    assert readiness(values, "music", evidence_for(head, "9.8.6"), source_root=source)["decision"] == "BLOCKED"
+    # 5: exported source with a caller-supplied SHA is diagnostic only.
+    export = exported_source(tmp_path)
+    exported = readiness(values, "music", evidence_for(head), source_commit=head, source_root=export)
+    assert exported["decision"] == "BLOCKED" and exported["grade"] == "diagnostic"
+    assert exported["source_identity"]["commit_verified"] is False
+    with pytest.raises(ConfigError, match="cannot be verified"):
+        readiness(values, "music", evidence_for(head), source_commit=head, source_root=export,
+                  require_exact_source=True)
+    # 6: dirty or ambiguous checkout with otherwise passing evidence.
+    (source / "extra.py").write_text("print('x')\n", encoding="utf-8")
+    ambiguous = readiness(values, "music", evidence_for(head), source_root=source)
+    assert ambiguous["decision"] == "BLOCKED" and ambiguous["grade"] == "diagnostic"
+    assert "untracked-source" in ambiguous["source_identity"]["ambiguity"]
+    with pytest.raises(ConfigError, match="untracked-source"):
+        readiness(values, "music", evidence_for(head), source_root=source, require_exact_source=True)
+    # 7: unknown identity (no VERSION, no Git) cannot be ready or even evaluated without a version.
+    packaged = tmp_path / "packaged"
+    packaged.mkdir()
+    with pytest.raises(ConfigError, match="unknown"):
+        readiness(values, "music", evidence_for(head), source_root=packaged)
+    unknown = readiness(values, "music", evidence_for("unknown"), source_version="9.8.7", source_root=packaged)
+    assert unknown["decision"] == "BLOCKED"
+    # 8: non-strict diagnostic invocation labels itself.
+    assert readiness(values, "music", [], source_root=source)["grade"] == "diagnostic"
+
+
+def test_readiness_manual_approval_gate_still_required(tmp_path: Path) -> None:
+    from test_deployment import configured
+    values = configured(tmp_path, "music")
+    source, head = git_source(tmp_path)
+    report = readiness(values, "music", evidence_for(head, approved=False), source_root=source,
+                       require_exact_source=True)
+    assert report["decision"] == "BLOCKED"
+    assert any(item["status"] == "manual-approval-required" for item in report["checks"])
+    missing = [item for item in evidence_for(head) if item["test_name"] != "cutover_approved"]
+    assert readiness(values, "music", missing, source_root=source)["decision"] == "BLOCKED"
 
 
 def test_legacy_boolean_evidence_can_never_authorize_cutover(tmp_path: Path) -> None:

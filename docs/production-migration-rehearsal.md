@@ -70,7 +70,7 @@ Only after writer shutdown is independently confirmed:
 python scripts/migration.py backup \
   --env production.env \
   --destination /backup/foxden \
-  --source-commit EXACT_APPROVED_SHA \
+  --source-commit EXACT_APPROVED_SHA --require-exact-source \
   --writers-stopped --execute
 python scripts/migration.py verify /backup/foxden/foxden-state-TIMESTAMP.tar.gz
 ```
@@ -136,7 +136,7 @@ checksums, approval state and failure details. Generate both reports:
 ```bash
 python scripts/migration.py readiness \
   --env production.env --mode full-managed \
-  --source-version 0.8.0 --source-commit EXACT_APPROVED_SHA \
+  --source-version EXACT_APPROVED_VERSION --source-commit EXACT_APPROVED_SHA --require-exact-source \
   --evidence migration-evidence.json \
   --output private-reports/readiness.json \
   --human-output private-reports/readiness.md

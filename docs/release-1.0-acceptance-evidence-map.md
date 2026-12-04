@@ -240,12 +240,15 @@ python scripts/check_release.py
 python scripts/migration.py host-inventory --env APPROVED_PRIVATE_ENV \
   --expected-mode full-managed --output APPROVED_OPERATOR_PRIVATE_REPORT/host-inventory.json
 
+# Run acceptance-grade commands with `python -B` from a clean dedicated checkout of the exact approved
+# commit (see docs/recovery.md, "Recovery metadata source identity"). EXACT_APPROVED_SHA is the commit
+# actually checked out, not GitHub's synthetic PR merge SHA.
 # After A1/A3: backup planning is read-only; --execute writes, requires stopped writers
 python scripts/migration.py backup --env APPROVED_PRIVATE_ENV \
   --destination APPROVED_BACKUP_ROOT
 python scripts/migration.py backup --env APPROVED_PRIVATE_ENV \
   --destination APPROVED_BACKUP_ROOT --source-commit EXACT_APPROVED_SHA \
-  --writers-stopped --execute
+  --require-exact-source --writers-stopped --execute
 python scripts/migration.py verify APPROVED_BACKUP_ARCHIVE
 
 # After A1/A3: restore into a separately approved EMPTY isolated root only
@@ -259,7 +262,7 @@ python scripts/migration.py rollback-rehearsal APPROVED_BACKUP_ARCHIVE \
 # After completed, reviewed runtime evidence and A4
 python scripts/migration.py readiness --env APPROVED_PRIVATE_ENV \
   --mode full-managed --source-version EXACT_APPROVED_VERSION \
-  --source-commit EXACT_APPROVED_SHA --evidence PRIVATE_EVIDENCE_JSON \
+  --source-commit EXACT_APPROVED_SHA --require-exact-source --evidence PRIVATE_EVIDENCE_JSON \
   --output PRIVATE_REPORT/readiness.json --human-output PRIVATE_REPORT/readiness.md
 ```
 

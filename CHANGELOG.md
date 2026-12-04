@@ -8,7 +8,7 @@
 
 ### Validation and rollback
 
-- Add `--require-exact-source` for acceptance-grade backup and readiness: it rejects unknown, malformed, mismatched, dirty-checkout and unverifiable (exported or packaged) identities. Existing schema 2 manifests, including historical 0.9.1/unknown ones, still verify and restore unchanged, and restore reports now separate the historical backup source from the current restore utility version.
+- Add `--require-exact-source` for acceptance-grade backup and readiness: it rejects unknown, malformed, mismatched, dirty, untracked/ignored-source (outside a narrow inert-operational policy), hidden-tracked-state, Git-inspection-failure and unverifiable (exported or packaged) identities. Readiness returns `CUTOVER_READY` only for a verified source identity and evidence bound to its exact version and commit; otherwise it is `grade: diagnostic` and `BLOCKED`. Existing schema 2 manifests, including historical 0.9.1/unknown ones, still verify and restore unchanged, and restore reports now separate the historical backup source from the current restore utility version.
 - Regression tests use disposable synthetic Git repositories and fixtures only; no NAS, real backup or restore is involved.
 - Roll back through a separately reviewed source revision; no runtime image, NAS state or production service changes.
 

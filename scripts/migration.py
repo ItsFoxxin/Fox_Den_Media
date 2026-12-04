@@ -447,10 +447,66 @@ def _git(root: Path, *args: str) -> str | None:
     env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
     try:
         result = subprocess.run(["git", "-C", str(root), *args], capture_output=True, text=True,
-                                env=env, timeout=30, check=False)
+                                env=env, timeout=60, check=False)
     except (OSError, subprocess.SubprocessError):
         return None
-    return result.stdout.strip() if result.returncode == 0 else None
+    return result.stdout if result.returncode == 0 else None
+
+
+# Untracked or ignored files that cannot change what the migration tool executes may be present
+# during acceptance-grade runs, but only at these exact locations and only if they pass the
+# content-independent gate in _is_inert_operational_file. Everything else is ambiguous source.
+OPERATIONAL_DIRECTORIES = ("reports/", "private-reports/", ".pytest_cache/")
+OPERATIONAL_ROOT_FILES = re.compile(r"^(\.env(\.[^/]+)?|rehearsal\.env|migration-evidence\.json)$")
+EXECUTABLE_SUFFIXES = {".py", ".pyc", ".pyo", ".pyd", ".pyw", ".pyz", ".pth", ".so", ".dll", ".dylib",
+                       ".sh", ".bash", ".js", ".mjs", ".cjs", ".pl", ".rb", ".exe", ".bat", ".cmd"}
+EXECUTABLE_MAGIC = (b"#!", b"\x7fELF", b"MZ", b"\xcf\xfa\xed\xfe", b"\xca\xfe\xba\xbe")
+
+
+def _is_inert_operational_file(root: Path, relative: str) -> bool:
+    """Path allowlist plus a content-independent executable gate (reads at most 4 bytes)."""
+    if relative.endswith("/") or "__pycache__" in relative.split("/"):
+        return False
+    if not (relative.startswith(OPERATIONAL_DIRECTORIES) or OPERATIONAL_ROOT_FILES.fullmatch(relative)):
+        return False
+    path = root / relative
+    try:
+        details = path.lstat()
+        if not stat.S_ISREG(details.st_mode) or details.st_mode & 0o111:
+            return False
+        if any(suffix.lower() in EXECUTABLE_SUFFIXES for suffix in PurePosixPath(relative).suffixes):
+            return False
+        with path.open("rb") as handle:
+            return not handle.read(4).startswith(EXECUTABLE_MAGIC)
+    except OSError:
+        return False
+
+
+def inspect_checkout_cleanliness(root: Path) -> list[str]:
+    """Return ambiguity reason codes for a Git checkout; empty means the tree is exactly HEAD.
+
+    Fail closed: any inspection failure is itself an ambiguity. Reasons never include file names
+    or contents.
+    """
+    reasons: list[str] = []
+    tracked = _git(root, "status", "--porcelain", "--untracked-files=no", "--ignore-submodules=none")
+    if tracked is None:
+        return ["git-inspection-failed"]
+    if tracked.strip():
+        reasons.append("tracked-modified")
+    flags = _git(root, "ls-files", "-v", "-z")
+    if flags is None:
+        return [*reasons, "git-inspection-failed"]
+    if any(entry[:1] != "H" for entry in flags.split("\0") if entry):
+        reasons.append("tracked-state-hidden")  # assume-unchanged, skip-worktree, unmerged, etc.
+    for code, args in (("untracked-source", ("--others", "--exclude-standard")),
+                       ("ignored-source", ("--others", "--ignored", "--exclude-standard"))):
+        listing = _git(root, "ls-files", "-z", *args)
+        if listing is None:
+            return [*reasons, "git-inspection-failed"]
+        if any(not _is_inert_operational_file(root, name) for name in listing.split("\0") if name):
+            reasons.append(code)
+    return reasons
 
 
 def resolve_source_identity(root: Path = REPO_ROOT, *, supplied_commit: str | None = None,
@@ -458,10 +514,13 @@ def resolve_source_identity(root: Path = REPO_ROOT, *, supplied_commit: str | No
                             require_exact: bool = False) -> dict[str, Any]:
     """Bind recovery metadata to the source actually executing, never to a typed-in value.
 
-    The version always comes from the source tree's root VERSION file. The commit comes only
-    from Git HEAD of a clean checkout whose top level is exactly ``root``. An exported or
-    packaged tree has no verifiable commit: a supplied SHA is recorded as unverified and is
-    rejected when ``require_exact`` (acceptance-grade evidence) is set.
+    The version always comes from the source tree's root VERSION file. A commit is *verified*
+    only when it is HEAD of a Git checkout whose top level is exactly ``root`` and the working
+    tree is unambiguous: no tracked modification and no untracked or ignored file outside the
+    narrow inert-operational policy. An exported or packaged tree, a dirty or ambiguous checkout
+    or a failed Git inspection yields ``commit_verified: false``, and a supplied SHA is then only
+    recorded as unverified. ``require_exact`` (acceptance-grade) rejects every such case.
+    This is a local inspection, not upstream attestation or a measurement of the running process.
     """
     root = root.resolve()
     if supplied_commit is not None and not COMMIT_RE.fullmatch(supplied_commit) \
@@ -475,31 +534,39 @@ def resolve_source_identity(root: Path = REPO_ROOT, *, supplied_commit: str | No
         raise ConfigError("Source VERSION file is not a valid MAJOR.MINOR.PATCH version.")
     if supplied_version is not None and not VERSION_RE.fullmatch(supplied_version):
         raise ConfigError("Source version must be MAJOR.MINOR.PATCH.")
-    if supplied_version is not None and version is not None and supplied_version != version \
-            and require_exact:
-        raise ConfigError(f"Supplied source version {supplied_version} does not match the source tree VERSION {version}.")
-    toplevel = _git(root, "rev-parse", "--show-toplevel")
-    head = _git(root, "rev-parse", "HEAD") if toplevel and Path(toplevel).resolve() == root else None
-    commit_verified = False
-    if head is not None and COMMIT_RE.fullmatch(head):
-        dirty = _git(root, "status", "--porcelain", "--untracked-files=no")
-        if dirty is None or dirty:
-            if require_exact:
-                raise ConfigError("Source checkout has uncommitted changes to tracked files; exact identity is impossible.")
-            origin, commit = "git-dirty", UNKNOWN
+    toplevel = (_git(root, "rev-parse", "--show-toplevel") or "").strip()
+    head = (_git(root, "rev-parse", "HEAD") or "").strip() if toplevel and Path(toplevel).resolve() == root else ""
+    ambiguity: list[str] = []
+    if COMMIT_RE.fullmatch(head):
+        ambiguity = inspect_checkout_cleanliness(root)
+        if supplied_commit not in (None, UNKNOWN) and supplied_commit != head:
+            raise ConfigError(f"Supplied source commit {supplied_commit} does not match checkout HEAD {head}.")
+        if version is not None and supplied_version not in (None, version) and not ambiguity:
+            raise ConfigError(f"Supplied source version {supplied_version} does not match the source tree VERSION {version}.")
+        if not ambiguity:
+            origin, commit, verified = "git", head, True
         else:
-            if supplied_commit not in (None, UNKNOWN) and supplied_commit != head:
-                raise ConfigError(f"Supplied source commit {supplied_commit} does not match checkout HEAD {head}.")
-            origin, commit, commit_verified = "git", head, True
+            if require_exact:
+                raise ConfigError("Source checkout is ambiguous (" + ", ".join(ambiguity) + "); acceptance-grade "
+                                  "execution needs a clean dedicated checkout (run with python -B).")
+            origin, commit, verified = "git-ambiguous", supplied_commit or UNKNOWN, False
     else:
-        origin = "export" if version is not None else "packaged"
+        origin, verified = ("export" if version is not None else "packaged"), False
         commit = supplied_commit or UNKNOWN
+        ambiguity = ["not-a-git-checkout"]
         if require_exact:
             raise ConfigError("Exact source commit cannot be verified outside a clean Git checkout of this source tree.")
-    if require_exact and version is None:
-        raise ConfigError("Source VERSION file is missing; exact source version cannot be established.")
+    if require_exact:
+        if version is None:
+            raise ConfigError("Source VERSION file is missing; exact source version cannot be established.")
+        if supplied_version not in (None, version):
+            raise ConfigError(f"Supplied source version {supplied_version} does not match the source tree VERSION {version}.")
+        if root == REPO_ROOT:
+            loaded = sys.modules.get("foxden")
+            if loaded is not None and not Path(loaded.__file__).resolve().is_relative_to(root):
+                raise ConfigError("The foxden module was imported from outside the verified source tree.")
     return {"version": version or supplied_version or UNKNOWN, "commit": commit,
-            "commit_verified": commit_verified, "origin": origin}
+            "commit_verified": verified, "origin": origin, "ambiguity": ambiguity}
 
 
 def _source_manifest(sources: dict[str, Path], identity: dict[str, Any]) -> dict[str, Any]:
@@ -524,7 +591,8 @@ def _source_manifest(sources: dict[str, Path], identity: dict[str, Any]) -> dict
                       "gid": getattr(source_details, "st_gid", None),
                       "mtime_ns": source_details.st_mtime_ns})
     return {"schema": 2, "platform_version": identity["version"], "source_commit": identity["commit"],
-            "source_identity": {"origin": identity["origin"], "commit_verified": identity["commit_verified"]},
+            "source_identity": {"origin": identity["origin"], "commit_verified": identity["commit_verified"],
+                                "ambiguity": identity["ambiguity"]},
             "created_at": _utc(), "consistency": "writers-stopped", "roles": roles, "files": files}
 
 
@@ -809,13 +877,19 @@ def load_evidence(path: Path | None) -> list[dict[str, Any]]:
 def readiness(values: dict[str, str], mode: str, evidence: list[dict[str, Any]] | None = None,
               *, source_version: str | None = None, source_commit: str | None = None,
               require_exact_source: bool = False, source_root: Path = REPO_ROOT) -> dict[str, Any]:
+    """Evaluate gates. CUTOVER_READY is possible only with a verified exact source binding.
+
+    Without one (exported/packaged tree, ambiguous or dirty checkout, unknown identity) the report
+    is ``grade: diagnostic`` and the decision is always BLOCKED. With one, evidence must carry the
+    verified checkout's exact version and commit; an omitted --source-commit never relaxes that.
+    """
     identity = resolve_source_identity(source_root, supplied_commit=source_commit,
                                        supplied_version=source_version, require_exact=require_exact_source)
-    source_version = source_version or identity["version"]
+    verified = bool(identity["commit_verified"])
+    source_version = identity["version"] if verified else (source_version or identity["version"])
     if source_version == UNKNOWN:
         raise ConfigError("Source version is unknown; supply --source-version or run from a tree with a VERSION file.")
-    if require_exact_source:
-        source_commit = identity["commit"]
+    source_commit = identity["commit"] if verified else source_commit
     checks: list[dict[str, Any]] = []
     try:
         validate(mode, values)
@@ -832,7 +906,8 @@ def readiness(values: dict[str, str], mode: str, evidence: list[dict[str, Any]] 
         passing = [item for item in candidates if item["result"] == "pass"
                    and item["environment"] in allowed_environments
                    and item["source_version"] == source_version
-                   and (not source_commit or item["source_commit"] == source_commit)]
+                   and (item["source_commit"] == source_commit if verified
+                        else (not source_commit or item["source_commit"] == source_commit))]
         if not candidates:
             status, detail = "missing", "No evidence record was supplied."
         elif not passing:
@@ -844,9 +919,14 @@ def readiness(values: dict[str, str], mode: str, evidence: list[dict[str, Any]] 
             else:
                 status, detail = "pass", f"artifact={newest['artifact_id']} environment={newest['environment']}"
         checks.append({"name": label, "evidence_key": key, "status": status, "detail": detail})
-    ready = all(item["status"] == "pass" for item in checks)
+    checks.append({"name": "source-identity", "evidence_key": None,
+                   "status": "pass" if verified else "fail",
+                   "detail": ("verified clean Git checkout " + identity["commit"]) if verified else
+                   "diagnostic only; source identity is not verified (" + ", ".join(identity["ambiguity"]) + ")"})
+    ready = verified and all(item["status"] == "pass" for item in checks)
     return {"schema": 2, "generated_at": _utc(), "mode": mode, "source_version": source_version,
-            "source_commit": source_commit, "decision": "CUTOVER_READY" if ready else "BLOCKED",
+            "source_commit": source_commit, "grade": "acceptance" if verified else "diagnostic",
+            "source_identity": {key: identity[key] for key in ("origin", "commit_verified", "ambiguity")}, "decision": "CUTOVER_READY" if ready else "BLOCKED",
             "ready_for_cutover": ready, "checks": checks, "inventory": path_report,
             "warning": "CI or fixture evidence alone never authorizes a production cutover."}
 
