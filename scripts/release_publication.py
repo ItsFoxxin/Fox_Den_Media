@@ -24,6 +24,7 @@ import stat
 import urllib.error
 import urllib.request
 
+from scripts.lifecycle_ledger import fetch_ledger as fetch_lifecycle_ledger
 from scripts.verify_publisher_checks import (
     REQUIRED as REQUIRED_CHECK_APPS,
     RequiredChecksError,
@@ -52,6 +53,11 @@ OWNER_STATE_VARIABLES = ("SECURITY_DISPOSITION_TRUST_B64",
                          "SECURITY_DISPOSITION_LIFECYCLE_B64",
                          "SECURITY_DISPOSITION_LIFECYCLE_SIG_B64",
                          "SECURITY_DISPOSITION_LIFECYCLE_SHA256")
+KEY_POLICY_PATH = "security/disposition-owner-keys.json"
+OWNER_STATE_FIELDS = {"schema_version", "lifecycle_sequence", "lifecycle_sha256",
+                      "key_policy_sha256", "trust_sha256", "owner_key_id",
+                      "revoked_document_sha256", "superseded_document_sha256",
+                      "expires_at"}
 REVIEW_PROOF = re.compile(r"proofs/([a-z0-9_-]+)\.json\Z")
 UTC_SECONDS = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ\Z")
 SHA = re.compile(r"^[0-9a-f]{40}$")
@@ -859,9 +865,34 @@ def owner_disposition_state(*, latest: bool) -> dict[str, bytes]:
     return decoded
 
 
+def source_key_policy(source_sha: str) -> bytes:
+    """Pinned owner lifecycle keys from the authenticated source commit.
+
+    Read from git object storage, not the worktree, so downloaded evidence
+    can never substitute the policy file.
+    """
+    require(valid_sha(source_sha), "Invalid key policy source commit")
+    raw = subprocess.run(["git", "show", source_sha + ":" + KEY_POLICY_PATH],
+                         capture_output=True, check=False)
+    require(raw.returncode == 0 and 0 < len(raw.stdout) < 1024 * 1024,
+            "Pinned owner lifecycle key policy unavailable at source commit")
+    return raw.stdout
+
+
+def lifecycle_ledger_snapshot() -> dict:
+    """Complete independent lifecycle ledger snapshot; fails closed."""
+    return fetch_lifecycle_ledger(REPOSITORY, api=api)
+
+
 def revalidate_current_dispositions(root: Path, summary: dict,
-                                    source_sha: str, *, latest: bool) -> None:
-    """Never reuse R4's lifecycle snapshot as approval at publication time."""
+                                    source_sha: str, *, latest: bool) -> dict:
+    """Never reuse R4's lifecycle snapshot as approval at publication time.
+
+    Returns the verified owner lifecycle state (sequence and digest) so a
+    later publication-authorization step can bind it. That lifecycle state
+    is separate from both the stable release-content identity and any
+    run-specific authorization identity.
+    """
     disposition = summary["disposition"]
     document = disposition["document"]
     binding = disposition["binding"]
@@ -896,6 +927,8 @@ def revalidate_current_dispositions(root: Path, summary: dict,
     attested = safe_file(root, "integration/disposition-verification.json")
     verify_attested_review_file(attested, source_sha, REVIEW_WORKFLOW, review_run)
     state = owner_disposition_state(latest=latest)
+    key_policy = source_key_policy(source_sha)
+    ledger = lifecycle_ledger_snapshot()
 
     # Use original, separately authenticated scan inputs; never reconstruct
     # missing report hashes from current scanner results or R4 summary flags.
@@ -981,7 +1014,12 @@ def revalidate_current_dispositions(root: Path, summary: dict,
             state["SECURITY_DISPOSITION_LIFECYCLE_B64"])
         (review / "lifecycle.sig").write_bytes(
             state["SECURITY_DISPOSITION_LIFECYCLE_SIG_B64"])
+        (review / "key-policy.json").write_bytes(key_policy)
+        (review / "ledger.json").write_text(
+            json.dumps(ledger, sort_keys=True, separators=(",", ":")),
+            encoding="utf-8")
         output = staging / "current-verification.json"
+        owner_output = staging / "owner-state.json"
         run_command([
             sys.executable, "-m", "scripts.verify_security_dispositions", "verify",
             "--context", str(context_path), "--evidence-dir", str(security),
@@ -990,6 +1028,9 @@ def revalidate_current_dispositions(root: Path, summary: dict,
             "--lifecycle", str(review / "lifecycle.json"),
             "--lifecycle-signature", str(review / "lifecycle.sig"),
             "--trust", str(review / "trust.json"),
+            "--key-policy", str(review / "key-policy.json"),
+            "--ledger", str(review / "ledger.json"),
+            "--owner-state-output", str(owner_output),
             "--lock", str(security / "release-lock.json"),
             "--scanner", str(security / "scanner.json"),
             "--exceptions", str(security / "vulnerability-exceptions.json"),
@@ -1008,11 +1049,21 @@ def revalidate_current_dispositions(root: Path, summary: dict,
                 re.fullmatch(r"sha256:[0-9a-f]{64}",
                              current["lifecycle_sha256"]) is not None,
                 "Current independently signed review does not reproduce R4 decision")
+        owner_state = read_json(safe_file(staging, "owner-state.json"))
+        require(set(owner_state) == OWNER_STATE_FIELDS
+                and type(owner_state["lifecycle_sequence"]) is int
+                and owner_state["lifecycle_sequence"] > 0
+                and owner_state["lifecycle_sha256"] == current["lifecycle_sha256"],
+                "Verified owner lifecycle state missing or inconsistent")
         if latest:
             # Reject a changed owner ledger during computation. No cached R4
             # lifecycle or potentially older environment snapshot can authorize.
             require(owner_disposition_state(latest=True) == state,
                     "Owner revoked or changed reviewer trust during R5 verification")
+            require(lifecycle_ledger_snapshot() == ledger,
+                    "Owner lifecycle ledger changed during R5 verification")
+        return {"lifecycle_sequence": owner_state["lifecycle_sequence"],
+                "lifecycle_sha256": owner_state["lifecycle_sha256"]}
 
 
 def verify_registry(lock: dict, source_sha: str) -> None:
@@ -1157,8 +1208,11 @@ def main() -> int:
             verify_signed_release_ready(args.evidence_dir, args.source_sha, args.r4_run_id)
             summary = validate_bundle(args.evidence_dir, args.source_sha, args.r4_run_id)
             if args.command == "dispositions":
-                revalidate_current_dispositions(
+                lifecycle = revalidate_current_dispositions(
                     args.evidence_dir, summary, args.source_sha, latest=args.final)
+                print("R5 verified owner lifecycle sequence " +
+                      str(lifecycle["lifecycle_sequence"]) + " " +
+                      lifecycle["lifecycle_sha256"])
                 if args.final:
                     live_check(args.source_sha, args.r4_run_id,
                                approval_issue=args.approval_issue,

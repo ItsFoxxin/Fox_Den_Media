@@ -255,6 +255,7 @@ jobs:
           LEDGER_B64: ${{ vars.SECURITY_DISPOSITION_LIFECYCLE_B64 }}
           LEDGER_SIG_B64: ${{ vars.SECURITY_DISPOSITION_LIFECYCLE_SIG_B64 }}
           LEDGER_SHA: ${{ vars.SECURITY_DISPOSITION_LIFECYCLE_SHA256 }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           test -n "$TRUST_B64" && test -n "$LEDGER_B64" && test -n "$LEDGER_SIG_B64"
@@ -264,6 +265,15 @@ jobs:
           printf %s "$LEDGER_B64" | base64 --decode > governance/disposition-lifecycle.json
           printf %s "$LEDGER_SIG_B64" | base64 --decode > governance/disposition-lifecycle.sig
           test "sha256:$(sha256sum governance/disposition-lifecycle.json | cut -d' ' -f1)" = "$LEDGER_SHA"
+          # Pinned lifecycle keys come from the authenticated source commit
+          # object (never the worktree, where artifacts are downloaded), and
+          # continuity comes from the append-only lifecycle tag ledger.
+          # The variables above are delivery copies only.
+          mkdir -p "$RUNNER_TEMP/owner-lifecycle"
+          git show "$GITHUB_SHA:security/disposition-owner-keys.json" \
+            > "$RUNNER_TEMP/owner-lifecycle/key-policy.json"
+          python -m scripts.lifecycle_ledger fetch --repository "$GITHUB_REPOSITORY" \
+            --output "$RUNNER_TEMP/owner-lifecycle/ledger.json"
       - name: Download and independently authenticate acceptance receipts
         shell: bash
         env:
@@ -441,14 +451,38 @@ jobs:
             --trust-path governance/disposition-trust.json \
             --lifecycle-path governance/disposition-lifecycle.json \
             --lifecycle-signature-path governance/disposition-lifecycle.sig \
+            --key-policy-path "$RUNNER_TEMP/owner-lifecycle/key-policy.json" \
+            --ledger-path "$RUNNER_TEMP/owner-lifecycle/ledger.json" \
             --candidates-dir candidates --provenance-dir provenance \
             --integration-path integration/no-rebuild.json \
             --acceptance-dir acceptance --issue-path governance/source-issue.json \
             --comments-path governance/comments.json --alerts-dir governance/alerts \
             --compose-path deploy/compose.yaml \
             --policy-path source-policy/vulnerability-exceptions.json \
+            --owner-state-output "$RUNNER_TEMP/owner-lifecycle/owner-state.json" \
             --output release-bundle
           test -s release-bundle/release-ready.json
+      - name: Final source, key-policy and lifecycle revalidation before attestation
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_SHA: ${{ inputs.source_sha }}
+          STATE_READ_TOKEN: ${{ secrets.SECURITY_DISPOSITION_STATE_READ_TOKEN }}
+        run: |
+          set -euo pipefail
+          # The gate runs only from the authenticated source commit, never
+          # from downloaded evidence; any modified or added script blocks.
+          git diff --quiet "$GITHUB_SHA" -- scripts
+          test -z "$(git status --porcelain --untracked-files=all -- scripts)"
+          # Last reads before attestation: live main, source key policy and a
+          # fresh complete ledger must still match the recorded state.
+          python -m scripts.lifecycle_final_gate --repository "$GITHUB_REPOSITORY" \
+            --source-sha "$SOURCE_SHA" \
+            --key-policy "$RUNNER_TEMP/owner-lifecycle/key-policy.json" \
+            --lifecycle governance/disposition-lifecycle.json --lifecycle-signature governance/disposition-lifecycle.sig \
+            --trust governance/disposition-trust.json \
+            --owner-state "$RUNNER_TEMP/owner-lifecycle/owner-state.json" \
+            --live-delivery-copies
       - name: Cryptographically attest exact R4 release-ready root manifest
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:

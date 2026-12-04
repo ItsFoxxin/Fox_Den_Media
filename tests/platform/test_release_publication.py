@@ -595,9 +595,7 @@ def test_merged_r4_v2_signed_bundle_handoff_to_r5(tmp_path, severity, status):
         context=case["context"], dispositions=document,
         signatures=independent.load_json(
             case["review"] / "review/signatures.json"),
-        lifecycle=case["lifecycle"],
-        lifecycle_signature=(
-            case["trust"] / "lifecycle.sig").read_text(encoding="ascii"),
+        **__import__("lifecycle_fixtures").verify_kwargs(case["owner_lifecycle"]),
         trust=independent.load_json(case["trust"] / "trust.json"),
         evidence_dir=case["scan"], proofs_dir=case["review"] / "review",
         lock_path=case["scan"] / "release-lock.json",
@@ -924,20 +922,68 @@ class DispositionContractRuntimeTests(unittest.TestCase):
                 out = Path(command[command.index("--output") + 1])
                 out.write_text(json.dumps(dict(
                     old_result, lifecycle_sha256="sha256:" + "c" * 64)))
+                state_out = Path(command[command.index("--owner-state-output") + 1])
+                state_out.write_text(json.dumps(owner_state))
+                # The independent ledger and pinned source policy are inputs.
+                policy = Path(command[command.index("--key-policy") + 1])
+                ledger = Path(command[command.index("--ledger") + 1])
+                assert policy.read_bytes() == b'{"synthetic":"pinned-policy"}'
+                assert json.loads(ledger.read_text()) == ledger_snapshot
             return ""
+        owner_state = {
+            "schema_version": 1, "lifecycle_sequence": 7,
+            "lifecycle_sha256": "sha256:" + "c" * 64,
+            "key_policy_sha256": "sha256:" + "d" * 64,
+            "trust_sha256": "sha256:" + "e" * 64, "owner_key_id": "owner-test",
+            "revoked_document_sha256": [], "superseded_document_sha256": [],
+            "expires_at": "2099-01-01T00:00:00Z",
+        }
+        ledger_snapshot = {"synthetic": "ledger"}
         state = {
             name: b"synthetic-owner-" + name.encode()
             for name in R5.OWNER_STATE_VARIABLES[:-1]
         }
+        self.enterContext(patch.object(
+            R5, "source_key_policy", return_value=b'{"synthetic":"pinned-policy"}'))
+        ledger_reads = self.enterContext(patch.object(
+            R5, "lifecycle_ledger_snapshot", return_value=ledger_snapshot))
         with patch.object(R5, "api", side_effect=mock_api), patch.object(
             R5, "verify_attested_review_file"
         ), patch.object(R5, "owner_disposition_state", return_value=state), patch.object(
             R5, "run_command", side_effect=runner
         ) as invoked:
-            R5.revalidate_current_dispositions(self.root, self.summary, SHA,
-                                               latest=True)
+            verified = R5.revalidate_current_dispositions(
+                self.root, self.summary, SHA, latest=True)
             self.assertTrue(any("scripts.verify_security_dispositions" in c.args[0]
                                 for c in invoked.call_args_list))
+        # C4: verified lifecycle identity exposed for later F-03 binding.
+        self.assertEqual(verified, {"lifecycle_sequence": 7,
+                                    "lifecycle_sha256": "sha256:" + "c" * 64})
+        # Final mode re-reads the independent ledger after verification.
+        self.assertEqual(ledger_reads.call_count, 2)
+        ledger_reads.side_effect = [ledger_snapshot, {"synthetic": "advanced"}]
+        with patch.object(R5, "api", side_effect=mock_api), patch.object(
+            R5, "verify_attested_review_file"
+        ), patch.object(R5, "owner_disposition_state", return_value=state), patch.object(
+            R5, "run_command", side_effect=runner
+        ), self.assertRaisesRegex(R5.ReleaseBlocked, "ledger changed"):
+            R5.revalidate_current_dispositions(
+                self.root, self.summary, SHA, latest=True)
+        ledger_reads.side_effect = None
+        inconsistent = dict(owner_state, lifecycle_sha256="sha256:" + "9" * 64)
+        def wrong_state(command, *, output=False):
+            result = runner(command, output=output)
+            if "-m" in command and "scripts.verify_security_dispositions" in command:
+                Path(command[command.index("--owner-state-output") + 1]).write_text(
+                    json.dumps(inconsistent))
+            return result
+        with patch.object(R5, "api", side_effect=mock_api), patch.object(
+            R5, "verify_attested_review_file"
+        ), patch.object(R5, "owner_disposition_state", return_value=state), patch.object(
+            R5, "run_command", side_effect=wrong_state
+        ), self.assertRaisesRegex(R5.ReleaseBlocked, "owner lifecycle state"):
+            R5.revalidate_current_dispositions(
+                self.root, self.summary, SHA, latest=True)
         def revoked(command, *, output=False):
             if "-m" in command and "scripts.verify_security_dispositions" in command:
                 raise R5.ReleaseBlocked("revoked independent signature")

@@ -922,17 +922,11 @@ def test_v2_actual_merged_verifier_authenticates_decimal_a_b_c(
             "public_key_pem": public(owner),
         },
     }
-    lifecycle = {
-        "schema_version": 1,
-        "issued_at": utc(now - timedelta(minutes=30)),
-        "expires_at": utc(now + timedelta(hours=10)),
-        "revoked_document_sha256": [],
-        "superseded_document_sha256": [],
-    }
+    import lifecycle_fixtures as lf
+    owner_lifecycle = lf.owner_state(trust, now=now)
     arguments = {
         "context": context, "dispositions": document,
-        "signatures": signatures, "lifecycle": lifecycle,
-        "lifecycle_signature": sign(owner, b"foxden.lifecycle.v1\n", lifecycle),
+        "signatures": signatures, **lf.verify_kwargs(owner_lifecycle),
         "trust": trust, "evidence_dir": evidence, "proofs_dir": proof_dir,
         "lock_path": evidence / "release-lock.json",
         "scanner": metadata(), "scanner_path": evidence / "scanner.json",

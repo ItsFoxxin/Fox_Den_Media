@@ -299,11 +299,11 @@ an actual production deployment or an owner-approved test baseline.
   or a stopped publication attempt may leave an authorization reusable.
   Revoke/disable and independently review a scoped recovery plan; do
   not silently re-dispatch or claim automatic single-use safeguards.
-- **[F-04 — lifecycle continuity](release-publication-r5.md):**
-  checking current GitHub variables, owner-signed lifecycle freshness,
-  expiry and revocation does **not** prove independently anchored monotonic
-  history against a coordinated rollback of owner-managed state. A separately
-  reviewed continuity anchor/mitigation is pending; no security waiver.
+- **[F-04 — lifecycle continuity](security/owner-lifecycle-v2.md):**
+  Issue #99 adds pinned owner lifecycle keys and an append-only lifecycle
+  tag ledger in source. It remains a release-security NO-GO until the owner
+  provisions the key, ledger, rulesets and delivery variables and an
+  independent review completes; no security waiver.
 
 These are **NOT a reason to block A0 read-only inventory** when A0 itself is
 separately approved; they **do** block any assertion of completed release
