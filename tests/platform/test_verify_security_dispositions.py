@@ -13,6 +13,7 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from scripts import verify_security_dispositions as v
+import lifecycle_fixtures as lf
 
 NOW = datetime(2026, 11, 9, 18, 0, tzinfo=timezone.utc)
 SOURCE = "a" * 40
@@ -149,18 +150,25 @@ def case_factory(tmp_path, status="FIXED", severity="HIGH"):
                   "owner": {"identity": "github:ItsFoxxin", "key_id": "owner-key-v1",
                             "public_key_pem": public(owner)}},
         "exceptions": {"schema_version": 1, "exceptions": []},
-        "lifecycle": {"schema_version": 1, "issued_at": utc(NOW - timedelta(minutes=30)),
-                      "expires_at": utc(NOW + timedelta(hours=12)),
-                      "revoked_document_sha256": [], "superseded_document_sha256": []},
     }
     if severity != "CLEAN":
         case["doc"]["records"].append(
             {"status": status, "subject": {}, "proof_path": "proofs/proof.json",
              "proof_sha256": "", "reviewer_id": "github:independent-reviewer"})
     refresh(case)
-    case["lifecycle_signature"] = signed(owner, b"foxden.lifecycle.v1\n",
-                                          case["lifecycle"])
+    reissue_owner_state(case)
     return case
+
+
+def reissue_owner_state(case, **kwargs):
+    """Fresh synthetic pinned-key ledger bound to the case's current trust."""
+    state = lf.owner_state(case["trust"], now=NOW, **kwargs)
+    case["owner_state"] = state
+    case["lifecycle"] = state["lifecycle"]
+    case["lifecycle_signature"] = state["lifecycle_signature"]
+    case["key_policy"] = state["key_policy"]
+    case["ledger"] = state["ledger"]
+    return state
 
 
 def check(c, *, now=NOW):
@@ -168,7 +176,8 @@ def check(c, *, now=NOW):
     return v.verify(
         context=c["context"], dispositions=c["doc"], signatures=c["signatures"],
         lifecycle=c["lifecycle"], lifecycle_signature=c["lifecycle_signature"],
-        trust=c["trust"], evidence_dir=p / "security", proofs_dir=p / "review",
+        trust=c["trust"], key_policy=c["key_policy"], ledger=c["ledger"],
+        evidence_dir=p / "security", proofs_dir=p / "review",
         lock_path=p / "security/release-lock.json",
         scanner=c["scanner"], scanner_path=p / "security/scanner.json",
         exceptions=c["exceptions"], expected_source_sha=SOURCE,
@@ -608,21 +617,20 @@ def test_over_30_day_review(tmp_path):
 @pytest.mark.parametrize("field", ["revoked_document_sha256", "superseded_document_sha256"])
 def test_revoked_or_superseded(tmp_path, field):
     c = case_factory(tmp_path)
-    c["lifecycle"][field].append(v.canonical_digest(c["doc"]))
-    c["lifecycle_signature"] = signed(c["owner"], b"foxden.lifecycle.v1\n",
-                                       c["lifecycle"])
+    reissue_owner_state(c, **{"revoke" if field.startswith("revoked")
+                              else "supersede": [v.canonical_digest(c["doc"])]})
     with pytest.raises(v.DispositionError, match="Revoked or superseded"):
         check(c)
 
 
 def test_lifecycle_forgery_and_replay(tmp_path):
     c = case_factory(tmp_path)
-    c["lifecycle"]["issued_at"] = utc(NOW - timedelta(days=2))
+    c["lifecycle"] = dict(c["lifecycle"], issued_at=utc(NOW - timedelta(days=2)))
     with pytest.raises(v.DispositionError):
         check(c)
     c = case_factory(tmp_path)
-    c["lifecycle"]["revoked_document_sha256"].append("sha256:" + "f" * 64)
-    with pytest.raises(v.DispositionError, match="Invalid or unauthorized"):
+    c["lifecycle"] = dict(c["lifecycle"], revoked_document_sha256=["sha256:" + "f" * 64])
+    with pytest.raises(v.DispositionError, match="Conflicting lifecycle"):
         check(c)
 
 
@@ -672,9 +680,12 @@ def test_expiration_between_r4_and_r5(tmp_path):
     c["doc"]["expires_at"] = utc(NOW + timedelta(hours=1))
     resign_document(c)
     assert check(c)["decision"] == "pass"
-    c["lifecycle"]["expires_at"] = utc(NOW + timedelta(hours=6))
-    c["lifecycle_signature"] = signed(c["owner"], b"foxden.lifecycle.v1\n",
-                                       c["lifecycle"])
+    state = lf.owner_state(c["trust"], now=NOW)
+    state = lf.extend(state, issued_at=NOW - timedelta(minutes=10),
+                      valid_for=timedelta(hours=1, minutes=40))
+    c.update(lifecycle=state["lifecycle"], lifecycle_signature=state["lifecycle_signature"],
+             key_policy=state["key_policy"], ledger=state["ledger"])
+    assert check(c)["decision"] == "pass"
     with pytest.raises(v.DispositionError):
         check(c, now=NOW + timedelta(hours=2))
 
@@ -814,9 +825,7 @@ def test_schema_version_requires_exact_integer_with_valid_evidence(
     elif document == "signatures":
         c["signatures"]["schema_version"] = invalid_version
     elif document == "lifecycle":
-        c["lifecycle"]["schema_version"] = invalid_version
-        c["lifecycle_signature"] = signed(c["owner"], b"foxden.lifecycle.v1\n",
-                                          c["lifecycle"])
+        c["lifecycle"] = dict(c["lifecycle"], schema_version=invalid_version)
     elif document == "release_lock":
         c["lock"]["schema_version"] = invalid_version
         refresh(c)

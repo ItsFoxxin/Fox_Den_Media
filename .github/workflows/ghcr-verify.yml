@@ -255,6 +255,7 @@ jobs:
           LEDGER_B64: ${{ vars.SECURITY_DISPOSITION_LIFECYCLE_B64 }}
           LEDGER_SIG_B64: ${{ vars.SECURITY_DISPOSITION_LIFECYCLE_SIG_B64 }}
           LEDGER_SHA: ${{ vars.SECURITY_DISPOSITION_LIFECYCLE_SHA256 }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           test -n "$TRUST_B64" && test -n "$LEDGER_B64" && test -n "$LEDGER_SIG_B64"
@@ -264,6 +265,15 @@ jobs:
           printf %s "$LEDGER_B64" | base64 --decode > governance/disposition-lifecycle.json
           printf %s "$LEDGER_SIG_B64" | base64 --decode > governance/disposition-lifecycle.sig
           test "sha256:$(sha256sum governance/disposition-lifecycle.json | cut -d' ' -f1)" = "$LEDGER_SHA"
+          # Pinned lifecycle keys come from the authenticated source commit
+          # object (never the worktree, where artifacts are downloaded), and
+          # continuity comes from the append-only lifecycle tag ledger.
+          # The variables above are delivery copies only.
+          mkdir -p "$RUNNER_TEMP/owner-lifecycle"
+          git show "$GITHUB_SHA:security/disposition-owner-keys.json" \
+            > "$RUNNER_TEMP/owner-lifecycle/key-policy.json"
+          python -m scripts.lifecycle_ledger fetch --repository "$GITHUB_REPOSITORY" \
+            --output "$RUNNER_TEMP/owner-lifecycle/ledger.json"
       - name: Download and independently authenticate acceptance receipts
         shell: bash
         env:
@@ -441,6 +451,8 @@ jobs:
             --trust-path governance/disposition-trust.json \
             --lifecycle-path governance/disposition-lifecycle.json \
             --lifecycle-signature-path governance/disposition-lifecycle.sig \
+            --key-policy-path "$RUNNER_TEMP/owner-lifecycle/key-policy.json" \
+            --ledger-path "$RUNNER_TEMP/owner-lifecycle/ledger.json" \
             --candidates-dir candidates --provenance-dir provenance \
             --integration-path integration/no-rebuild.json \
             --acceptance-dir acceptance --issue-path governance/source-issue.json \

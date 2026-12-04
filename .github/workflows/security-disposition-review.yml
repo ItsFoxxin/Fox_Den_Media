@@ -107,6 +107,7 @@ jobs:
           LEDGER_B64: ${{ vars.SECURITY_DISPOSITION_LIFECYCLE_B64 }}
           LEDGER_SIG_B64: ${{ vars.SECURITY_DISPOSITION_LIFECYCLE_SIG_B64 }}
           LEDGER_SHA: ${{ vars.SECURITY_DISPOSITION_LIFECYCLE_SHA256 }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           test -n "$TRUST_B64" && test -n "$LEDGER_B64" && test -n "$LEDGER_SIG_B64"
@@ -115,6 +116,15 @@ jobs:
           printf %s "$LEDGER_B64" | base64 --decode > review/lifecycle.json
           printf %s "$LEDGER_SIG_B64" | base64 --decode > review/lifecycle.sig
           test "sha256:$(sha256sum review/lifecycle.json | cut -d' ' -f1)" = "$LEDGER_SHA"
+          # Pinned lifecycle keys come from the authenticated source commit
+          # object (never the worktree, where artifacts are downloaded), and
+          # continuity comes from the append-only lifecycle tag ledger.
+          # The variables above are delivery copies only.
+          mkdir -p "$RUNNER_TEMP/owner-lifecycle"
+          git show "$GITHUB_SHA:security/disposition-owner-keys.json" \
+            > "$RUNNER_TEMP/owner-lifecycle/key-policy.json"
+          python -m scripts.lifecycle_ledger fetch --repository "$GITHUB_REPOSITORY" \
+            --output "$RUNNER_TEMP/owner-lifecycle/ledger.json"
       - name: Verify original findings, independent review, owner concurrence and expiry
         shell: bash
         env:
@@ -129,6 +139,8 @@ jobs:
             --dispositions review/dispositions.json --proofs-dir review \
             --signatures review/signatures.json --lifecycle review/lifecycle.json \
             --lifecycle-signature review/lifecycle.sig --trust review/trust.json \
+            --key-policy "$RUNNER_TEMP/owner-lifecycle/key-policy.json" \
+            --ledger "$RUNNER_TEMP/owner-lifecycle/ledger.json" \
             --lock security/release-lock.json --scanner security/scanner.json \
             --exceptions security/vulnerability-exceptions.json \
             --expected-source-sha "$SOURCE_SHA" --expected-r3-run-id "$R3_ID" \

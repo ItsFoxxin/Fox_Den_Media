@@ -229,28 +229,306 @@ def validate_signatures(document: dict, signatures: dict, trust: dict,
             "CRITICAL NOT AFFECTED requires separately signed owner concurrence")
 
 
-def validate_lifecycle(lifecycle: dict, signature_text: str, trust: dict,
-                       document_hash: str, now: datetime) -> str:
-    keys(lifecycle, {"schema_version", "issued_at", "expires_at",
-                     "revoked_document_sha256", "superseded_document_sha256"},
-         "lifecycle")
-    require(is_schema_version(lifecycle["schema_version"], 1), "Unknown lifecycle version")
+# ---------------------------------------------------------------------------
+# Owner lifecycle v2: pinned key policy, owner-bound trust and ledger chain.
+#
+# Authenticity is anchored in the pinned key policy read from authenticated
+# protected source. Monotonic latest state is anchored in the append-only
+# lifecycle tag ledger. The lifecycle/trust repository variables are only
+# delivery copies and must equal the verified ledger head.
+# ---------------------------------------------------------------------------
+
+LIFECYCLE_SCHEMA = 2
+LIFECYCLE_DOMAIN = b"foxden.lifecycle.v2\n"
+LIFECYCLE_FIELDS = {"schema_version", "repository", "sequence",
+                    "previous_lifecycle_sha256", "issued_at", "expires_at",
+                    "owner_key_id", "key_policy_sha256", "trust_sha256",
+                    "revoked_document_sha256", "superseded_document_sha256"}
+LIFECYCLE_MAX_VALIDITY = timedelta(hours=24)
+GENESIS_PREVIOUS = "sha256:" + "0" * 64
+KEY_POLICY_PURPOSE = "foxden.lifecycle-signing.v1"
+KEY_POLICY_FIELDS = {"schema_version", "repository", "purpose",
+                     "policy_version", "keys"}
+POLICY_KEY_FIELDS = {"key_id", "algorithm", "public_key_raw_hex",
+                     "fingerprint_sha256", "valid_from_sequence",
+                     "revoked_from_sequence"}
+LEDGER_FIELDS = {"schema_version", "repository", "ref_prefix",
+                 "next_sequence_absent", "entries"}
+LEDGER_ENTRY_FIELDS = {"ref", "tag_object_sha", "target_type", "message"}
+LEDGER_REF_PREFIX = "refs/tags/lifecycle/v2/"
+LEDGER_REF = re.compile(r"refs/tags/lifecycle/v2/([0-9]{9})\Z")
+LEDGER_MESSAGE_HEADER = "foxden-lifecycle-v2"
+MAX_LEDGER_ENTRIES = 5000
+KEY_ID = re.compile(r"[a-z0-9][a-z0-9._-]{2,63}\Z")
+
+
+def ledger_ref(sequence: int) -> str:
+    """The only ledger tag name a lifecycle sequence may occupy."""
+    integer(sequence, "lifecycle sequence")
+    require(sequence < 10 ** 9, "Lifecycle sequence exceeds ledger name space")
+    return LEDGER_REF_PREFIX + format(sequence, "09d")
+
+
+def parse_canonical_json(text: object, label: str) -> dict:
+    """Strict JSON whose bytes must already be the canonical encoding."""
+    require(type(text) is str, "Invalid " + label)
+    def pairs(items):
+        result = {}
+        for key, value in items:
+            require(key not in result, "Duplicate JSON key in " + label)
+            result[key] = value
+        return result
+    def reject(_):
+        raise DispositionError("Unsupported number in " + label)
+    try:
+        obj = json.loads(text, object_pairs_hook=pairs, parse_float=reject,
+                         parse_constant=reject)
+    except json.JSONDecodeError as exc:
+        raise DispositionError("Malformed " + label) from exc
+    require(type(obj) is dict and canonical(obj) == text.encode("utf-8"),
+            "Non-canonical " + label + " encoding")
+    return obj
+
+
+def validate_key_policy(policy: dict) -> dict[str, dict]:
+    """Pinned lifecycle-signing keys from authenticated protected source.
+
+    Keys are never deleted: retired or compromised keys stay listed with
+    revoked_from_sequence so that historical ledger links remain verifiable.
+    An empty key list is the unprovisioned state and always fails closed.
+    """
+    keys(policy, KEY_POLICY_FIELDS, "owner lifecycle key policy")
+    require(is_schema_version(policy["schema_version"], 1) and
+            policy["repository"] == REPOSITORY and
+            policy["purpose"] == KEY_POLICY_PURPOSE,
+            "Unsupported owner lifecycle key policy")
+    integer(policy["policy_version"], "key policy version")
+    entries = policy["keys"]
+    require(type(entries) is list, "Invalid pinned owner key list")
+    require(len(entries) > 0,
+            "No owner lifecycle signing key is provisioned; lifecycle blocked")
+    result: dict[str, dict] = {}
+    raw_seen = set()
+    for entry in entries:
+        keys(entry, POLICY_KEY_FIELDS, "pinned owner key")
+        key_id = entry["key_id"]
+        require(type(key_id) is str and bool(KEY_ID.fullmatch(key_id)) and
+                key_id not in result, "Invalid or duplicate pinned key ID")
+        require(entry["algorithm"] == "ed25519", "Pinned key is not Ed25519")
+        raw_hex = entry["public_key_raw_hex"]
+        require(type(raw_hex) is str and
+                bool(re.fullmatch(r"[0-9a-f]{64}", raw_hex)),
+                "Invalid pinned Ed25519 public key")
+        raw = bytes.fromhex(raw_hex)
+        require(entry["fingerprint_sha256"] ==
+                "sha256:" + hashlib.sha256(raw).hexdigest(),
+                "Pinned key fingerprint does not match public key")
+        require(raw not in raw_seen, "Duplicate pinned owner key")
+        raw_seen.add(raw)
+        start = integer(entry["valid_from_sequence"], "key validity start")
+        end = entry["revoked_from_sequence"]
+        require(end is None or (type(end) is int and end > start),
+                "Invalid pinned key revocation sequence")
+        try:
+            public_key = Ed25519PublicKey.from_public_bytes(raw)
+        except ValueError as exc:
+            raise DispositionError("Invalid pinned Ed25519 public key") from exc
+        result[key_id] = {"raw": raw, "key": public_key, "start": start,
+                          "end": end}
+    return result
+
+
+def raw_public_key(public_pem: str) -> bytes:
+    try:
+        key = serialization.load_pem_public_key(public_pem.encode("ascii"))
+    except (ValueError, UnicodeError, TypeError) as exc:
+        raise DispositionError("Invalid trusted public key") from exc
+    require(isinstance(key, Ed25519PublicKey), "Non-Ed25519 trust key")
+    return key.public_bytes(encoding=serialization.Encoding.Raw,
+                            format=serialization.PublicFormat.Raw)
+
+
+def validate_lifecycle_record(lifecycle: dict) -> None:
+    """Structure, canonical fields and validity period; no clock check."""
+    require(type(lifecycle) is dict, "Invalid lifecycle")
+    if lifecycle.get("schema_version") == 1 and type(
+            lifecycle.get("schema_version")) is int:
+        raise DispositionError(
+            "Lifecycle v1 is no longer accepted; owner lifecycle v2 required")
+    keys(lifecycle, LIFECYCLE_FIELDS, "lifecycle")
+    require(is_schema_version(lifecycle["schema_version"], LIFECYCLE_SCHEMA) and
+            lifecycle["repository"] == REPOSITORY,
+            "Unknown lifecycle version or repository")
+    sequence = integer(lifecycle["sequence"], "lifecycle sequence")
+    require(sequence < 10 ** 9, "Lifecycle sequence exceeds ledger name space")
+    digest(lifecycle["previous_lifecycle_sha256"], "previous lifecycle digest")
+    require((sequence == 1) == (lifecycle["previous_lifecycle_sha256"] ==
+                                GENESIS_PREVIOUS),
+            "Genesis/predecessor lifecycle digest mismatch")
     issued = timestamp(lifecycle["issued_at"])
     expires = timestamp(lifecycle["expires_at"])
-    require(issued <= now < expires and timedelta(0) < expires - issued <= timedelta(hours=24),
-            "Missing, stale or future lifecycle")
+    require(timedelta(0) < expires - issued <= LIFECYCLE_MAX_VALIDITY,
+            "Invalid lifecycle validity period")
+    require(type(lifecycle["owner_key_id"]) is str and
+            bool(KEY_ID.fullmatch(lifecycle["owner_key_id"])),
+            "Invalid lifecycle owner key ID")
+    digest(lifecycle["key_policy_sha256"], "lifecycle key policy digest")
+    digest(lifecycle["trust_sha256"], "lifecycle trust digest")
     for field in ("revoked_document_sha256", "superseded_document_sha256"):
         records = lifecycle[field]
         require(type(records) is list and len(records) == len(set(map(str, records))),
                 "Duplicate/ambiguous lifecycle hashes")
         for value in records:
             digest(value, "lifecycle disposition digest")
-        require(document_hash not in records, "Revoked or superseded disposition")
-    owner = trust["owner"]
-    verify_sig(owner["public_key_pem"], signature_text.strip(),
-               b"foxden.lifecycle.v1\n", canonical_digest(lifecycle))
-    return canonical_digest(lifecycle)
+        require(records == sorted(records),
+                "Lifecycle revocation lists must be sorted")
 
+
+def verify_lifecycle_signature(lifecycle: dict, signature_text: object,
+                               pinned: dict[str, dict]) -> None:
+    """Historical key validity: the signing key must cover this sequence."""
+    key_id = lifecycle["owner_key_id"]
+    require(key_id in pinned, "Lifecycle signed by an unpinned owner key")
+    entry = pinned[key_id]
+    sequence = lifecycle["sequence"]
+    require(entry["start"] <= sequence and
+            (entry["end"] is None or sequence < entry["end"]),
+            "Owner key was not valid for this lifecycle sequence")
+    require(type(signature_text) is str, "Invalid lifecycle signature")
+    try:
+        value = base64.b64decode(signature_text.strip(), validate=True)
+        require(len(value) == 64, "Wrong Ed25519 signature size")
+        entry["key"].verify(value, LIFECYCLE_DOMAIN +
+                            bytes.fromhex(canonical_digest(lifecycle)[7:]))
+    except (ValueError, binascii.Error, InvalidSignature, TypeError) as exc:
+        raise DispositionError("Invalid or unauthorized lifecycle signature") from exc
+
+
+def parse_ledger_message(message: object) -> tuple[dict, str]:
+    """Annotated tag message: header, canonical lifecycle JSON, signature."""
+    require(type(message) is str, "Malformed lifecycle ledger record")
+    body = message[:-1] if message.endswith("\n") else message
+    lines = body.split("\n")
+    require(len(lines) == 3 and lines[0] == LEDGER_MESSAGE_HEADER and
+            bool(re.fullmatch(r"[A-Za-z0-9+/]{86}==", lines[2])),
+            "Malformed lifecycle ledger record")
+    return parse_canonical_json(lines[1], "lifecycle ledger record"), lines[2]
+
+
+def ledger_message(lifecycle: dict, signature_text: str) -> str:
+    """Exact tag message the owner signing process must record."""
+    return (LEDGER_MESSAGE_HEADER + "\n" + canonical(lifecycle).decode("ascii") +
+            "\n" + signature_text.strip() + "\n")
+
+
+def verify_ledger_history(ledger: dict, pinned: dict[str, dict]) -> list[tuple[dict, str]]:
+    """Historical signature and continuity validation (no freshness).
+
+    Expired records remain valid historical links. Every link must be
+    contiguous from genesis, predecessor-bound, signed by a key pinned for
+    its sequence, monotonic in time and cumulative in revocations.
+    """
+    keys(ledger, LEDGER_FIELDS, "lifecycle ledger")
+    require(is_schema_version(ledger["schema_version"], 1) and
+            ledger["repository"] == REPOSITORY and
+            ledger["ref_prefix"] == LEDGER_REF_PREFIX,
+            "Unsupported lifecycle ledger snapshot")
+    entries = ledger["entries"]
+    require(type(entries) is list and 0 < len(entries) <= MAX_LEDGER_ENTRIES,
+            "Lifecycle ledger is empty, unavailable or oversized")
+    require(ledger["next_sequence_absent"] is True,
+            "Lifecycle ledger completeness was not proven")
+    chain: list[tuple[dict, str]] = []
+    previous = None
+    for position, entry in enumerate(entries, start=1):
+        keys(entry, LEDGER_ENTRY_FIELDS, "lifecycle ledger entry")
+        match = LEDGER_REF.fullmatch(entry["ref"]) if type(entry["ref"]) is str else None
+        require(match is not None and int(match.group(1)) == position,
+                "Missing, reordered or misnamed lifecycle ledger record")
+        require(entry["target_type"] == "tag" and
+                type(entry["tag_object_sha"]) is str and
+                bool(re.fullmatch(r"[0-9a-f]{40}", entry["tag_object_sha"])),
+                "Lifecycle ledger record is not an annotated tag")
+        lifecycle, signature_text = parse_ledger_message(entry["message"])
+        validate_lifecycle_record(lifecycle)
+        require(lifecycle["sequence"] == position,
+                "Lifecycle ledger name and sequence disagree")
+        verify_lifecycle_signature(lifecycle, signature_text, pinned)
+        if previous is None:
+            require(lifecycle["previous_lifecycle_sha256"] == GENESIS_PREVIOUS,
+                    "Lifecycle ledger does not start at genesis")
+        else:
+            require(lifecycle["previous_lifecycle_sha256"] ==
+                    canonical_digest(previous),
+                    "Broken lifecycle predecessor continuity")
+            require(timestamp(lifecycle["issued_at"]) >=
+                    timestamp(previous["issued_at"]),
+                    "Lifecycle issued before its predecessor")
+            for field in ("revoked_document_sha256", "superseded_document_sha256"):
+                require(set(previous[field]) <= set(lifecycle[field]),
+                        "Lifecycle dropped an earlier revocation or supersession")
+        chain.append((lifecycle, signature_text))
+        previous = lifecycle
+    return chain
+
+
+def verify_owner_state(*, lifecycle: dict, lifecycle_signature: str,
+                       trust: dict, key_policy: dict, ledger: dict,
+                       now: datetime) -> dict:
+    """Authenticated current owner state, or a hard failure.
+
+    1. Pinned key policy from protected source (C2: current policy only).
+    2. Complete historical ledger chain (C3).
+    3. Head freshness under the active policy.
+    4. Head binds the current source key policy and the presented trust.
+    5. The delivered lifecycle copy must be exactly the ledger head.
+    """
+    pinned = validate_key_policy(key_policy)
+    chain = verify_ledger_history(ledger, pinned)
+    head, head_signature = chain[-1]
+    issued = timestamp(head["issued_at"])
+    expires = timestamp(head["expires_at"])
+    require(issued <= now < expires, "Missing, stale or future lifecycle")
+    require(head["key_policy_sha256"] == canonical_digest(key_policy),
+            "Ledger head was issued under a different owner key policy; "
+            "stale source or unprovisioned key rotation")
+    require(head["trust_sha256"] == canonical_digest(trust),
+            "Reviewer trust document is not the owner-bound current trust")
+    validate_lifecycle_record(lifecycle)
+    if lifecycle["sequence"] < head["sequence"]:
+        raise DispositionError("Rolled-back lifecycle: older than ledger head")
+    if lifecycle["sequence"] > head["sequence"]:
+        raise DispositionError("Lifecycle is not recorded in the ledger")
+    require(canonical_digest(lifecycle) == canonical_digest(head),
+            "Conflicting lifecycle for the ledger head sequence")
+    require(type(lifecycle_signature) is str and
+            lifecycle_signature.strip() == head_signature,
+            "Delivered lifecycle signature differs from ledger head")
+    owner_concurrence = raw_public_key(trust["owner"]["public_key_pem"])
+    reviewer_raw = {raw_public_key(info["public_key_pem"])
+                    for info in trust["reviewers"].values()}
+    lifecycle_raw = {entry["raw"] for entry in pinned.values()}
+    require(owner_concurrence not in lifecycle_raw and
+            not (reviewer_raw & lifecycle_raw),
+            "Lifecycle-signing key reused as a concurrence or reviewer key")
+    return {
+        "schema_version": 1,
+        "lifecycle_sequence": head["sequence"],
+        "lifecycle_sha256": canonical_digest(head),
+        "key_policy_sha256": head["key_policy_sha256"],
+        "trust_sha256": head["trust_sha256"],
+        "owner_key_id": head["owner_key_id"],
+        "revoked_document_sha256": list(head["revoked_document_sha256"]),
+        "superseded_document_sha256": list(head["superseded_document_sha256"]),
+        "expires_at": head["expires_at"],
+    }
+
+
+def validate_lifecycle(owner_state: dict, document_hash: str) -> str:
+    for field in ("revoked_document_sha256", "superseded_document_sha256"):
+        require(document_hash not in owner_state[field],
+                "Revoked or superseded disposition")
+    return owner_state["lifecycle_sha256"]
 
 
 def validate_lock_coverage(lock: dict, context: dict) -> None:
@@ -412,11 +690,19 @@ def validate_proof(record: dict, proof_dir: Path, context: dict) -> None:
                 "NOT AFFECTED requires conclusive technical proof")
 
 
-def verify(*, context: dict, dispositions: dict, signatures: dict, lifecycle: dict,
-           lifecycle_signature: str, trust: dict, evidence_dir: Path,
-           proofs_dir: Path, lock_path: Path, scanner: dict, scanner_path: Path,
-           exceptions: dict, expected_source_sha: str, expected_r3_run_id: int,
-           expected_scan_run_id: int, expected_producer_actor: str, now: datetime | None = None) -> dict:
+def verify(**kwargs) -> dict:
+    """Independent disposition result; signed result schema is unchanged."""
+    return verify_with_owner_state(**kwargs)[0]
+
+
+def verify_with_owner_state(
+        *, context: dict, dispositions: dict, signatures: dict, lifecycle: dict,
+        lifecycle_signature: str, trust: dict, key_policy: dict, ledger: dict,
+        evidence_dir: Path, proofs_dir: Path, lock_path: Path, scanner: dict,
+        scanner_path: Path, exceptions: dict, expected_source_sha: str,
+        expected_r3_run_id: int, expected_scan_run_id: int,
+        expected_producer_actor: str,
+        now: datetime | None = None) -> tuple[dict, dict]:
     now = now or datetime.now(timezone.utc)
     require(now.tzinfo is not None, "Validation clock must have timezone")
     now = now.astimezone(timezone.utc)
@@ -500,8 +786,10 @@ def verify(*, context: dict, dispositions: dict, signatures: dict, lifecycle: di
     require(seen == required, "Unresolved HIGH or CRITICAL finding")
     doc_hash = canonical_digest(dispositions)
     validate_signatures(dispositions, signatures, trust, needs_owner)
-    lifecycle_hash = validate_lifecycle(lifecycle, lifecycle_signature, trust,
-                                        doc_hash, now)
+    owner_state = verify_owner_state(
+        lifecycle=lifecycle, lifecycle_signature=lifecycle_signature,
+        trust=trust, key_policy=key_policy, ledger=ledger, now=now)
+    lifecycle_hash = validate_lifecycle(owner_state, doc_hash)
     return {
         "schema_version": 1, "decision": "pass",
         "disposition_document_sha256": doc_hash, "lifecycle_sha256": lifecycle_hash,
@@ -511,7 +799,7 @@ def verify(*, context: dict, dispositions: dict, signatures: dict, lifecycle: di
         "reviewed_at": dispositions["reviewed_at"],
         "expires_at": dispositions["expires_at"],
         "cleared_finding_count": len(seen), "image_count": len(context["images"]),
-    }
+    }, owner_state
 
 
 
@@ -556,20 +844,28 @@ def main() -> int:
     p = sub.add_parser("verify")
     for name in ("context", "evidence-dir", "dispositions", "proofs-dir",
                  "signatures", "lifecycle", "lifecycle-signature", "trust",
+                 "key-policy", "ledger",
                  "lock", "scanner", "exceptions", "expected-source-sha",
                  "expected-r3-run-id", "expected-scan-run-id", "expected-producer-actor", "output"):
         p.add_argument("--" + name, required=True)
+    p.add_argument("--owner-state-output",
+                   help="Also write the verified lifecycle sequence/digest state")
     args = parser.parse_args()
     out = Path(args.output)
     out.unlink(missing_ok=True)
+    state_out = Path(args.owner_state_output) if args.owner_state_output else None
+    if state_out is not None:
+        state_out.unlink(missing_ok=True)
     try:
-        result = verify(
+        result, owner_state = verify_with_owner_state(
             context=load_json(Path(args.context)),
             dispositions=load_json(Path(args.dispositions)),
             signatures=load_json(Path(args.signatures)),
             lifecycle=load_json(Path(args.lifecycle)),
             lifecycle_signature=Path(args.lifecycle_signature).read_text(encoding="ascii"),
             trust=load_json(Path(args.trust)),
+            key_policy=load_json(Path(args.key_policy)),
+            ledger=load_json(Path(args.ledger)),
             evidence_dir=Path(args.evidence_dir), proofs_dir=Path(args.proofs_dir),
             lock_path=Path(args.lock),
             scanner=load_json(Path(args.scanner)), scanner_path=Path(args.scanner),
@@ -581,6 +877,9 @@ def main() -> int:
         )
         out.parent.mkdir(parents=True, exist_ok=True)
         out.write_bytes(canonical(result) + b"\n")
+        if state_out is not None:
+            state_out.parent.mkdir(parents=True, exist_ok=True)
+            state_out.write_bytes(canonical(owner_state) + b"\n")
         return 0
     except (DispositionError, OSError, ValueError) as exc:
         print("security disposition verification failed: " + str(exc),

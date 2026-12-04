@@ -231,7 +231,9 @@ def revalidate_independent_dispositions(*, security: dict, lock: dict,
                                         policy_path: Path,
                                         review_dir: Path, trust_path: Path,
                                         lifecycle_path: Path,
-                                        lifecycle_signature_path: Path) -> tuple[dict, dict]:
+                                        lifecycle_signature_path: Path,
+                                        key_policy_path: Path,
+                                        ledger_path: Path) -> tuple[dict, dict]:
     """Fresh independent Ed25519/lifecycle and raw A/C evidence verification.
 
     The independently merged PR #93/#95 verifier is mandatory at runtime;
@@ -263,9 +265,12 @@ def revalidate_independent_dispositions(*, security: dict, lock: dict,
     dispositions = load_json(review_dir / "review/dispositions.json")
     signatures = load_json(review_dir / "review/signatures.json")
     # The lifecycle and reviewer trust MUST originate from the independently
-    # owner-managed environment, never from artifact B or C.
+    # owner-managed environment, never from artifact B or C. The pinned key
+    # policy comes from the authenticated source commit and the ledger
+    # snapshot from the protected lifecycle tag namespace.
     # Absence or symlink substitution is a hard input failure, not a fallback.
-    for owner_path in (trust_path, lifecycle_path, lifecycle_signature_path):
+    for owner_path in (trust_path, lifecycle_path, lifecycle_signature_path,
+                       key_policy_path, ledger_path):
         require(owner_path.is_file() and not owner_path.is_symlink(),
                 "Missing or unsafe owner-managed disposition trust/lifecycle input")
     fresh_result = verify(
@@ -274,7 +279,8 @@ def revalidate_independent_dispositions(*, security: dict, lock: dict,
         signatures=signatures,
         lifecycle=load_json(lifecycle_path),
         lifecycle_signature=lifecycle_signature_path.read_text(encoding="ascii"),
-        trust=load_json(trust_path), evidence_dir=scan_dir,
+        trust=load_json(trust_path), key_policy=load_json(key_policy_path),
+        ledger=load_json(ledger_path), evidence_dir=scan_dir,
         proofs_dir=review_dir / "review",
         lock_path=scan_dir / "release-lock.json",
         scanner=scanner, scanner_path=scan_dir / "scanner.json",
@@ -394,6 +400,7 @@ def assemble_bundle(*, source: str, r3_id: int, r4_id: int,
                     security_dir: Path, scan_dir: Path, review_dir: Path,
                     trust_path: Path, lifecycle_path: Path,
                     lifecycle_signature_path: Path,
+                    key_policy_path: Path, ledger_path: Path,
                     candidates_dir: Path, provenance_dir: Path,
                     integration_path: Path, acceptance_dir: Path,
                     issue_path: Path, comments_path: Path, alerts_dir: Path,
@@ -426,7 +433,8 @@ def assemble_bundle(*, source: str, r3_id: int, r4_id: int,
         scan_actor=scan_actor, security_dir=security_dir, scan_dir=scan_dir,
         policy_path=policy_path, review_dir=review_dir, trust_path=trust_path,
         lifecycle_path=lifecycle_path,
-        lifecycle_signature_path=lifecycle_signature_path)
+        lifecycle_signature_path=lifecycle_signature_path,
+        key_policy_path=key_policy_path, ledger_path=ledger_path)
     require(security.get("policy_version") == "v1:" + hashlib.sha256(
         json.dumps(ledger, sort_keys=True, separators=(",", ":")).encode()).hexdigest(),
         "Wrong independently reviewed security policy")
@@ -551,7 +559,7 @@ def main() -> int:
     parser.add_argument("--approval-issue", type=int, required=True)
     for field in ("security-dir", "scan-dir", "review-dir", "trust-path",
                   "lifecycle-path", "lifecycle-signature-path",
-                  "candidates-dir", "provenance-dir",
+                  "key-policy-path", "ledger-path", "candidates-dir", "provenance-dir",
                   "integration-path", "acceptance-dir", "issue-path",
                   "comments-path", "alerts-dir", "compose-path", "policy-path",
                   "output"):
@@ -568,6 +576,7 @@ def main() -> int:
             review_dir=args.review_dir, trust_path=args.trust_path,
             lifecycle_path=args.lifecycle_path,
             lifecycle_signature_path=args.lifecycle_signature_path,
+            key_policy_path=args.key_policy_path, ledger_path=args.ledger_path,
             candidates_dir=args.candidates_dir,
             provenance_dir=args.provenance_dir, integration_path=args.integration_path,
             acceptance_dir=args.acceptance_dir, issue_path=args.issue_path,
