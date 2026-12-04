@@ -2808,6 +2808,26 @@ class EnvironmentVerificationTests(unittest.TestCase):
             with self.subTest(policies=policies), self.assertRaises(R5.ReleaseBlocked):
                 R5.validate_publication_environment(self.ENV, policies)
 
+    def test_branch_policy_type_must_be_explicitly_branch(self):
+        def policies(entry):
+            return {"total_count": 1, "branch_policies": [entry]}
+        # Explicit type "branch" passes.
+        self.assertIsNone(R5.validate_publication_environment(
+            self.ENV, policies({"name": "main", "type": "branch"})))
+        missing = {"name": "main"}
+        null = {"name": "main", "type": None}
+        for label, entry in {
+                "type missing": missing, "type null": null,
+                "type tag": {"name": "main", "type": "tag"},
+                "type empty": {"name": "main", "type": ""},
+                "type wrong case": {"name": "main", "type": "Branch"},
+                "type not a string": {"name": "main", "type": 1},
+                "type list": {"name": "main", "type": ["branch"]},
+                "name not main": {"name": "dev", "type": "branch"},
+                "name wildcard": {"name": "*", "type": "branch"}}.items():
+            with self.subTest(label), self.assertRaises(R5.ReleaseBlocked):
+                R5.validate_publication_environment(self.ENV, policies(entry))
+
     def test_owner_policy_is_enforced_at_every_verification_boundary(self):
         """verify_environment is the one boundary: up front, before each write,
         and for the standalone ``environment`` workflow step."""

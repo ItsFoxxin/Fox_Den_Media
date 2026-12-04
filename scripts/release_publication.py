@@ -1689,10 +1689,10 @@ class GitHubRemote:
 # Mandatory (fail closed): required reviewers present; deployment restricted
 # to the single branch policy ``main``; an active ``refs/tags/v*`` ruleset
 # with no exclusions, no bypass actors, restricting update and deletion;
-# immutable releases enabled. Advisory (warnings, owner policy choice, never
-# blocking so the sole-owner approval model stays possible):
-# ``prevent_self_review`` and ``can_admins_bypass`` on the environment, and a
-# reviewer list that does not include the repository owner.
+# immutable releases enabled. The owner-approved single-owner policy is also
+# mandatory and fail closed (no advisory tier remains): ``prevent_self_review``
+# explicitly false, ``can_admins_bypass`` explicitly false, and the repository
+# owner among the required reviewers.
 
 def validate_publication_environment(env: object, policies: object) -> None:
     """Enforce the owner-approved single-owner environment policy (D-F03-03).
@@ -1736,7 +1736,7 @@ def validate_publication_environment(env: object, policies: object) -> None:
     listed = policies.get("branch_policies") if isinstance(policies, dict) else None
     require(isinstance(listed, list) and len(listed) == 1
             and isinstance(listed[0], dict) and listed[0].get("name") == "main"
-            and listed[0].get("type", "branch") == "branch"
+            and listed[0].get("type") == "branch"
             and policies.get("total_count") == 1,
             "Publication environment is not restricted to main only")
 
