@@ -44,6 +44,35 @@ docker compose --env-file deploy/examples/full-managed.env.example -f deploy/com
 
 Do not commit generated reports, temporary secrets, real environment files or production paths.
 
+## CI FFmpeg test binaries
+
+`scripts/ci_install_ffmpeg.sh` installs both test binaries from the versioned
+`publicala/ffmpeg-static` v7.0.2 Linux amd64 release asset. That repository
+states it mirrors John Van Sickle's GPL static build unchanged, checked against
+the original publisher's MD5. GitHub's asset 439590537 independently records
+SHA-256 `abda8d77ce8309141f83ab8edf0596834087c52467f6badf376a6a2a4c87cf67`;
+the installer pins the same digest and verifies downloaded bytes before
+extracting only `ffmpeg` and `ffprobe`. This binary is used in disposable CI
+tests only and is not a production image dependency. The mirror describes its
+release assets as immutable, but third-party GitHub retention and availability
+are not guaranteed. The mirror's upstream provenance statement has not been
+independently reproduced from the original publisher in this environment.
+
+To update, choose a versioned release with both binaries and known distribution
+terms. Verify its publisher and original source, obtain its SHA-256 from a
+publisher or registry record independently of the local downloaded file,
+check the asset's platform and codecs, then update the URL, digest and expected
+version together. Run `tests/platform/test_ci_install_ffmpeg.py`, a clean
+installer run, real-audio tests and full CI. Never calculate a checksum from an
+untrusted download and treat that alone as publisher authentication.
+
+If the asset disappears or the hash, archive structure or binary version
+changes, installation fails before PATH is updated. Recover by selecting and
+reviewing another durable versioned distribution in a separate change; do not
+fall back to system FFmpeg or a mutable latest build. The archive is pinned,
+but CI still depends on GitHub asset availability and its static build's
+external provenance assertion.
+
 ## Version and release process
 
 At the verified 2026-11-12 protected `dev` baseline `4df56bf467055e10d1406fec160693316dfcbeb8`, root `VERSION` is **`0.9.9`** (the earlier `0.9.6` at `9d770faa…` is historical only). [`scripts/check_release.py`](../scripts/check_release.py) verifies semantic version format, the Media image tag in Compose, bold README version, dated [changelog](../CHANGELOG.md), and Dockerfile version copy. For a stable promotion it can additionally compare `--base` against an earlier commit and enforce an increase; it can check JUnit report skip/failure policy with `--reports`. `apps/media/VERSION` remains part of the image build.

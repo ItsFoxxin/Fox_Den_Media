@@ -296,7 +296,7 @@ def test_music_and_media_ci_use_pinned_verified_ffmpeg_and_ffprobe() -> None:
     assert "Install verified FFmpeg and FFprobe test binaries" in music
     assert "Install verified FFmpeg and FFprobe test binaries" in applications
 
-    assert "FFMPEG_ARCHIVE_URL='https://github.com/BtbN/FFmpeg-Builds/releases/download/autobuild-" in installer
+    assert "FFMPEG_ARCHIVE_URL='https://github.com/publicala/ffmpeg-static/releases/download/v7.0.2/" in installer
     assert re.search(r"FFMPEG_ARCHIVE_SHA256='[a-f0-9]{64}'$", installer, re.MULTILINE)
     assert "sha256sum --check -" in installer
     assert "curl --fail --location --retry 2" in installer
