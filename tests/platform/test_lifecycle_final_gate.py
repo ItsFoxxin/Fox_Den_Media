@@ -664,3 +664,79 @@ def test_workflow_gate_command_blocks_when_main_advances(name, tmp_path, monkeyp
     github.main = SOURCE
     github.ledger = lf.extend(state, issued_at=now)["ledger"]
     assert gate.main() == 1
+
+
+# --- Owner decisions D6 / D7: documented limits match enforced behavior -----
+
+DOC_PATH = ROOT / "docs/security/owner-lifecycle-v2.md"
+
+
+def test_d6_documented_capacity_matches_enforced_limits():
+    text = DOC_PATH.read_text()
+    assert v.MAX_LEDGER_ENTRIES == ledger_reader.MAX_ENTRIES == 400
+    assert v.LEDGER_MAINTENANCE_THRESHOLD == ledger_reader.MAINTENANCE_THRESHOLD == 200
+    assert "**Hard cap: 400 records.**" in text
+    assert "**Maintenance threshold: 200 records.**" in text
+    assert "Before the ledger reaches 300 records" in text
+    assert "**Per-stage use.**" in text and "**Aggregate use for the whole release chain.**" in text
+    assert "**Sequential execution is not enough.**" in text
+    for phrase in ("remaining request capacity", "running or recently run", "window resets"):
+        assert phrase in text
+    for name in ("compaction", "successor namespace"):
+        assert name in text  # documented as not implemented
+
+
+def test_d6_ledger_above_cap_fails_closed_in_reader_and_verifier():
+    state = history(length=1)
+    entry = state["ledger"]["entries"][0]
+    oversized = {**state["ledger"], "entries": [entry] * (v.MAX_LEDGER_ENTRIES + 1)}
+    with pytest.raises(v.DispositionError, match="oversized"):
+        recorded({**state, "ledger": oversized})
+    refs = [{"ref": v.ledger_ref(i), "object": {"type": "tag", "sha": "c" * 40}}
+            for i in range(1, ledger_reader.MAX_ENTRIES + 2)]
+    with pytest.raises(ledger_reader.LedgerError, match="oversized"):
+        ledger_reader.fetch_ledger(v.REPOSITORY, api=lambda path, **_: refs)
+
+
+def test_d6_reader_warns_at_maintenance_threshold(tmp_path, monkeypatch, capsys):
+    state = history(length=1)
+    snapshot = {**state["ledger"],
+                "entries": state["ledger"]["entries"] * ledger_reader.MAINTENANCE_THRESHOLD}
+    monkeypatch.setattr(ledger_reader, "fetch_ledger", lambda repository: snapshot)
+    monkeypatch.setattr(sys, "argv", ["lifecycle_ledger", "fetch", "--repository",
+                                      v.REPOSITORY, "--output", str(tmp_path / "l.json")])
+    assert ledger_reader.main() == 0
+    assert "::warning::Lifecycle ledger has 200 records" in capsys.readouterr().out
+
+
+def test_d7_recovery_scenarios_and_checkpoint_backups_documented():
+    text = DOC_PATH.read_text()
+    for heading in ("### Scenario 1: a trusted checkpoint is available",
+                    "### Scenario 2: the checkpoint is lost, but an authenticated backup exists",
+                    "### Scenario 3: no independently trusted checkpoint exists",
+                    "### Checkpoint backups (D7)"):
+        assert heading in text
+    scenario3 = text[text.index("### Scenario 3"):text.index("## Residual limitations")]
+    for phrase in ("separately approved architecture", "new signing authority",
+                   "new ledger namespace", "independent review", "No carry-forward"):
+        assert phrase in scenario3
+    backups = text[text.index("### Checkpoint backups"):text.index("## Interface for F-03")]
+    for phrase in ("Independent storage", "Integrity", "Periodic verification",
+                   "Recovery testing"):
+        assert phrase in backups
+    assert "no checkpoint reconstruction from untrusted state" in text
+
+
+def test_d7_helper_never_derives_checkpoint_from_untrusted_state():
+    """A checkpoint must be supplied; the snapshot alone never substitutes."""
+    state = history(length=2)
+    with pytest.raises(v.DispositionError):
+        signer.validate_checkpoint({})
+    source = (ROOT / "scripts/owner_lifecycle_sign.py").read_text()
+    assert "A successor needs --previous-signature and a trusted --checkpoint" in source
+    # A snapshot whose head matches the predecessor is not enough without a
+    # checkpoint that the snapshot itself is checked against.
+    wrong = {**signer.checkpoint_for(state["chain"][0][0]),
+             "lifecycle_sha256": "sha256:" + "8" * 64}
+    with pytest.raises(v.DispositionError, match="does not contain the trusted checkpoint"):
+        authenticate(state, checkpoint=wrong, snapshot=state["ledger"])

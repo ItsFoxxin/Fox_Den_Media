@@ -272,6 +272,31 @@ checkpoint. If the snapshot head is newer than the checkpoint, stop and find
 out why before issuing anything. An unexplained record means the ledger or a
 signing key may be compromised.
 
+### Checkpoint backups (D7)
+
+The checkpoint is the owner's independent anchor for recovery, so it must
+survive the loss of the signing workstation.
+
+- **Independent storage.** After each confirmed issuance, store copies of
+  `checkpoint.json` in at least two locations. Both must be independent of
+  the signing workstation and of each other, for example two separate
+  offline media kept in different places. Never store it in this repository
+  or in GitHub variables.
+- **Integrity.** Record the SHA-256 of each `checkpoint.json` in a backup log
+  kept separately from the copies. A copy is usable only if it matches its
+  logged digest and agrees with the other copy.
+- **Periodic verification.** At every issuance, and at least monthly while
+  release work is active:
+  - check that each backup copy still matches its logged digest;
+  - check that the newest checkpoint appears in a freshly verified ledger
+    snapshot.
+
+  Record the result privately.
+- **Recovery testing.** At least once per quarter, rehearse scenario 2
+  offline: restore a checkpoint from backup, verify it, and run the helper
+  against it, using a synthetic or offline snapshot. Never touch the live
+  ledger in a rehearsal. Record the outcome privately.
+
 **Offline authentication is not proof of live state.** These checks prove the
 predecessor is a genuine owner record that agrees with the owner's own
 custody, and with the snapshot that was supplied. They cannot prove that no
@@ -329,6 +354,8 @@ The independent probe measured 1,003 requests for 1,001 records. The final
 gate adds two `main` reads. In R4 it also adds four variable reads, which use
 the separate read-only credential.
 
+**Per-stage use.** One run of one stage:
+
 | Stage | Full ledger reads per run | Approximate requests (GITHUB_TOKEN) |
 |---|---|---|
 | B `verify` | 2 (initial, final gate) | 2N + 6 + B's other API calls |
@@ -337,7 +364,20 @@ the separate read-only credential.
 | R5 preview `dispositions` | 1 | N + 2 |
 | R5 `--final` | 2 | 2N + 4 |
 
-One release chain makes about 9 full reads, which is about 9N requests.
+**Aggregate use for the whole release chain.** B, C, R4, R5 preview and R5
+final together make about 9 full reads. That is about 9N ledger requests, plus
+every stage's other API calls and any stage that has to be re-run.
+
+| Records (N) | One B, C or R4 run (ledger only) | Whole chain (ledger only) |
+|---|---|---|
+| 100 | about 210 | about 920 |
+| 200 (warning) | about 410 | about 1,820 |
+| 300 (scaling plan required) | about 610 | about 2,720 |
+| 400 (hard cap) | about 810 | about 3,620 |
+
+A single stage fits inside one hour's budget up to the cap. From about 100
+records upwards, the whole chain does not, so its stages land in different hourly
+windows.
 
 **Budgets (GitHub documentation; check again before relying on them):**
 
@@ -350,7 +390,32 @@ One release chain makes about 9 full reads, which is about 9N requests.
 - Secondary limits: at most 100 concurrent requests, and 900 points per
   minute for REST. Most GETs cost 1 point.
 
-**Practical limits enforced in code:**
+**Sequential execution is not enough.** Running stages one at a time does not
+by itself keep them within the shared hourly budget:
+
+- **Shared budget.** Every concurrent workflow in the repository draws on the
+  same `GITHUB_TOKEN` budget, so CI on other PRs, CodeQL, Dependabot and
+  scheduled jobs all count. Work that is not part of the release can use
+  most of an hour's budget before a release stage starts.
+- **Reset window.** A stage that starts late in a window can run out partway
+  through the stage, even when the stage alone would fit.
+- **Visibility.** The remaining `GITHUB_TOKEN` capacity can be seen only from
+  inside a workflow run, through the `x-ratelimit-remaining` and
+  `x-ratelimit-reset` response headers. The owner's own token reports a
+  different budget.
+
+Before dispatching a stage, account for:
+
+- the remaining request capacity in the current window;
+- the workflows running or recently run in the repository;
+- when the window resets.
+
+If headroom is unclear, wait for a reset rather than dispatch into it. A stage
+that runs out of budget fails closed. Re-running it costs its full budget
+again.
+
+**Practical limits enforced in code (owner decision D6, approved
+2026-12-04):**
 
 - **Hard cap: 400 records.** It was 5,000, which could never be read within a
   1,000 per hour budget. Above 400 the reader and verifier fail closed. Two
@@ -366,12 +431,13 @@ of activity.
 
 1. When the warning first appears, the Coordinator opens a tracking issue for
    the owner. Release work may continue.
-2. Before 300 records, the owner must have a reviewed scaling plan. Run
-   release stages one at a time, and avoid running them while heavy CI is
-   active.
-3. A rate-limit error (HTTP 403 or 429) or the cap fails closed like any
-   other unavailable read. Retrying later is safe. Never retry by skipping the
-   final gate.
+2. Before the ledger reaches 300 records, the owner must have a reviewed and
+   approved scaling plan. Until then, run release stages one at a time, and
+   time each one against the shared budget as described above.
+3. A rate-limit error (HTTP 403 or 429) or the 400-record cap fails closed,
+   like any other unavailable read. Retrying after the reset window is safe.
+   Never retry by skipping the final gate, and never raise the cap without
+   the approved scaling plan.
 
 **Scaling options for owner review (not implemented or authorized here):**
 
@@ -382,18 +448,27 @@ of activity.
 - A dedicated read-only credential with a larger budget for ledger reads,
   such as a GitHub App installation token.
 
-Either option needs its own design review. An unauthenticated cache, skipping
-historical verification, or weakening the completeness probe is not
-acceptable.
+Either option needs its own design review. This change implements neither,
+and adds no ledger compaction. An unauthenticated cache, skipping historical
+verification, or weakening the completeness probe is not acceptable.
 
 ## Compromised-key and invalid-suffix recovery
 
-This procedure covers the case where one or more ledger records, at the end of
+This section covers the case where one or more ledger records, at the end of
 the ledger or **anywhere after a valid prefix**, are invalid. A record is
 invalid if it is malformed, wrongly signed, or signed with a key that is or
-must now be revoked. Every step that deletes, rewrites or changes protection
-needs **its own explicit owner approval** and a private audit record. Nothing
-here is automated.
+must now be revoked. The ledger fails closed throughout (owner decision D7,
+approved 2026-12-04).
+
+Every step that deletes, rewrites or changes protection needs **its own
+explicit owner approval** and a private audit record. Nothing here is
+automated: no automatic genesis replacement, no automatic ledger reset, and
+no checkpoint reconstruction from untrusted state.
+
+Which scenario applies depends on what trusted checkpoint the owner still
+holds.
+
+### Scenario 1: a trusted checkpoint is available
 
 1. **Suspend.** The ledger already fails closed, and every B, C, R4 and R5
    stage blocks. Also stop all release dispatches and issuance until recovery
@@ -405,8 +480,7 @@ here is automated.
    - its signing key is not compromised;
    - it matches a checkpoint the owner holds independently.
 
-   If no such checkpoint exists, stop. Recovery cannot preserve the trust
-   model, and the blocker in step 8 applies.
+   If no such checkpoint is available, go to scenario 2 or 3.
 3. **Preserve evidence.** For every record from `k+1` to the head, record:
    - the reference, tag object SHA, target, message and tagger;
    - the timestamps;
@@ -433,17 +507,58 @@ here is automated.
    carry over every revocation and supersession, and add revocations for any
    disposition that the invalid records affected. Record the tag, then update
    the delivery variables.
-7. **Restore and verify protection.** Confirm both ledger rulesets are in force
-   and unchanged, including the no-bypass immutability ruleset. Confirm that
-   a fresh read verifies end to end with head `k+1`. Only then resume release
-   work, re-running every stage whose result relied on a record after `k`.
-8. **Design blocker.** The current trust model cannot recover in two cases:
-   - the owner holds no independent checkpoint for any valid prefix;
-   - the pinned-policy source itself was changed by the attacker.
+7. **Restore and verify protection.** Confirm both ledger rulesets are in
+   force and unchanged, including the no-bypass immutability ruleset. Confirm
+   that a fresh read verifies end to end with head `k+1`. Only then resume
+   release work, re-running every stage whose result relied on a record after
+   `k`.
 
-   In either case, re-establish the anchor with a new reviewed genesis in a
-   new namespace. That is an owner architecture decision, and it is not
-   covered by this procedure.
+### Scenario 2: the checkpoint is lost, but an authenticated backup exists
+
+The working `checkpoint.json` is lost or untrustworthy, but one of the
+independent backups described in
+[Checkpoint backups](#checkpoint-backups-d7) is available.
+
+1. Suspend, as in scenario 1, step 1.
+2. **Recover the checkpoint.** On the offline workstation, check each backup
+   copy:
+   - its SHA-256 must equal the digest recorded separately in the backup log;
+   - at least two independently stored copies must agree;
+   - its `repository` and `purpose` fields must be correct.
+
+   A backup that fails any check is discarded, not repaired.
+3. **Validate it.** The recovered checkpoint must appear in a fresh ledger
+   snapshot whose history verifies up to that sequence under the pinned
+   policy. If it does not, treat it as unavailable.
+4. Continue with scenario 1 from step 2, using the recovered checkpoint.
+
+Never derive a checkpoint from the live ledger, the delivery variables or any
+other online state. Those are exactly what the checkpoint exists to check.
+
+### Scenario 3: no independently trusted checkpoint exists
+
+This scenario applies in either of two cases:
+
+- the owner holds no checkpoint, and no authenticated backup, for any valid
+  prefix;
+- the pinned-policy source itself has been changed by an attacker.
+
+In either case the trust anchor is lost.
+
+1. **Suspend all release operations** indefinitely. Every lifecycle
+   acceptance point already fails closed. Leave it that way.
+2. **No repair inside the current design.** Do not reset, re-genesis or
+   reuse the v2 namespace. Do not rebuild a checkpoint from the ledger.
+3. **Re-establishing trust is a new owner decision.** It requires all of:
+   - a separately approved architecture;
+   - a new signing authority, meaning new keys generated and provisioned
+     under fresh owner authorization;
+   - a new ledger namespace;
+   - an independent review before any stage relies on it.
+4. **No carry-forward.** Security evidence accepted under the lost anchor
+   does not carry forward automatically. This includes disposition reviews,
+   C contracts, R4 bundles and owner lifecycle state. Each must be produced
+   and accepted again under the new anchor.
 
 ## Residual limitations
 
