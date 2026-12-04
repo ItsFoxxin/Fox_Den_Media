@@ -144,7 +144,7 @@ references: never raw envs, credentials, cookies, real paths, filenames, tokens,
 VPN peer configuration, private logs, media or user/history data.
 
 The already committed [evidence schema example](../deploy/examples/migration-evidence.example.json)
-and `python scripts/migration.py readiness` produce machine/human readiness outputs.
+and `python -B scripts/migration.py readiness` produce machine/human readiness outputs.
 They do not manufacture human acceptance. The only valid successful machine decision is
 `CUTOVER_READY` after its required evidence and approvals; otherwise `BLOCKED`.
 
@@ -237,29 +237,32 @@ python scripts/check_release.py
 
 # After A0 approval only: read-only host observation (private output file ONLY
 # outside all NAS state/application mounts; no create/start/stop/pull/volume actions)
-python scripts/migration.py host-inventory --env APPROVED_PRIVATE_ENV \
+python -B scripts/migration.py host-inventory --env APPROVED_PRIVATE_ENV \
   --expected-mode full-managed --output APPROVED_OPERATOR_PRIVATE_REPORT/host-inventory.json
 
+# Run acceptance-grade commands with `python -B` from a clean dedicated checkout of the exact approved
+# commit (see docs/recovery.md, "Recovery metadata source identity"). EXACT_APPROVED_SHA is the commit
+# actually checked out, not GitHub's synthetic PR merge SHA.
 # After A1/A3: backup planning is read-only; --execute writes, requires stopped writers
-python scripts/migration.py backup --env APPROVED_PRIVATE_ENV \
+python -B scripts/migration.py backup --env APPROVED_PRIVATE_ENV \
   --destination APPROVED_BACKUP_ROOT
-python scripts/migration.py backup --env APPROVED_PRIVATE_ENV \
+python -B scripts/migration.py backup --env APPROVED_PRIVATE_ENV \
   --destination APPROVED_BACKUP_ROOT --source-commit EXACT_APPROVED_SHA \
-  --writers-stopped --execute
-python scripts/migration.py verify APPROVED_BACKUP_ARCHIVE
+  --require-exact-source --writers-stopped --execute
+python -B scripts/migration.py verify APPROVED_BACKUP_ARCHIVE
 
 # After A1/A3: restore into a separately approved EMPTY isolated root only
-python scripts/migration.py restore-rehearsal APPROVED_BACKUP_ARCHIVE \
+python -B scripts/migration.py restore-rehearsal APPROVED_BACKUP_ARCHIVE \
   --destination EMPTY_ISOLATED_RESTORE --report PRIVATE_REPORT/restore.json --execute
 
 # After A3: rollback always into another EMPTY isolated root
-python scripts/migration.py rollback-rehearsal APPROVED_BACKUP_ARCHIVE \
+python -B scripts/migration.py rollback-rehearsal APPROVED_BACKUP_ARCHIVE \
   --destination EMPTY_ISOLATED_ROLLBACK --report PRIVATE_REPORT/rollback.json --execute
 
 # After completed, reviewed runtime evidence and A4
-python scripts/migration.py readiness --env APPROVED_PRIVATE_ENV \
+python -B scripts/migration.py readiness --env APPROVED_PRIVATE_ENV \
   --mode full-managed --source-version EXACT_APPROVED_VERSION \
-  --source-commit EXACT_APPROVED_SHA --evidence PRIVATE_EVIDENCE_JSON \
+  --source-commit EXACT_APPROVED_SHA --require-exact-source --evidence PRIVATE_EVIDENCE_JSON \
   --output PRIVATE_REPORT/readiness.json --human-output PRIVATE_REPORT/readiness.md
 ```
 
