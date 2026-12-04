@@ -56,6 +56,12 @@ also verifies the downloaded `.deb` against that pinned SHA-256 before invoking
 APT to install it. It verifies the package version, ownership of both binaries,
 reported FFmpeg/FFprobe versions, and the MPEG-4, AAC and FLAC encoders. This
 is disposable CI test tooling only, not a production runtime package.
+The installer links both verified binaries into a persistent runner-local
+directory and prepends it through `GITHUB_PATH`; package-download cleanup does
+not remove that directory. Immediately before Music tests for both Python
+versions and the Movies/TV and Portal suites, `scripts/ci_assert_ffmpeg_path.sh`
+logs the effective paths and fails if either executable resolves elsewhere.
+This detects a later workflow step that changes PATH precedence.
 
 The previous third-party `publicala/ffmpeg-static` mirror remains an historical
 candidate. Direct retrieval of John Van Sickle's original archive and MD5

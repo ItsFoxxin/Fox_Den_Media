@@ -306,6 +306,13 @@ def test_music_and_media_ci_use_pinned_verified_ffmpeg_and_ffprobe() -> None:
     assert "dpkg-query -S /usr/bin/ffprobe" in installer
     assert 'for codec in mpeg4 aac flac' in installer
     assert 'run: bash scripts/ci_install_ffmpeg.sh' in workflow
+    assert '"$bin_dir" >> "$GITHUB_PATH"' in installer
+    assert 'FOX_DEN_CI_FFMPEG_BIN_DIR=%s' in installer
+    assert music.count("bash scripts/ci_assert_ffmpeg_path.sh") == 1
+    assert applications.count("bash scripts/ci_assert_ffmpeg_path.sh") == 2
+    path_assertion = (ROOT / "scripts" / "ci_assert_ffmpeg_path.sh").read_text(encoding="utf-8")
+    assert 'command -v "$binary"' in path_assertion
+    assert 'readlink -f "$actual"' in path_assertion
 
 
 def test_qbittorrent_s6_init_compatible_with_vpn_kill_switch() -> None:

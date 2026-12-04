@@ -104,7 +104,9 @@ jobs:
           python -m pip install --no-deps -e apps/music/backend
           python -m pip check
       - name: Full Music suite including single-recording and album completeness
-        run: python -m pytest -c apps/music/backend/pyproject.toml apps/music/backend/tests apps/music/ci/test_gates.py --cov=foxden_music --cov-fail-under=78 --junitxml=reports/music-${{ matrix.python }}.xml
+        run: |
+          bash scripts/ci_assert_ffmpeg_path.sh
+          python -m pytest -c apps/music/backend/pyproject.toml apps/music/backend/tests apps/music/ci/test_gates.py --cov=foxden_music --cov-fail-under=78 --junitxml=reports/music-${{ matrix.python }}.xml
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
         with: {name: 'music-${{ matrix.python }}', path: reports/, retention-days: 14}
@@ -128,11 +130,14 @@ jobs:
       - name: Movies TV tests
         env: {PYTHONPATH: 'apps/media:apps/portal/src'}
         run: |
+          bash scripts/ci_assert_ffmpeg_path.sh
           python -m pytest apps/media/tests -q --junitxml=reports/media-app.xml
           python -m pytest tests -q --ignore=tests/platform --junitxml=reports/media-platform.xml
       - name: Portal tests
         env: {PYTHONPATH: 'apps/media:apps/portal/src'}
-        run: python -m pytest -c apps/portal/pyproject.toml apps/portal/tests -q --junitxml=reports/portal.xml
+        run: |
+          bash scripts/ci_assert_ffmpeg_path.sh
+          python -m pytest -c apps/portal/pyproject.toml apps/portal/tests -q --junitxml=reports/portal.xml
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
         with: {name: portal-media, path: reports/, retention-days: 14}

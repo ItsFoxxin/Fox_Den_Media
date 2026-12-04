@@ -8,7 +8,7 @@
 
 ### Validation and rollback
 
-- Verify the package hash, both binary versions and required codecs; reject missing, corrupted or unexpected packages without a system-binary fallback.
+- Verify the package hash, both binary versions and required codecs; route downstream tests to the verified executables and reject unsupported platforms or invalid packages without a system-binary fallback.
 - Validate synthetic installer failure cases, real audio, Portal/Media and downstream container CI at the corrected draft PR head.
 - Roll back through a separately reviewed source revision; no application runtime image, NAS state or production service is changed by this CI tooling patch.
 
