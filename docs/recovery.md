@@ -60,7 +60,7 @@ There is no option to skip, relax or partially accept coverage.
 | `jellyfin`, or `--with-jellyfin` | `jellyfin-config`, `jellyfin-cache` |
 
 Each required path must be set (not missing, blank or a `CHANGE_ME` placeholder), absolute, an
-existing **directory**, readable and traversable by the backup user, contain no symlink, and have every
+existing **directory** (the path and every parent component must be a real directory, never a symlink, and symlinks are never followed to decide coverage), readable and traversable by the backup user, contain no symlink, and have every
 entry readable. An **empty but valid** directory is covered (reported as a note, archived as an empty
 role). A path that does not exist is a **failure**, never evidence that a service is disabled.
 
@@ -68,6 +68,10 @@ role). A path that does not exist is a **failure**, never evidence that a servic
 outside the declared deployment must be **unconfigured**; if its variable is set the configuration is
 ambiguous and is refused (declare it with `--with-jellyfin`/the right `--mode`, or unset the variable).
 If `PORTAL_MODULES_JSON` is set it must also agree with `--mode`.
+`deploy/examples/full-managed.env.example` sets managed Jellyfin paths: to back up that complete
+declared configuration use `--mode full-managed --with-jellyfin`. If Jellyfin is not part of the
+managed deployment, remove or unset the inapplicable `JELLYFIN_*` path variables. Configured
+application state is never silently excluded.
 
 **Large-data roles** (`music-library`, `media-library`, `torrent-data`, `jellyfin-media`) are never
 copied into this archive and need separate snapshots or backups. They are not required to exist for the
@@ -75,7 +79,7 @@ backup, are printed as "NOT in this archive", and are recorded under
 `coverage.large_data_roles_excluded`.
 
 **Diagnostics** list each failed role, its variable and a reason code (`missing-key`, `blank`,
-`placeholder`, `not-absolute`, `nonexistent`, `not-directory`, `inaccessible`, `unreadable-entry`,
+`placeholder`, `not-absolute`, `symlinked-path`, `nonexistent`, `not-directory`, `inaccessible`, `unreadable-entry`,
 `contains-symlink`, `inapplicable-configured`, `ambiguous-service-configuration`) with the fix. They
 never print paths, file names or values.
 

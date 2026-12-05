@@ -444,6 +444,8 @@ _COVERAGE_HINTS = {
     "not-directory": "The path must be a directory, not another kind of filesystem object.",
     "inaccessible": "Grant the backup user read and traverse access; coverage is never reduced.",
     "unreadable-entry": "Grant the backup user read access to every entry in the role.",
+    "symlinked-path": ("The configured path or one of its parent components is a symlink; configure the "
+                       "real directory path. Symlinks are never followed to decide coverage."),
     "contains-symlink": "Backup source contains a symlink; review it explicitly and remove or replace it.",
     "inapplicable-configured": ("The role is configured but is not part of the declared deployment. "
                                 "Declare it (--with-jellyfin for Jellyfin roles, or the --mode "
@@ -484,12 +486,17 @@ def _check_required_root(raw: str | None) -> tuple[Path | None, str | None]:
     path = Path(raw).expanduser()
     if not path.is_absolute():
         return None, "not-absolute"
-    try:
-        details = os.stat(path)
-    except (FileNotFoundError, NotADirectoryError):
-        return None, "nonexistent"
-    except OSError:
-        return None, "inaccessible"
+    prefix = Path(path.anchor)
+    for part in path.parts[1:]:
+        prefix = prefix / part
+        try:
+            details = os.lstat(prefix)
+        except (FileNotFoundError, NotADirectoryError):
+            return None, "nonexistent"
+        except OSError:
+            return None, "inaccessible"
+        if stat.S_ISLNK(details.st_mode):  # root or any ancestor, including a broken link
+            return None, "symlinked-path"
     if not stat.S_ISDIR(details.st_mode):
         return None, "not-directory"
     resolved = path.resolve()

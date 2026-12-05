@@ -798,6 +798,26 @@ def test_symlink_inside_required_role_fails_in_dry_run_too(tmp_path: Path) -> No
     refused(tmp_path, values, "full-managed", "portal-config \\(PORTAL_CONFIG_PATH\\): contains-symlink")
 
 
+def test_symlinked_dataset_root_or_ancestor_is_never_followed(tmp_path: Path) -> None:
+    values = complete_values(tmp_path)
+    real = Path(values["MUSIC_STAGING_PATH"])
+    root_link = tmp_path / "root-link"
+    root_link.symlink_to(real, target_is_directory=True)
+    refused(tmp_path, dict(values, MUSIC_STAGING_PATH=str(root_link)), "full-managed",
+            "music-staging \\(MUSIC_STAGING_PATH\\): symlinked-path")
+    parent_link = tmp_path / "parent-link"
+    parent_link.symlink_to(real.parent, target_is_directory=True)
+    refused(tmp_path, dict(values, MUSIC_STAGING_PATH=str(parent_link / real.name)), "full-managed",
+            "music-staging \\(MUSIC_STAGING_PATH\\): symlinked-path")
+    broken = tmp_path / "broken-link"
+    broken.symlink_to(tmp_path / "nowhere")
+    message = refused(tmp_path, dict(values, MUSIC_STAGING_PATH=str(broken)), "full-managed", "symlinked-path")
+    assert str(tmp_path) not in message
+    # A valid regular directory is still accepted, and nothing was created by the refusals above.
+    assert attempt(values, tmp_path, execute=False) is None
+    assert not (tmp_path / "backups").exists()
+
+
 def test_empty_valid_required_directory_is_covered_not_missing(tmp_path: Path, capsys) -> None:
     values = complete_values(tmp_path)
     empty = tmp_path / "empty-gluetun"
