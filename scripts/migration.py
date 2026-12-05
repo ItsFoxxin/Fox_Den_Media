@@ -42,12 +42,19 @@ PATH_ROLES = {
     "jellyfin-config": "JELLYFIN_CONFIG_PATH",
     "jellyfin-cache": "JELLYFIN_CACHE_PATH",
     "jellyfin-media": "JELLYFIN_MEDIA_PATH",
+    "browser-config": "BROWSER_CONFIG_PATH",
 }
-BACKUP_ROLES = {
+# The browser profile's persistent Firefox state (/config). It is an optional, explicitly declared
+# role: no deployment mode includes it implicitly (see _declared_roles).
+BROWSER_ROLE = "browser-config"
+# Backup roles as defined by coverage schema 1 (0.9.12). Historical archives are validated against
+# this frozen set so that adding a role never changes what an older record means.
+BACKUP_ROLES_V1 = frozenset({
     "foxden-secrets", "portal-config", "music-config", "music-staging",
     "music-downloads", "media-config", "qbittorrent-config",
     "gluetun-config", "jellyfin-config", "jellyfin-cache",
-}
+})
+BACKUP_ROLES = BACKUP_ROLES_V1 | {BROWSER_ROLE}
 LARGE_DATA_ROLES = {"music-library", "media-library", "torrent-data", "jellyfin-media"}
 
 MODE_INVENTORY_ROLES = {
@@ -60,7 +67,7 @@ MODE_INVENTORY_ROLES = {
     "full-external": {"foxden-secrets", "portal-config", "music-config", "music-staging",
                       "music-downloads", "music-library", "media-config", "media-library",
                       "torrent-data"},
-    "full-managed": set(PATH_ROLES) - {"jellyfin-config", "jellyfin-cache", "jellyfin-media"},
+    "full-managed": set(PATH_ROLES) - {"jellyfin-config", "jellyfin-cache", "jellyfin-media", BROWSER_ROLE},
 }
 
 GATE_DEFINITIONS = {
@@ -434,7 +441,11 @@ def docker_inventory(runner: Callable[..., Any] = subprocess.run) -> dict[str, A
 
 
 JELLYFIN_ROLES = frozenset({"jellyfin-config", "jellyfin-cache", "jellyfin-media"})
-COVERAGE_SCHEMA = 1
+# Coverage record schemas. 1 = B-02 (0.9.12): no browser role. 2 = B-03 (0.9.13): adds the explicit
+# browser declaration. New archives are written as COVERAGE_SCHEMA; every supported schema is
+# validated against its own historical role definitions, never the current ones.
+COVERAGE_SCHEMA = 2
+SUPPORTED_COVERAGE_SCHEMAS = (1, 2)
 _COVERAGE_HINTS = {
     "missing-key": "Set the variable in the environment file.",
     "blank": "Set the variable to an absolute host directory.",
@@ -449,36 +460,47 @@ _COVERAGE_HINTS = {
     "symlinked-path": ("The configured path or one of its parent components is a symlink; configure the "
                        "real directory path. Symlinks are never followed to decide coverage."),
     "contains-symlink": "Backup source contains a symlink; review it explicitly and remove or replace it.",
+    "overlapping-role": ("The browser configuration directory must be distinct from every other "
+                         "required dataset directory (it is not part of Music downloads or staging)."),
     "inapplicable-configured": ("The role is configured but is not part of the declared deployment. "
-                                "Declare it (--with-jellyfin for Jellyfin roles, or the --mode "
-                                "matching the deployed Compose profiles) or unset the variable."),
+                                "Declare it (--with-jellyfin for Jellyfin roles, --with-browser for the "
+                                "browser profile, or the --mode matching the deployed Compose profiles) "
+                                "or unset the variable."),
     "ambiguous-service-configuration": ("PORTAL_MODULES_JSON disagrees with --mode. Declare the mode "
                                         "that matches the deployed services, or correct the variable."),
 }
 
 
-def _deployment(mode: Any, with_jellyfin: Any) -> tuple[str, bool]:
+def _deployment(mode: Any, with_jellyfin: Any, with_browser: Any = False) -> tuple[str, bool, bool]:
     """Validate the declared deployment's types and value before any membership test."""
     if not isinstance(mode, str) or mode not in MODE_INVENTORY_ROLES:
         raise ConfigError("Unknown deployment mode; choose one of: " + ", ".join(sorted(MODE_INVENTORY_ROLES)) + ".")
     if not isinstance(with_jellyfin, bool):
         raise ConfigError("The Jellyfin declaration must be a boolean.")
-    return mode, with_jellyfin
+    if not isinstance(with_browser, bool):
+        raise ConfigError("The browser declaration must be a boolean.")
+    if with_browser and "music" not in MODES[mode]["modules"]:
+        # Mirrors foxden.validate: the contained browser needs a Music deployment mode.
+        raise ConfigError("The contained browser requires a Music deployment mode "
+                          "(music, full-external or full-managed).")
+    return mode, with_jellyfin, with_browser
 
 
-def _declared_roles(mode: Any, with_jellyfin: Any) -> set[str]:
-    mode, with_jellyfin = _deployment(mode, with_jellyfin)
-    return set(MODE_INVENTORY_ROLES[mode]) | (set(JELLYFIN_ROLES) if with_jellyfin else set())
+def _declared_roles(mode: Any, with_jellyfin: Any, with_browser: Any = False) -> set[str]:
+    mode, with_jellyfin, with_browser = _deployment(mode, with_jellyfin, with_browser)
+    return (set(MODE_INVENTORY_ROLES[mode]) | (set(JELLYFIN_ROLES) if with_jellyfin else set())
+            | ({BROWSER_ROLE} if with_browser else set()))
 
 
-def required_backup_roles(mode: str, with_jellyfin: bool = False) -> set[str]:
+def required_backup_roles(mode: str, with_jellyfin: bool = False, with_browser: bool = False) -> set[str]:
     """Application recovery datasets a backup of this declared deployment must contain.
 
     Derived only from the supported deployment modes (the same table host-inventory uses, which
     mirrors the Compose profiles in foxden.MODES) intersected with BACKUP_ROLES. Whether a
-    service is enabled comes from the declared mode, never from whether its path exists.
+    service is enabled comes from the declared mode and declared optional profiles, never from
+    whether its path exists.
     """
-    return _declared_roles(mode, with_jellyfin) & BACKUP_ROLES
+    return _declared_roles(mode, with_jellyfin, with_browser) & BACKUP_ROLES
 
 
 def large_data_roles_for(mode: str, with_jellyfin: bool = False) -> set[str]:
@@ -486,12 +508,29 @@ def large_data_roles_for(mode: str, with_jellyfin: bool = False) -> set[str]:
     return _declared_roles(mode, with_jellyfin) & LARGE_DATA_ROLES
 
 
-def coverage_classification(mode: str, with_jellyfin: bool = False) -> dict[str, list[str]]:
-    """The single canonical classification of every role for a declared deployment."""
-    required = sorted(required_backup_roles(mode, with_jellyfin))
-    return {"required_roles": required, "covered_roles": list(required),
-            "inapplicable_roles": sorted(BACKUP_ROLES - set(required)),
-            "large_data_roles_excluded": sorted(large_data_roles_for(mode, with_jellyfin))}
+def coverage_classification(mode: str, with_jellyfin: bool = False, with_browser: bool = False,
+                            *, schema: int = COVERAGE_SCHEMA) -> dict[str, Any]:
+    """The single canonical classification of every role for a declared deployment.
+
+    ``schema`` selects the role definitions in force when a record was written. Schema 1 predates
+    the browser role: it has no browser declaration and its role lists exclude browser-config.
+    """
+    if type(schema) is not int or schema not in SUPPORTED_COVERAGE_SCHEMAS:
+        raise ConfigError("Unsupported backup coverage schema.")
+    if schema == 1:
+        if with_browser:
+            raise ConfigError("Coverage schema 1 cannot represent a browser declaration.")
+        backup_roles = set(BACKUP_ROLES_V1)
+    else:
+        backup_roles = set(BACKUP_ROLES)
+    required = sorted(_declared_roles(mode, with_jellyfin, with_browser) & backup_roles)
+    result: dict[str, Any] = {
+        "required_roles": required, "covered_roles": list(required),
+        "inapplicable_roles": sorted(backup_roles - set(required)),
+        "large_data_roles_excluded": sorted(large_data_roles_for(mode, with_jellyfin))}
+    if schema >= 2:
+        result["browser"] = "required" if with_browser else "inapplicable"
+    return result
 
 
 def _check_required_root(raw: Any) -> tuple[Path | None, str | None]:
@@ -505,7 +544,10 @@ def _check_required_root(raw: Any) -> tuple[Path | None, str | None]:
         return None, "blank"
     if raw.startswith("CHANGE_ME"):
         return None, "placeholder"
-    path = Path(raw).expanduser()
+    try:
+        path = Path(raw).expanduser()
+    except RuntimeError:  # "~user" for an unknown user, or no home directory: never an absolute path
+        return None, "not-absolute"
     if not path.is_absolute():
         return None, "not-absolute"
     # Refuse the filesystem root in every spelling ("/", "//", "/.", "/..", "/a/.."), before any
@@ -562,7 +604,8 @@ def _module_ids(raw: Any) -> set[str] | None:
     return set(ids) if len(ids) == len(set(ids)) else None
 
 
-def backup_coverage_plan(values: dict[str, str], mode: str, *, with_jellyfin: bool = False) -> dict[str, Any]:
+def backup_coverage_plan(values: dict[str, str], mode: str, *, with_jellyfin: bool = False,
+                         with_browser: bool = False) -> dict[str, Any]:
     """Decide backup coverage for the declared deployment or raise before anything is written.
 
     Every required role must be configured, a real accessible directory and fully readable. An
@@ -570,7 +613,7 @@ def backup_coverage_plan(values: dict[str, str], mode: str, *, with_jellyfin: bo
     disabled. Roles outside the declared deployment must be unconfigured (a configured one is
     ambiguous). Diagnostics name roles and variables only, never paths or file names.
     """
-    classification = coverage_classification(mode, with_jellyfin)
+    classification = coverage_classification(mode, with_jellyfin, with_browser)
     required = set(classification["required_roles"])
     failures: list[tuple[str, str, str]] = []
     sources: dict[str, Path] = {}
@@ -591,29 +634,44 @@ def backup_coverage_plan(values: dict[str, str], mode: str, *, with_jellyfin: bo
             configured = values.get(key)
             if configured is not None and (not isinstance(configured, str) or configured.strip()):
                 failures.append((role, key, "inapplicable-configured"))
+    if BROWSER_ROLE in sources:
+        # Browser state is its own dataset: never the same directory as, or inside or around,
+        # another required dataset (for example Music downloads or staging).
+        browser_source = sources[BROWSER_ROLE]
+        for role, other in sorted(sources.items()):
+            if role != BROWSER_ROLE and (other == browser_source or other.is_relative_to(browser_source)
+                                         or browser_source.is_relative_to(other)):
+                failures.append((BROWSER_ROLE, PATH_ROLES[BROWSER_ROLE], "overlapping-role"))
+                break
     raw_modules = values.get("PORTAL_MODULES_JSON")
     if raw_modules is not None and (not isinstance(raw_modules, str) or raw_modules.strip()):
         if _module_ids(raw_modules) != set(MODES[mode]["modules"]):
             failures.append(("deployment", "PORTAL_MODULES_JSON", "ambiguous-service-configuration"))
     if failures:
         lines = [f"Refusing incomplete or ambiguous backup coverage for mode '{mode}'"
-                 f"{' with Jellyfin' if with_jellyfin else ''}; no archive was created or accepted:"]
+                 f"{' with Jellyfin' if with_jellyfin else ''}{' with browser' if with_browser else ''}"
+                 "; no archive was created or accepted:"]
         lines += [f"  - {role} ({key}): {code}. {_COVERAGE_HINTS[code]}" for role, key, code in failures]
         lines.append("Fix every item above and re-run; there is no option to skip required coverage.")
         raise ConfigError("\n".join(lines))
     return {
-        "mode": mode, "with_jellyfin": with_jellyfin, "sources": sources, "empty_roles": sorted(empty),
+        "mode": mode, "with_jellyfin": with_jellyfin, "with_browser": with_browser,
+        "sources": sources, "empty_roles": sorted(empty),
         "coverage": {"schema": COVERAGE_SCHEMA, "status": "complete", "mode": mode,
-                     "with_jellyfin": with_jellyfin, **classification},
+                     "with_jellyfin": with_jellyfin, "with_browser": with_browser, **classification},
     }
 
 
-def backup_sources(values: dict[str, str], mode: str, *, with_jellyfin: bool = False) -> dict[str, Path]:
-    return backup_coverage_plan(values, mode, with_jellyfin=with_jellyfin)["sources"]
+def backup_sources(values: dict[str, str], mode: str, *, with_jellyfin: bool = False,
+                   with_browser: bool = False) -> dict[str, Path]:
+    return backup_coverage_plan(values, mode, with_jellyfin=with_jellyfin,
+                                with_browser=with_browser)["sources"]
 
 
-COVERAGE_KEYS = {"schema", "status", "mode", "with_jellyfin", "required_roles", "covered_roles",
-                 "inapplicable_roles", "large_data_roles_excluded"}
+COVERAGE_KEYS_V1 = {"schema", "status", "mode", "with_jellyfin", "required_roles", "covered_roles",
+                    "inapplicable_roles", "large_data_roles_excluded"}
+COVERAGE_KEYS_V2 = COVERAGE_KEYS_V1 | {"with_browser", "browser"}
+COVERAGE_KEYS = {1: COVERAGE_KEYS_V1, 2: COVERAGE_KEYS_V2}
 
 
 def archive_coverage(manifest: dict[str, Any]) -> dict[str, Any]:
@@ -627,14 +685,24 @@ def archive_coverage(manifest: dict[str, Any]) -> dict[str, Any]:
                 "note": "Archive predates required-coverage enforcement; completeness was never established."}
     invalid = ConfigError("Backup coverage record is invalid or inconsistent with the archived roles.")
     record = manifest["coverage"]
-    if not isinstance(record, dict) or set(record) != COVERAGE_KEYS:
+    if not isinstance(record, dict):
+        raise invalid
+    schema = record.get("schema")
+    # Dispatch on the record's own schema. bool is an int subclass, so require the exact type.
+    if type(schema) is not int or schema not in SUPPORTED_COVERAGE_SCHEMAS:
+        raise invalid
+    if set(record) != COVERAGE_KEYS[schema]:
         raise invalid
     mode, with_jellyfin = record["mode"], record["with_jellyfin"]
-    if (type(record["schema"]) is not int or record["schema"] != COVERAGE_SCHEMA
-            or record["status"] != "complete" or not isinstance(mode, str)
-            or mode not in MODE_INVENTORY_ROLES or not isinstance(with_jellyfin, bool)):
+    with_browser = record["with_browser"] if schema >= 2 else False
+    if (record["status"] != "complete" or not isinstance(mode, str)
+            or mode not in MODE_INVENTORY_ROLES or not isinstance(with_jellyfin, bool)
+            or not isinstance(with_browser, bool)):
         raise invalid
-    expected = coverage_classification(mode, with_jellyfin)
+    try:
+        expected = coverage_classification(mode, with_jellyfin, with_browser, schema=schema)
+    except ConfigError as exc:  # e.g. a browser declaration for a mode without Music
+        raise invalid from exc
     if any(record[key] != value for key, value in expected.items()):
         raise invalid
     records = manifest.get("roles")
@@ -646,7 +714,9 @@ def archive_coverage(manifest: dict[str, Any]) -> dict[str, Any]:
     if any(not isinstance(item, dict) or item.get("role") not in expected["required_roles"]
            for item in manifest.get("files", [])):
         raise invalid
-    return {"status": "recorded-complete", "mode": mode, "with_jellyfin": with_jellyfin,
+    return {"status": "recorded-complete", "schema": schema, "mode": mode,
+            "with_jellyfin": with_jellyfin,
+            "browser": expected.get("browser", "not-recorded"),
             "required_roles": expected["required_roles"],
             "large_data_roles_excluded": expected["large_data_roles_excluded"]}
 
@@ -807,12 +877,13 @@ def _source_manifest(sources: dict[str, Path], identity: dict[str, Any],
 
 
 def create_backup(values: dict[str, str], destination: Path, *, mode: str, execute: bool,
-                  writers_stopped: bool, with_jellyfin: bool = False, source_commit: str | None = None,
+                  writers_stopped: bool, with_jellyfin: bool = False, with_browser: bool = False,
+                  source_commit: str | None = None,
                   require_exact_source: bool = False, source_root: Path = REPO_ROOT) -> Path | None:
     identity = resolve_source_identity(source_root, supplied_commit=source_commit,
                                        require_exact=require_exact_source) if (
         execute or require_exact_source or source_commit is not None) else None
-    plan = backup_coverage_plan(values, mode, with_jellyfin=with_jellyfin)
+    plan = backup_coverage_plan(values, mode, with_jellyfin=with_jellyfin, with_browser=with_browser)
     sources = plan["sources"]
     destination = destination.expanduser().resolve()
     for source in sources.values():
@@ -825,7 +896,8 @@ def create_backup(values: dict[str, str], destination: Path, *, mode: str, execu
     for role, source in sources.items():
         print(f"  {role}: {source}")
     coverage = plan["coverage"]
-    print(f"Required coverage complete for mode={mode} with_jellyfin={with_jellyfin}: "
+    print(f"Required coverage complete for mode={mode} with_jellyfin={with_jellyfin} "
+          f"with_browser={with_browser}: "
           + ", ".join(coverage["required_roles"]))
     if plan["empty_roles"]:
         print("  note: required directories that are empty but valid: " + ", ".join(plan["empty_roles"]))
@@ -921,7 +993,11 @@ def verify_backup(archive: Path) -> bool:
     print(f"Backup verified: {archive.name} ({len(manifest['files'])} files)")
     if recorded["status"] == "recorded-complete":
         print("  coverage recorded complete at creation for mode " + recorded["mode"]
+              + f" (coverage schema {recorded['schema']}; browser: {recorded['browser']})"
               + " (integrity checks do not re-establish coverage against a live deployment)")
+        if recorded["browser"] == "not-recorded":
+            print("  browser configuration coverage was NOT recorded (schema 1 predates the browser role); "
+                  "do not assume this archive contains browser state")
     else:
         print("  coverage NOT recorded: this archive predates required-coverage enforcement; "
               "integrity is verified but completeness is not established")
@@ -1005,10 +1081,29 @@ def rollback_rehearsal(archive: Path, destination: Path, *, execute: bool,
     return report
 
 
+def _require_browser_recovery(archive: Path) -> None:
+    """Refuse unless the archive recorded browser configuration as a required, covered dataset."""
+    with tarfile.open(archive.resolve(), "r:gz") as bundle:
+        manifest, _ = _manifest_from_archive(bundle)
+    coverage = archive_coverage(manifest)
+    if coverage["status"] != "recorded-complete" or coverage["browser"] != "required":
+        raise ConfigError("Refusing browser recovery rehearsal: this archive did not record browser "
+                          "configuration as a required covered dataset (browser coverage: "
+                          f"{coverage.get('browser', coverage['status'])}).")
+
+
 def prepare_rehearsal(archive: Path, destination: Path, values: dict[str, str], output_env: Path,
-                      *, execute: bool) -> dict[str, Any] | None:
-    """Restore copied state and write a deliberately non-production environment."""
+                      *, execute: bool, require_browser: bool = False) -> dict[str, Any] | None:
+    """Restore copied state and write a deliberately non-production environment.
+
+    With ``require_browser`` the archive must have recorded browser configuration as required
+    coverage (dry run included); the rehearsal then uses the restored, isolated copy of it.
+    """
     verify_backup(archive)
+    if not isinstance(require_browser, bool):
+        raise ConfigError("The browser recovery requirement must be a boolean.")
+    if require_browser:
+        _require_browser_recovery(archive)
     destination = destination.expanduser().resolve()
     if destination.exists() and any(destination.iterdir()):
         raise ConfigError("Rehearsal destination must be empty.")
@@ -1036,7 +1131,11 @@ def prepare_rehearsal(archive: Path, destination: Path, values: dict[str, str], 
         if restored.is_dir() and role not in LARGE_DATA_ROLES:
             rehearsal[variable] = str(restored)
     synthetic_media = destination / "synthetic-media"
-    for path in (destination / "runtime", destination / "browser", destination / "synthetic-torrents",
+    # Browser state: use the restored isolated copy when the archive carries it; otherwise a fresh
+    # empty isolated directory. The production BROWSER_CONFIG_PATH is never inherited.
+    browser_restored = (destination / BROWSER_ROLE).is_dir()
+    browser_path = destination / (BROWSER_ROLE if browser_restored else "browser")
+    for path in (destination / "runtime", browser_path, destination / "synthetic-torrents",
                  synthetic_media / "music", synthetic_media / "video"):
         path.mkdir(parents=True, exist_ok=True)
     rehearsal.update({
@@ -1044,7 +1143,7 @@ def prepare_rehearsal(archive: Path, destination: Path, values: dict[str, str], 
         "MEDIA_LIBRARY_PATH": str(synthetic_media / "video"),
         "JELLYFIN_MEDIA_PATH": str(synthetic_media),
         "TORRENT_DATA_PATH": str(destination / "synthetic-torrents"),
-        "BROWSER_CONFIG_PATH": str(destination / "browser"),
+        "BROWSER_CONFIG_PATH": str(browser_path),
     })
     output_env.parent.mkdir(parents=True, exist_ok=True)
     output_env.write_text("\n".join(
@@ -1055,6 +1154,7 @@ def prepare_rehearsal(archive: Path, destination: Path, values: dict[str, str], 
         "archive_sha256": _sha256(archive), "destination": str(destination),
         "environment_file": str(output_env), "compose_project": "foxden-rehearsal",
         "production_paths_reused": False, "network_ready": False,
+        "browser_config": "restored-isolated" if browser_restored else "fresh-empty-isolated",
         "blocking_placeholders": ["WIREGUARD_ADDRESSES", "WIREGUARD_PUBLIC_KEY", "WIREGUARD_ENDPOINT_IP"],
         "note": "Add only separately approved staging network credentials; never production VPN credentials in CI.",
     }
@@ -1101,7 +1201,8 @@ def load_evidence(path: Path | None) -> list[dict[str, Any]]:
 
 def readiness(values: dict[str, str], mode: str, evidence: list[dict[str, Any]] | None = None,
               *, source_version: str | None = None, source_commit: str | None = None,
-              require_exact_source: bool = False, source_root: Path = REPO_ROOT) -> dict[str, Any]:
+              require_exact_source: bool = False, source_root: Path = REPO_ROOT,
+              with_browser: bool = False) -> dict[str, Any]:
     """Evaluate gates. CUTOVER_READY is possible only with a verified exact source binding.
 
     Without one (exported/packaged tree, ambiguous or dirty checkout, unknown identity) the report
@@ -1122,7 +1223,9 @@ def readiness(values: dict[str, str], mode: str, evidence: list[dict[str, Any]] 
     except (ConfigError, OSError, ValueError) as exc:
         checks.append({"name": "configuration", "status": "fail", "detail": str(exc)})
     path_report = inventory(values)
-    missing = [str(item["role"]) for item in path_report["entries"] if not item["exists"]]
+    # The optional browser dataset is only judged when the deployment declares it.
+    missing = [str(item["role"]) for item in path_report["entries"] if not item["exists"]
+               and (item["role"] != BROWSER_ROLE or with_browser)]
     checks.append({"name": "configured-paths", "status": "pass" if not missing else "fail",
                    "detail": "all configured paths exist" if not missing else "missing: " + ", ".join(missing)})
     records = evidence or []
@@ -1198,6 +1301,8 @@ def main() -> int:
     host.add_argument("--env", type=Path, required=True)
     host.add_argument("--output", type=Path, required=True)
     host.add_argument("--expected-mode", choices=tuple(sorted(MODE_INVENTORY_ROLES)), required=True)
+    host.add_argument("--with-browser", action="store_true",
+                      help="the deployment also runs the optional browser Compose profile")
     host.add_argument("--allow-partial", action="store_true",
                       help="write an explicitly incomplete report instead of failing on missing storage roles")
     hardware = sub.add_parser("hardware-inventory")
@@ -1218,6 +1323,8 @@ def main() -> int:
     ready.add_argument("--evidence", type=Path)
     ready.add_argument("--source-version")
     ready.add_argument("--source-commit")
+    ready.add_argument("--with-browser", action="store_true",
+                       help="the deployment also runs the optional browser profile; its path must then exist")
     ready.add_argument("--require-exact-source", action="store_true",
                        help="acceptance-grade: require a clean Git checkout and match supplied identity to it")
     backup = sub.add_parser("backup")
@@ -1227,6 +1334,9 @@ def main() -> int:
                         help="declared deployment mode; selects the required recovery datasets")
     backup.add_argument("--with-jellyfin", action="store_true",
                         help="the deployment also runs the optional Jellyfin profile")
+    backup.add_argument("--with-browser", action="store_true",
+                        help="the deployment also runs the optional browser Compose profile "
+                             "(requires a Music mode); BROWSER_CONFIG_PATH becomes a required dataset")
     backup.add_argument("--source-commit")
     backup.add_argument("--require-exact-source", action="store_true",
                         help="acceptance-grade: require a clean Git checkout and reject unknown identity")
@@ -1240,6 +1350,8 @@ def main() -> int:
     prepare.add_argument("--destination", type=Path, required=True)
     prepare.add_argument("--output-env", type=Path, required=True)
     prepare.add_argument("--report", type=Path)
+    prepare.add_argument("--require-browser", action="store_true",
+                         help="refuse unless the archive recorded browser configuration as required coverage")
     prepare.add_argument("--execute", action="store_true")
     for name in ("restore-rehearsal", "rollback-rehearsal"):
         restore = sub.add_parser(name)
@@ -1254,7 +1366,8 @@ def main() -> int:
         if args.command == "inventory":
             _write_json(args.output, inventory(load_env(args.env.resolve())))
         elif args.command == "host-inventory":
-            report = inventory(load_env(args.env.resolve()), MODE_INVENTORY_ROLES[args.expected_mode])
+            report = inventory(load_env(args.env.resolve()),
+                               _declared_roles(args.expected_mode, False, args.with_browser))
             report["docker"] = docker_inventory()
             _write_json(args.output, report, private=True)
             if not args.allow_partial:
@@ -1268,21 +1381,24 @@ def main() -> int:
         elif args.command == "readiness":
             report = readiness(load_env(args.env.resolve()), args.mode, load_evidence(args.evidence),
                                source_version=args.source_version, source_commit=args.source_commit,
-                               require_exact_source=args.require_exact_source)
+                               require_exact_source=args.require_exact_source,
+                               with_browser=args.with_browser)
             _write_json(args.output, report)
             if args.human_output:
                 args.human_output.parent.mkdir(parents=True, exist_ok=True)
                 args.human_output.write_text(human_readiness(report), encoding="utf-8")
         elif args.command == "backup":
             create_backup(load_env(args.env.resolve()), args.destination, mode=args.mode,
-                          with_jellyfin=args.with_jellyfin, execute=args.execute,
+                          with_jellyfin=args.with_jellyfin, with_browser=args.with_browser,
+                          execute=args.execute,
                           writers_stopped=args.writers_stopped, source_commit=args.source_commit,
                           require_exact_source=args.require_exact_source)
         elif args.command == "verify":
             verify_backup(args.archive)
         elif args.command == "prepare-rehearsal":
             report = prepare_rehearsal(args.archive, args.destination, load_env(args.env.resolve()),
-                                       args.output_env, execute=args.execute)
+                                       args.output_env, execute=args.execute,
+                                       require_browser=args.require_browser)
             if report and args.report:
                 _write_json(args.report, report)
         elif args.command == "restore-rehearsal":

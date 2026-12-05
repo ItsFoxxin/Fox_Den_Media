@@ -1036,7 +1036,7 @@ def test_recorded_classification_matches_canonical_for_every_mode(tmp_path: Path
     manifest = recorded_manifest(tmp_path, mode, with_jellyfin)
     record = manifest["coverage"]
     assert {key: record[key] for key in ("required_roles", "covered_roles", "inapplicable_roles",
-                                          "large_data_roles_excluded")} == coverage_classification(mode, with_jellyfin)
+                                          "large_data_roles_excluded", "browser")} == coverage_classification(mode, with_jellyfin)
     assert archive_coverage(manifest)["status"] == "recorded-complete"
 
 
@@ -1070,7 +1070,7 @@ def test_classification_must_match_declared_deployment(tmp_path: Path) -> None:
     rejects(mutated(manifest, lambda m: m["coverage"].update(status=True)))
 
 
-@pytest.mark.parametrize("schema", [True, "1", 1.0, 2, 0, None, [1], {"v": 1}])
+@pytest.mark.parametrize("schema", [True, "2", 2.0, 1, 3, 0, None, [2], {"v": 2}])
 def test_unsupported_schema_values_are_rejected(tmp_path: Path, schema) -> None:
     rejects(mutated(recorded_manifest(tmp_path), lambda m: m["coverage"].update(schema=schema)))
 
@@ -1231,3 +1231,531 @@ def test_root_normalisation_does_not_hide_symlink_or_other_failures(tmp_path: Pa
     clean = tmp_path / "clean"
     clean.mkdir()
     assert migration._check_required_root(str(clean))[1] is None
+
+
+# ---- B-03: browser configuration recovery coverage ------------------------------------------
+
+import migration  # noqa: E402
+
+BROWSER_VAR = "BROWSER_CONFIG_PATH"
+MUSIC_MODES = ["music", "full-external", "full-managed"]
+NON_MUSIC_MODES = ["media", "jellyfin"]
+
+
+def browser_values(tmp_path: Path, mode: str = "music", with_jellyfin: bool = False) -> dict[str, str]:
+    """Synthetic browser-enabled deployment. Browser content is invented; nothing real is used."""
+    values = mode_values(tmp_path, mode, with_jellyfin)
+    directory = tmp_path / "deployment" / "browser-config"
+    (directory / "profile").mkdir(parents=True)
+    (directory / "profile" / "prefs.js").write_bytes(b"synthetic-browser-prefs")
+    (directory / "profile" / "cookies.synthetic").write_bytes(b"synthetic-session-placeholder")
+    values[BROWSER_VAR] = str(directory)
+    return values
+
+
+def forged_with(archive: Path, change, destination: Path) -> Path:
+    manifest = json.loads(archive.with_suffix(archive.suffix + ".manifest.json").read_text(encoding="utf-8"))
+    return forge(archive, mutated(manifest, change), destination)
+
+
+def downgrade_to_schema_1(manifest: dict) -> None:
+    coverage = manifest["coverage"]
+    coverage["schema"] = 1
+    coverage.pop("with_browser"), coverage.pop("browser")
+    coverage["inapplicable_roles"] = [r for r in coverage["inapplicable_roles"] if r != "browser-config"]
+
+
+def test_browser_role_is_a_distinct_canonical_backup_role() -> None:
+    assert PATH_ROLES["browser-config"] == BROWSER_VAR
+    assert "browser-config" in BACKUP_ROLES and "browser-config" not in migration.BACKUP_ROLES_V1
+    assert "browser-config" not in LARGE_DATA_ROLES
+    for role in ("music-staging", "music-downloads", "music-config"):
+        assert PATH_ROLES[role] != BROWSER_VAR
+    for mode, roles in migration.MODE_INVENTORY_ROLES.items():
+        assert "browser-config" not in roles, mode  # never implied by a mode
+
+
+@pytest.mark.parametrize("mode", MUSIC_MODES)
+@pytest.mark.parametrize("with_jellyfin", [False, True])
+def test_browser_enabled_classification_requires_the_role(mode: str, with_jellyfin: bool) -> None:
+    enabled = coverage_classification(mode, with_jellyfin, True)
+    disabled = coverage_classification(mode, with_jellyfin, False)
+    assert enabled["browser"] == "required" and disabled["browser"] == "inapplicable"
+    assert "browser-config" in enabled["required_roles"] == enabled["covered_roles"]
+    assert "browser-config" not in enabled["inapplicable_roles"]
+    assert "browser-config" in disabled["inapplicable_roles"]
+    assert "browser-config" not in disabled["required_roles"]
+    assert set(enabled["required_roles"]) - {"browser-config"} == set(disabled["required_roles"])
+    assert enabled["large_data_roles_excluded"] == disabled["large_data_roles_excluded"]
+
+
+@pytest.mark.parametrize("mode", NON_MUSIC_MODES)
+def test_browser_declaration_requires_a_music_mode(tmp_path: Path, mode: str) -> None:
+    values = mode_values(tmp_path, mode)
+    for execute in (False, True):
+        with pytest.raises(ConfigError, match="requires a Music deployment mode"):
+            attempt(values, tmp_path, mode, execute=execute, with_browser=True)
+    assert not (tmp_path / "backups").exists()
+
+
+@pytest.mark.parametrize("flag", [1, 0, "true", None, [], {}])
+def test_invalid_browser_declaration_types_are_controlled(tmp_path: Path, flag) -> None:
+    values = browser_values(tmp_path)
+    for execute in (False, True):
+        with pytest.raises(ConfigError, match="browser declaration must be a boolean"):
+            attempt(values, tmp_path, "music", execute=execute, with_browser=flag)
+    assert not (tmp_path / "backups").exists()
+
+
+@pytest.mark.parametrize(("mode", "with_jellyfin"), [(m, j) for m in MUSIC_MODES for j in (False, True)])
+def test_browser_backup_verify_and_restore_in_every_supported_music_mode(tmp_path: Path, mode: str,
+                                                                        with_jellyfin: bool, capsys) -> None:
+    values = browser_values(tmp_path, mode, with_jellyfin)
+    assert attempt(values, tmp_path, mode, execute=False, with_jellyfin=with_jellyfin, with_browser=True) is None
+    assert not (tmp_path / "backups").exists()
+    archive = attempt(values, tmp_path, mode, with_jellyfin=with_jellyfin, with_browser=True)
+    manifest = json.loads(archive.with_suffix(archive.suffix + ".manifest.json").read_text(encoding="utf-8"))
+    assert manifest["coverage"]["schema"] == 2 and manifest["coverage"]["with_browser"] is True
+    assert manifest["coverage"]["browser"] == "required"
+    assert {item["role"] for item in manifest["roles"]} == required_backup_roles(mode, with_jellyfin, True)
+    recorded = archive_coverage(manifest)
+    assert recorded["status"] == "recorded-complete" and recorded["browser"] == "required"
+    capsys.readouterr()
+    assert verify_backup(archive)
+    assert "browser: required" in capsys.readouterr().out
+    restored = tmp_path / "restored"
+    report = restore_rehearsal(archive, restored, execute=True)
+    assert report["result"] == "pass" and report["backup_coverage"]["browser"] == "required"
+    assert (restored / "browser-config" / "profile" / "prefs.js").read_bytes() == b"synthetic-browser-prefs"
+    assert (restored / "browser-config" / "profile" / "cookies.synthetic").exists()
+    assert not str(tmp_path / "deployment") in json.dumps(report)  # no source paths in the report
+
+
+def test_browser_disabled_archive_records_inapplicable_and_has_no_browser_role(tmp_path: Path) -> None:
+    archive = attempt(mode_values(tmp_path, "music"), tmp_path, "music")
+    manifest = json.loads(archive.with_suffix(archive.suffix + ".manifest.json").read_text(encoding="utf-8"))
+    assert manifest["coverage"]["with_browser"] is False and manifest["coverage"]["browser"] == "inapplicable"
+    assert "browser-config" in manifest["coverage"]["inapplicable_roles"]
+    assert "browser-config" not in {item["role"] for item in manifest["roles"]}
+    assert archive_coverage(manifest)["browser"] == "inapplicable"
+
+
+def test_empty_valid_browser_directory_is_covered(tmp_path: Path, capsys) -> None:
+    values = browser_values(tmp_path)
+    for child in list(Path(values[BROWSER_VAR]).rglob("*"))[::-1]:
+        child.unlink() if child.is_file() else child.rmdir()
+    archive = attempt(values, tmp_path, "music", with_browser=True)
+    assert "browser-config" in capsys.readouterr().out
+    restored = tmp_path / "restored"
+    restore_rehearsal(archive, restored, execute=True)
+    assert (restored / "browser-config").is_dir() and not any((restored / "browser-config").iterdir())
+
+
+@pytest.mark.parametrize("value", [None, "", "   ", "CHANGE_ME_browser", "relative/browser", "~nonexistent-user-xyz/b"])
+def test_missing_blank_placeholder_and_relative_browser_paths_fail(tmp_path: Path, value) -> None:
+    values = browser_values(tmp_path)
+    if value is None:
+        del values[BROWSER_VAR]
+    else:
+        values[BROWSER_VAR] = value
+    message = refused(tmp_path, values, "music", "browser-config \\(BROWSER_CONFIG_PATH\\): ", with_browser=True)
+    assert message.count("\n  - ") == 1 and "no archive was created" in message
+    assert str(tmp_path) not in message  # diagnostics never expose paths
+
+
+def test_nonexistent_and_non_directory_browser_paths_fail(tmp_path: Path) -> None:
+    values = browser_values(tmp_path)
+    refused(tmp_path, values | {BROWSER_VAR: str(tmp_path / "absent")}, "music",
+            "browser-config \\(BROWSER_CONFIG_PATH\\): nonexistent", with_browser=True)
+    refused(tmp_path, values | {BROWSER_VAR: str(Path(values[BROWSER_VAR]) / "profile" / "prefs.js")}, "music",
+            "browser-config \\(BROWSER_CONFIG_PATH\\): not-directory", with_browser=True)
+
+
+@pytest.mark.parametrize("bad", [["x"], {"a": 1}, 5, True, 0])
+def test_non_text_browser_path_fails_closed(tmp_path: Path, bad) -> None:
+    refused(tmp_path, browser_values(tmp_path) | {BROWSER_VAR: bad}, "music",
+            "browser-config \\(BROWSER_CONFIG_PATH\\): invalid-value", with_browser=True)
+
+
+@unprivileged
+def test_inaccessible_and_unreadable_browser_paths_fail_closed(tmp_path: Path) -> None:
+    values = browser_values(tmp_path)
+    directory = Path(values[BROWSER_VAR])
+    secret = directory / "profile" / "cookies.synthetic"
+    try:
+        os.chmod(secret, 0)
+        refused(tmp_path, values, "music", "browser-config \\(BROWSER_CONFIG_PATH\\): unreadable-entry",
+                with_browser=True)
+        os.chmod(secret, 0o600)
+        os.chmod(directory, 0)
+        refused(tmp_path, values, "music", "browser-config \\(BROWSER_CONFIG_PATH\\): inaccessible",
+                with_browser=True)
+    finally:
+        os.chmod(directory, 0o700)
+        os.chmod(secret, 0o600)
+    hidden = tmp_path / "hidden"
+    child = hidden / "browser"
+    child.mkdir(parents=True)
+    try:
+        os.chmod(hidden, 0)
+        refused(tmp_path, values | {BROWSER_VAR: str(child)}, "music",
+                "browser-config \\(BROWSER_CONFIG_PATH\\): inaccessible", with_browser=True)
+    finally:
+        os.chmod(hidden, 0o700)
+
+
+def test_symlinked_browser_root_ancestor_broken_link_and_contents_are_refused(tmp_path: Path) -> None:
+    values = browser_values(tmp_path)
+    real = Path(values[BROWSER_VAR])
+    root_link = tmp_path / "browser-link"
+    root_link.symlink_to(real, target_is_directory=True)
+    refused(tmp_path, values | {BROWSER_VAR: str(root_link)}, "music",
+            "browser-config \\(BROWSER_CONFIG_PATH\\): symlinked-path", with_browser=True)
+    ancestor = tmp_path / "ancestor-link"
+    ancestor.symlink_to(real.parent, target_is_directory=True)
+    refused(tmp_path, values | {BROWSER_VAR: str(ancestor / "browser-config")}, "music",
+            "browser-config \\(BROWSER_CONFIG_PATH\\): symlinked-path", with_browser=True)
+    broken = tmp_path / "broken-link"
+    broken.symlink_to(tmp_path / "gone")
+    refused(tmp_path, values | {BROWSER_VAR: str(broken)}, "music",
+            "browser-config \\(BROWSER_CONFIG_PATH\\): symlinked-path", with_browser=True)
+    (real / "profile" / "lock").symlink_to("/etc/hostname")
+    refused(tmp_path, values, "music", "browser-config \\(BROWSER_CONFIG_PATH\\): contains-symlink",
+            with_browser=True)
+
+
+@pytest.mark.parametrize("spelling", ROOT_SPELLINGS)
+def test_filesystem_root_is_refused_for_the_browser_role(tmp_path: Path, spelling: str) -> None:
+    refused(tmp_path, browser_values(tmp_path) | {BROWSER_VAR: spelling}, "music",
+            "browser-config \\(BROWSER_CONFIG_PATH\\): filesystem-root", with_browser=True)
+
+
+def test_browser_directory_must_not_overlap_music_downloads_or_staging(tmp_path: Path) -> None:
+    values = browser_values(tmp_path)
+    downloads = Path(values["MUSIC_DOWNLOAD_PATH"])
+    inside = downloads / "browser"
+    inside.mkdir()
+    refused(tmp_path, values | {BROWSER_VAR: str(inside)}, "music", "overlapping-role", with_browser=True)
+    refused(tmp_path, values | {BROWSER_VAR: str(downloads)}, "music", "overlapping-role", with_browser=True)
+    refused(tmp_path, values | {BROWSER_VAR: str(downloads.parent)}, "music", "overlapping-role",
+            with_browser=True)
+    staging = values["MUSIC_STAGING_PATH"]
+    refused(tmp_path, values | {BROWSER_VAR: staging}, "music", "overlapping-role", with_browser=True)
+
+
+def test_configured_browser_state_without_declaration_is_ambiguous(tmp_path: Path) -> None:
+    values = browser_values(tmp_path)
+    message = refused(tmp_path, values, "music", "browser-config \\(BROWSER_CONFIG_PATH\\): inapplicable-configured")
+    assert "--with-browser" in message
+    # A configured-but-blank browser variable is treated as unset: the browser is simply not declared.
+    assert attempt(values | {BROWSER_VAR: "  "}, tmp_path, "music", execute=False) is None
+    # Declaring the browser makes the same configuration valid.
+    assert attempt(values, tmp_path, "music", execute=False, with_browser=True) is None
+
+
+def test_declared_browser_never_inferred_from_absent_directory(tmp_path: Path) -> None:
+    values = browser_values(tmp_path)
+    shutil_target = Path(values[BROWSER_VAR])
+    for child in sorted(shutil_target.rglob("*"), reverse=True):
+        child.unlink() if child.is_file() else child.rmdir()
+    shutil_target.rmdir()
+    refused(tmp_path, values, "music", "browser-config \\(BROWSER_CONFIG_PATH\\): nonexistent", with_browser=True)
+
+
+def test_browser_and_other_required_role_failures_are_reported_together(tmp_path: Path) -> None:
+    values = browser_values(tmp_path, "full-managed", True)
+    del values[BROWSER_VAR]
+    del values["JELLYFIN_CONFIG_PATH"]
+    message = refused(tmp_path, values, "full-managed", "browser-config", with_jellyfin=True, with_browser=True)
+    assert "jellyfin-config" in message and message.count("\n  - ") == 2
+
+
+def test_b01_source_identity_and_b02_completeness_still_apply_with_browser(tmp_path: Path) -> None:
+    values = browser_values(tmp_path)
+    source, head = git_source(tmp_path)
+    archive = create_backup(values, tmp_path / "backups", mode="music", with_browser=True, execute=True,
+                            writers_stopped=True, source_commit=head, require_exact_source=True,
+                            source_root=source)
+    manifest = json.loads(archive.with_suffix(archive.suffix + ".manifest.json").read_text(encoding="utf-8"))
+    assert manifest["source_commit"] == head and manifest["source_identity"]["commit_verified"] is True
+    other = tmp_path / "other"
+    with pytest.raises(ConfigError, match="does not match checkout HEAD"):
+        create_backup(values, other, mode="music", with_browser=True, execute=True, writers_stopped=True,
+                      source_commit="a" * 40, source_root=source)
+    assert not other.exists()
+    incomplete = dict(values)
+    del incomplete["MUSIC_CONFIG_PATH"]
+    with pytest.raises(ConfigError, match="music-config"):
+        create_backup(incomplete, other, mode="music", with_browser=True, execute=True, writers_stopped=True,
+                      source_commit=head, source_root=source)
+    assert not other.exists()
+
+
+def test_backup_destination_overlap_with_browser_source_is_refused(tmp_path: Path) -> None:
+    values = browser_values(tmp_path)
+    with pytest.raises(ConfigError, match="must not overlap"):
+        create_backup(values, Path(values[BROWSER_VAR]) / "backups", mode="music", with_browser=True,
+                      execute=False, writers_stopped=False)
+
+
+# ---- schema compatibility ------------------------------------------------------------------
+
+def test_historical_pre_b02_archive_is_still_not_recorded(tmp_path: Path, capsys) -> None:
+    archive = attempt(mode_values(tmp_path, "music"), tmp_path, "music")
+    legacy = forged_with(archive, lambda m: m.pop("coverage"), tmp_path / "legacy")
+    capsys.readouterr()
+    assert verify_backup(legacy)
+    out = capsys.readouterr().out
+    assert "coverage NOT recorded" in out
+    report = restore_rehearsal(legacy, tmp_path / "restored", execute=True)
+    assert report["backup_coverage"]["status"] == "not-recorded"
+    with pytest.raises(ConfigError, match="did not record browser"):
+        prepare_rehearsal(legacy, tmp_path / "rehearsal", {}, tmp_path / "r.env", execute=False,
+                          require_browser=True)
+
+
+@pytest.mark.parametrize(("mode", "with_jellyfin"), MODE_CASES)
+def test_historical_b02_schema_1_archives_verify_and_restore(tmp_path: Path, mode: str, with_jellyfin: bool,
+                                                            capsys) -> None:
+    archive = attempt(mode_values(tmp_path, mode, with_jellyfin), tmp_path, mode, with_jellyfin=with_jellyfin)
+    schema1 = forged_with(archive, downgrade_to_schema_1, tmp_path / "schema1")
+    manifest = json.loads(schema1.with_suffix(schema1.suffix + ".manifest.json").read_text(encoding="utf-8"))
+    assert manifest["coverage"]["schema"] == 1 and "with_browser" not in manifest["coverage"]
+    recorded = archive_coverage(manifest)
+    assert recorded["status"] == "recorded-complete" and recorded["schema"] == 1
+    assert recorded["browser"] == "not-recorded"  # never retroactively claim browser completeness
+    capsys.readouterr()
+    assert verify_backup(schema1)
+    out = capsys.readouterr().out
+    assert "browser configuration coverage was NOT recorded" in out
+    report = restore_rehearsal(schema1, tmp_path / "restored", execute=True)
+    assert report["result"] == "pass" and report["backup_coverage"]["browser"] == "not-recorded"
+    with pytest.raises(ConfigError, match="did not record browser"):
+        prepare_rehearsal(schema1, tmp_path / "rehearsal", {}, tmp_path / "r.env", execute=False,
+                          require_browser=True)
+
+
+def test_historical_schema_1_classification_uses_historical_role_definitions() -> None:
+    old = coverage_classification("music", False, False, schema=1)
+    assert "browser" not in old and "browser-config" not in old["inapplicable_roles"]
+    assert set(old["inapplicable_roles"]) | set(old["required_roles"]) == set(migration.BACKUP_ROLES_V1)
+    with pytest.raises(ConfigError, match="schema 1 cannot represent"):
+        coverage_classification("music", False, True, schema=1)
+    for bad in (0, 3, True, "2", None, 2.0):
+        with pytest.raises(ConfigError, match="Unsupported backup coverage schema"):
+            coverage_classification("music", schema=bad)
+
+
+def test_schema_1_record_cannot_claim_or_contain_browser_state(tmp_path: Path) -> None:
+    archive = attempt(browser_values(tmp_path), tmp_path, "music", with_browser=True)
+    manifest = json.loads(archive.with_suffix(archive.suffix + ".manifest.json").read_text(encoding="utf-8"))
+    rejects(mutated(manifest, downgrade_to_schema_1))  # roles still contain browser-config
+    rejects(mutated(manifest, lambda m: m["coverage"].update(schema=1)))  # extra schema-2 keys
+    plain = recorded_manifest(tmp_path / "plain", "music")
+    rejects(mutated(plain, lambda m: m["coverage"].update(with_browser=False, browser="inapplicable", schema=1)))
+    legacy = mutated(plain, downgrade_to_schema_1)
+    assert archive_coverage(legacy)["status"] == "recorded-complete"
+    rejects(mutated(legacy, lambda m: m["roles"].append({"role": "browser-config"})))
+    rejects(mutated(legacy, lambda m: m["files"].append({"role": "browser-config", "path": "x"})))
+    rejects(mutated(legacy, lambda m: m["coverage"]["inapplicable_roles"].append("browser-config")))
+
+
+@pytest.mark.parametrize("flag", [1, 0, "true", None, [], {}, [True]])
+def test_invalid_recorded_browser_flag_types_are_controlled(tmp_path: Path, flag) -> None:
+    manifest = recorded_manifest(tmp_path / "a", "music")
+    rejects(mutated(manifest, lambda m: m["coverage"].update(with_browser=flag)))
+
+
+@pytest.mark.parametrize("value", ["required", "inapplicable", "", "Required", 1, True, None, [], {}, "not-recorded"])
+def test_recorded_browser_classification_must_match_the_declaration(tmp_path: Path, value) -> None:
+    disabled = recorded_manifest(tmp_path / "off", "music")
+    if value != "inapplicable":
+        rejects(mutated(disabled, lambda m: m["coverage"].update(browser=value)))
+    values = browser_values(tmp_path / "on")
+    archive = attempt(values, tmp_path / "on", "music", with_browser=True)
+    enabled = json.loads(archive.with_suffix(archive.suffix + ".manifest.json").read_text(encoding="utf-8"))
+    assert archive_coverage(enabled)["browser"] == "required"
+    if value != "required":
+        rejects(mutated(enabled, lambda m: m["coverage"].update(browser=value)))
+
+
+def test_browser_declaration_must_agree_with_roles_and_mode(tmp_path: Path) -> None:
+    on = json.loads((lambda a: a.with_suffix(a.suffix + ".manifest.json").read_text(encoding="utf-8"))(
+        attempt(browser_values(tmp_path / "on"), tmp_path / "on", "music", with_browser=True)))
+    off = recorded_manifest(tmp_path / "off", "music")
+    rejects(mutated(on, lambda m: m["coverage"].update(with_browser=False, browser="inapplicable")))
+    rejects(mutated(off, lambda m: m["coverage"].update(with_browser=True, browser="required")))
+    rejects(mutated(on, lambda m: m["roles"].remove(next(i for i in m["roles"] if i["role"] == "browser-config"))))
+    rejects(mutated(on, lambda m: m["coverage"].update(required_roles=[r for r in m["coverage"]["required_roles"]
+                                                                       if r != "browser-config"])))
+    rejects(mutated(on, lambda m: m["coverage"].update(inapplicable_roles=[*m["coverage"]["inapplicable_roles"],
+                                                                           "browser-config"])))
+    rejects(mutated(on, lambda m: m["coverage"].pop("with_browser")))
+    rejects(mutated(on, lambda m: m["coverage"].pop("browser")))
+    rejects(mutated(on, lambda m: m["coverage"].update(extra=1)))
+    for mode in NON_MUSIC_MODES:  # a browser declaration for a mode without Music is impossible
+        rejects(mutated(on, lambda m, mode=mode: m["coverage"].update(mode=mode)))
+    rejects(mutated(on, lambda m: m["files"].append({"role": "media-library", "path": "x"})))
+
+
+@pytest.mark.parametrize("change", [
+    lambda m: m["coverage"].update(with_browser=1),
+    lambda m: m["coverage"].update(browser=["required"]),
+    lambda m: m["coverage"].update(schema=3),
+    lambda m: m["coverage"].update(schema=True),
+    lambda m: m["roles"].pop(),
+])
+def test_verify_and_restore_reject_forged_browser_coverage(tmp_path: Path, change) -> None:
+    archive = attempt(browser_values(tmp_path), tmp_path, "music", with_browser=True)
+    forged = forged_with(archive, change, tmp_path / "forged")
+    with pytest.raises(ConfigError):
+        verify_backup(forged)
+    with pytest.raises(ConfigError):
+        restore_rehearsal(forged, tmp_path / "restored", execute=True)
+    with pytest.raises(ConfigError):
+        prepare_rehearsal(forged, tmp_path / "rehearsal", {}, tmp_path / "r.env", execute=True,
+                          require_browser=True)
+    assert not (tmp_path / "restored").exists() and not (tmp_path / "rehearsal").exists()
+
+
+def test_checksum_and_manifest_integrity_still_cover_browser_files(tmp_path: Path) -> None:
+    archive = attempt(browser_values(tmp_path), tmp_path, "music", with_browser=True)
+    manifest = json.loads(archive.with_suffix(archive.suffix + ".manifest.json").read_text(encoding="utf-8"))
+    assert any(item["role"] == "browser-config" and item["path"] == "profile/prefs.js" for item in manifest["files"])
+    archive.write_bytes(archive.read_bytes() + b"\0")
+    with pytest.raises(ConfigError, match="checksum"):
+        verify_backup(archive)
+
+
+# ---- restore and rehearsal mapping ---------------------------------------------------------
+
+def rehearse(tmp_path: Path, archive: Path, production: dict[str, str], **kwargs):
+    env = tmp_path / "private" / "rehearsal.env"
+    report = prepare_rehearsal(archive, tmp_path / "stack", production, env, execute=True, **kwargs)
+    values = {}
+    for line in env.read_text(encoding="utf-8").splitlines():
+        key, _, raw = line.partition("=")
+        values[key] = json.loads(raw)
+    return report, values
+
+
+def test_rehearsal_maps_the_restored_isolated_browser_configuration(tmp_path: Path) -> None:
+    production = browser_values(tmp_path)
+    archive = attempt(production, tmp_path, "music", with_browser=True)
+    report, values = rehearse(tmp_path, archive, production, require_browser=True)
+    stack = (tmp_path / "stack").resolve()
+    assert values[BROWSER_VAR] == str(stack / "browser-config")
+    assert values[BROWSER_VAR] != production[BROWSER_VAR]
+    assert (stack / "browser-config" / "profile" / "prefs.js").read_bytes() == b"synthetic-browser-prefs"
+    assert report["browser_config"] == "restored-isolated" and report["production_paths_reused"] is False
+    assert not (stack / "browser").exists()
+    for key, value in values.items():  # nothing in the rehearsal environment points into production browser state
+        assert not str(value).startswith(production[BROWSER_VAR]), key
+
+
+def test_rehearsal_never_inherits_the_production_browser_path_even_when_not_archived(tmp_path: Path) -> None:
+    production = browser_values(tmp_path)
+    archive = attempt(mode_values(tmp_path / "plain", "music"), tmp_path / "plain", "music")
+    report, values = rehearse(tmp_path, archive, production)
+    stack = (tmp_path / "stack").resolve()
+    assert values[BROWSER_VAR] == str(stack / "browser") and (stack / "browser").is_dir()
+    assert not any((stack / "browser").iterdir())
+    assert report["browser_config"] == "fresh-empty-isolated"
+
+
+def test_rehearsal_refuses_incomplete_browser_recovery_point_before_writing(tmp_path: Path) -> None:
+    production = browser_values(tmp_path)
+    archive = attempt(mode_values(tmp_path / "plain", "music"), tmp_path / "plain", "music")  # browser inapplicable
+    for execute in (False, True):
+        with pytest.raises(ConfigError, match="did not record browser configuration as a required covered dataset"):
+            prepare_rehearsal(archive, tmp_path / "stack", production, tmp_path / "private" / "r.env",
+                              execute=execute, require_browser=True)
+    assert not (tmp_path / "stack").exists() and not (tmp_path / "private").exists()
+    with pytest.raises(ConfigError, match="must be a boolean"):
+        prepare_rehearsal(archive, tmp_path / "stack", production, tmp_path / "r.env", execute=False,
+                          require_browser="yes")
+
+
+def test_rehearsal_does_not_overwrite_existing_destination_state(tmp_path: Path) -> None:
+    production = browser_values(tmp_path)
+    archive = attempt(production, tmp_path, "music", with_browser=True)
+    stack = tmp_path / "stack"
+    (stack / "browser-config").mkdir(parents=True)
+    (stack / "browser-config" / "keep.txt").write_bytes(b"existing")
+    with pytest.raises(ConfigError, match="must be empty"):
+        prepare_rehearsal(archive, stack, production, tmp_path / "r.env", execute=True, require_browser=True)
+    assert (stack / "browser-config" / "keep.txt").read_bytes() == b"existing"
+    assert not (tmp_path / "r.env").exists()
+
+
+def test_restore_refuses_a_non_empty_destination_for_browser_archives(tmp_path: Path) -> None:
+    archive = attempt(browser_values(tmp_path), tmp_path, "music", with_browser=True)
+    target = tmp_path / "restored"
+    target.mkdir()
+    (target / "x").write_bytes(b"x")
+    with pytest.raises(ConfigError, match="must be empty"):
+        restore_rehearsal(archive, target, execute=True)
+
+
+# ---- CLI -----------------------------------------------------------------------------------
+
+def cli(*args: str) -> subprocess.CompletedProcess:
+    return subprocess.run([sys.executable, "-B", str(ROOT / "scripts" / "migration.py"), *args],
+                          capture_output=True, text=True, timeout=120)
+
+
+def write_env(tmp_path: Path, values: dict[str, str]) -> Path:
+    env = tmp_path / "prod.env"
+    env.write_text("".join(f"{key}={value}\n" for key, value in values.items()), encoding="utf-8")
+    return env
+
+
+def test_cli_backup_verify_prepare_with_browser_and_dry_run_equivalence(tmp_path: Path) -> None:
+    values = browser_values(tmp_path)
+    env = write_env(tmp_path, values)
+    destination = tmp_path / "b"
+    undeclared = cli("backup", "--env", str(env), "--destination", str(destination), "--mode", "music")
+    assert undeclared.returncode == 2 and "browser-config (BROWSER_CONFIG_PATH): inapplicable-configured" in undeclared.stderr
+    assert not destination.exists()
+    base = ["backup", "--env", str(env), "--destination", str(destination), "--mode", "music", "--with-browser"]
+    dry = cli(*base)
+    assert dry.returncode == 0 and "with_browser=True" in dry.stdout and not destination.exists()
+    done = cli(*base, "--writers-stopped", "--execute")
+    assert done.returncode == 0, done.stderr
+    archive = next(destination.glob("foxden-state-*.tar.gz"))
+    assert cli("verify", str(archive)).returncode == 0
+    prepared = cli("prepare-rehearsal", str(archive), "--env", str(env), "--destination", str(tmp_path / "stack"),
+                   "--output-env", str(tmp_path / "out.env"), "--require-browser", "--execute")
+    assert prepared.returncode == 0, prepared.stderr
+    assert str((tmp_path / "stack").resolve() / "browser-config") in (tmp_path / "out.env").read_text()
+    assert "synthetic" not in done.stdout + done.stderr + prepared.stdout  # contents are never printed
+
+
+def test_cli_rejects_browser_declaration_for_a_non_music_mode(tmp_path: Path) -> None:
+    env = write_env(tmp_path, mode_values(tmp_path, "media"))
+    result = cli("backup", "--env", str(env), "--destination", str(tmp_path / "b"), "--mode", "media",
+                 "--with-browser")
+    assert result.returncode == 2 and "requires a Music deployment mode" in result.stderr
+    assert "Traceback" not in result.stderr and not (tmp_path / "b").exists()
+
+
+def test_host_inventory_and_readiness_use_the_browser_declaration(tmp_path: Path, monkeypatch) -> None:
+    values = browser_values(tmp_path)
+    required = migration._declared_roles("music", False, True)
+    assert "browser-config" in required and "browser-config" not in migration._declared_roles("music", False)
+    report = migration.inventory(values, required)
+    assert "browser-config" in report["configured_roles"] and "browser-config" not in report["missing_required_roles"]
+    blank = dict(values) | {BROWSER_VAR: ""}
+    assert "browser-config" in migration.inventory(blank, required)["missing_required_roles"]
+    assert "browser-config" not in migration.inventory(blank, migration._declared_roles("music", False))["missing_required_roles"]
+    with pytest.raises(ConfigError, match="requires a Music deployment mode"):
+        migration._declared_roles("jellyfin", False, True)
+    # Readiness judges the optional browser path only when it is declared.
+    missing = dict(values) | {BROWSER_VAR: str(tmp_path / "gone")}
+    source, _ = git_source(tmp_path)
+    plain = migration.readiness(missing, "music", source_root=source)
+    declared = migration.readiness(missing, "music", source_root=source, with_browser=True)
+    status = lambda r: next(c for c in r["checks"] if c["name"] == "configured-paths")["status"]  # noqa: E731
+    assert status(declared) == "fail" and "browser-config" in next(
+        c for c in declared["checks"] if c["name"] == "configured-paths")["detail"]
+    assert "browser-config" not in next(c for c in plain["checks"] if c["name"] == "configured-paths")["detail"]

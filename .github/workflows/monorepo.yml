@@ -200,12 +200,12 @@ jobs:
       - name: Exercise CLI archive restore and rollback with synthetic state
         run: |
           mkdir -p "$RUNNER_TEMP/backups" reports
-          for role in secrets portal music staging downloads media qbit/BT_backup gluetun; do
+          for role in secrets portal music staging downloads media qbit/BT_backup gluetun browser; do
             mkdir -p "$RUNNER_TEMP/source/$role"
           done
           printf 'synthetic-sqlite-fixture' > "$RUNNER_TEMP/source/music/foxden-music.db"
           printf 'synthetic-resume-fixture' > "$RUNNER_TEMP/source/qbit/BT_backup/example.fastresume"
-          for role in secrets portal staging downloads media gluetun; do
+          for role in secrets portal staging downloads media gluetun browser; do
             printf 'synthetic-%s-fixture' "$role" > "$RUNNER_TEMP/source/$role/state.bin"
           done
           {
@@ -217,11 +217,15 @@ jobs:
             printf 'MEDIA_CONFIG_PATH=%s\n' "$RUNNER_TEMP/source/media"
             printf 'QBIT_CONFIG_PATH=%s\n' "$RUNNER_TEMP/source/qbit"
             printf 'GLUETUN_CONFIG_PATH=%s\n' "$RUNNER_TEMP/source/gluetun"
+            printf 'BROWSER_CONFIG_PATH=%s\n' "$RUNNER_TEMP/source/browser"
           } > "$RUNNER_TEMP/rehearsal.env"
-          python scripts/migration.py backup --mode full-managed --env "$RUNNER_TEMP/rehearsal.env" \
+          python scripts/migration.py backup --mode full-managed --with-browser --env "$RUNNER_TEMP/rehearsal.env" \
             --destination "$RUNNER_TEMP/backups" --source-commit "$GITHUB_SHA" --writers-stopped --execute
           archive="$(find "$RUNNER_TEMP/backups" -maxdepth 1 -name 'foxden-state-*.tar.gz' -print -quit)"
           python scripts/migration.py verify "$archive"
+          python scripts/migration.py prepare-rehearsal "$archive" --env "$RUNNER_TEMP/rehearsal.env" \
+            --destination "$RUNNER_TEMP/prepared" --output-env "$RUNNER_TEMP/prepared.env" \
+            --report reports/prepare.json --require-browser --execute
           python scripts/migration.py restore-rehearsal "$archive" \
             --destination "$RUNNER_TEMP/restored" --report reports/restore.json --execute
           python scripts/migration.py rollback-rehearsal "$archive" \

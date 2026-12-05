@@ -28,6 +28,7 @@ python -B scripts/migration.py host-inventory \
   --output private-reports/nas-host-inventory.json
 ```
 
+Add `--with-browser` when the optional browser profile is deployed so `BROWSER_CONFIG_PATH` is a required role.
 The command fails if required storage roles are absent. Use `--allow-partial`
 only to capture an explicitly incomplete diagnostic report. The collector reads
 Docker metadata and host capacity only. It omits container
