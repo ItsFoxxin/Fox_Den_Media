@@ -250,7 +250,9 @@ python -B scripts/migration.py backup --mode full-managed --env APPROVED_PRIVATE
   --destination APPROVED_BACKUP_ROOT --source-commit EXACT_APPROVED_SHA \
   --require-exact-source --writers-stopped --execute
 python -B scripts/migration.py verify APPROVED_BACKUP_ARCHIVE
-# Add --with-jellyfin to each backup command above when the optional Jellyfin profile is deployed.
+# Add --with-jellyfin to each backup command above when the optional Jellyfin profile is deployed,
+# and --with-browser when the optional browser profile is deployed (add --with-browser to host-inventory
+# too; use --require-browser with prepare-rehearsal). Browser state may contain sensitive sessions.
 
 # After A1/A3: restore into a separately approved EMPTY isolated root only
 python -B scripts/migration.py restore-rehearsal APPROVED_BACKUP_ARCHIVE \

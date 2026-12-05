@@ -75,7 +75,7 @@ python -B scripts/migration.py backup --mode full-managed \
 python -B scripts/migration.py verify /backup/foxden/foxden-state-TIMESTAMP.tar.gz
 ```
 
-(Add `--with-jellyfin` to every `backup` command above when the optional Jellyfin profile is part of the declared deployment; omit it only if Jellyfin is not deployed.)
+(Add `--with-jellyfin` to every `backup` command above when the optional Jellyfin profile is part of the declared deployment, and `--with-browser` when the optional browser profile runs; omit each only if that profile is not deployed. Browser state may hold sensitive cookies and sessions: keep the archive private; it is not encrypted.)
 
 `--mode` is required and declares the deployment (add `--with-jellyfin` when the
 optional Jellyfin profile runs). The small-state archive covers exactly the
@@ -101,6 +101,7 @@ python -B scripts/migration.py prepare-rehearsal \
   --destination /rehearsal/stack \
   --output-env /rehearsal/private/rehearsal.env \
   --report /rehearsal/reports/layout.json --execute
+# For a browser-enabled deployment add --require-browser to prepare-rehearsal.
 ```
 
 Review `rehearsal.env`. It is intentionally not network-ready. Supply only
