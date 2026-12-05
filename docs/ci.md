@@ -85,8 +85,16 @@ a required codec is unavailable, installation fails. Recover by reviewing a
 new package version and its signed index; never fall back to whatever FFmpeg
 is preinstalled. Ubuntu Noble's repository is maintained for its supported
 life, but permanent retention of a specific historical package is not
-guaranteed. The 0.9.13 Compose image defaults in this draft reference images
+guaranteed. The 0.10.0 Compose image defaults in this draft reference images
 that have not been published; they do not authorize image publication or use.
+
+## Restic recovery tests
+
+`tests/platform/test_restic_recovery.py` runs in the migration job against a genuine Restic executable (installed from
+Ubuntu's package only for the test job; `FOXDEN_REQUIRE_RESTIC=1` makes a missing binary a failure rather than a skip)
+using disposable local repositories and synthetic data. Wrapper-script tests inject failures a healthy Restic cannot
+produce on demand and are labelled as such. They prove the mechanism only, not NAS behaviour; see
+[Restic recovery](restic-recovery.md).
 
 ## Version and release process
 

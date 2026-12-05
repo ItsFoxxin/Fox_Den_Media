@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.10.0 - 2026-12-05
+
+### Added
+
+- Host-side Restic recovery integration for Issue #111 (B-06; part of the recovery program tracked by #18): new `scripts/restic_recovery.py` with `backup` and `restore` commands that write application recovery data into a native, operator-created Restic repository (format 2) using the existing deployment declaration, required-dataset coverage and exact source identity. It is an independently invoked utility only: no daemon, container, Portal interface, Docker access, scheduling, retention, pruning, binary installation or repository initialization. Large media stays separately protected and requires declared recovery references.
+- Preflight (identical for dry run and execution) refuses missing or ambiguous datasets, unsupported Restic versions or repository formats, wrong repository identity, invalid or permissive credential files, unsafe overlaps, insufficient capacity (no deduplication or compression benefit assumed), missing or stale writer-quiescence evidence, invalid image or large-data declarations and unsafe exclusions. Restic runs without a shell, with an empty inherited environment and a password-file credential reference; output and evidence are redacted.
+- Private per-operation evidence records separate dispositions (preflight, snapshot created, snapshot identity verified, integrity verified, restoration verified) and never grant operational acceptance. Failed, interrupted or incomplete runs are never accepted and existing snapshots are preserved. Restore requires the full snapshot id and repository identity, a passing integrity check and an empty isolated destination, verifies restored content, mode and directory structure against the embedded manifest, and never overwrites production state or starts Compose.
+
+### Validation and rollback
+
+- Genuine-Restic tests (real snapshots, integrity checks and restores on disposable local repositories with synthetic data, including SQLite WAL, Music and qBittorrent pending state, empty directories, deduplication and corruption) run in the migration CI job, which installs Ubuntu's Restic package only for those tests; wrapper-script tests for failure injection are separate and labelled. Legacy archive backup, verification and restore are unchanged and B-01/B-02/B-03 regression tests pass.
+- NAS-specific metadata fidelity (B-04), full Compose rehearsal isolation (B-05) and all operational execution remain separately owner-authorized and are not established by CI. Roll back through a separately reviewed source revision; no runtime image, NAS state or production service changes.
+
 ## 0.9.13 - 2026-12-05
 
 ### Fixed

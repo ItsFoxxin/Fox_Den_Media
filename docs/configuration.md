@@ -43,7 +43,7 @@ The controller also checks resource overrides ending in `_CPUS` or `_MEMORY_LIMI
 
 `validate` enforces absolute, existing directories with access and rejects overlapping writable role paths; Jellyfin's read-only media root can intentionally encompass separate music/video library roots. The actual container UID/GID (optionally `MUSIC_*`, `MEDIA_*`, `QBIT_*`, `JELLYFIN_*`) must have host filesystem/ACL access; passing host-user `os.access` checks alone does **not** guarantee runtime writes.
 
-Choose *new* paths for experiments. Do not point `QBIT_CONFIG_PATH`, `JELLYFIN_CONFIG_PATH`, Portal state or Music SQLite at an active application's writable tree. Protect large media and torrents with separate storage backups; the migration script's small-state archive intentionally excludes library payloads.
+Choose *new* paths for experiments. Do not point `QBIT_CONFIG_PATH`, `JELLYFIN_CONFIG_PATH`, Portal state or Music SQLite at an active application's writable tree. Protect large media and torrents with separate storage backups (the optional [Restic recovery](restic-recovery.md) utility likewise requires a declared reference to that separate protection and never snapshots them); the migration script's small-state archive intentionally excludes library payloads.
 
 ## Secret files
 

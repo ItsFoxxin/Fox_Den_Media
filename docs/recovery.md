@@ -155,6 +155,14 @@ Operator configuration:
   configuration as required covered data. The destination must be empty; nothing is overwritten.
   Broader rehearsal isolation remains B-05.
 
+## Restic snapshot recovery (0.10.0)
+
+An alternative, host-side recovery path uses native Restic snapshots instead of the tar archive:
+`scripts/restic_recovery.py backup|restore`, documented in [Restic recovery](restic-recovery.md). It reuses the same
+required-dataset coverage, browser declaration and exact source identity, requires explicit writer-quiescence evidence,
+keeps large media separately protected, restores only into an empty isolated destination and never grants operational
+acceptance. The archive commands above, including historical archive verification and restore, are unchanged.
+
 ## Recovery metadata source identity
 
 `scripts/migration.py` binds backup manifests (`platform_version`, `source_commit`) and
