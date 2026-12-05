@@ -4,6 +4,12 @@ This procedure prepares evidence; it does not authorize access to or changes on
 the NAS. Run production commands only during a separately approved inventory or
 maintenance window.
 
+## Restic alternative
+
+[Restic recovery](restic-recovery.md) provides a separately authorized, host-side snapshot path with the same
+quiescence, coverage and empty-restore-target rules. It does not replace this archive procedure and does not authorize
+any NAS access, repository initialization or credential provisioning.
+
 ## Safety model
 
 - Inventory commands are read-only and deliberately omit environment secrets,
