@@ -83,7 +83,7 @@ def _clean_abs(raw: Any, label: str, *, allow_missing: bool = True) -> Path:
     if not isinstance(raw, (str, os.PathLike)) or not str(raw) or "\x00" in str(raw):
         raise ConfigError(f"{label} must be a path.")
     path = Path(os.path.normpath(str(raw)))
-    if not path.is_absolute() or str(raw).startswith("//") and False:
+    if not path.is_absolute():
         raise ConfigError(f"{label} must be an absolute path.")
     if path == Path(path.anchor):
         raise ConfigError(f"{label} must not be the filesystem root.")
