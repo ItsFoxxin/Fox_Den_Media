@@ -39,6 +39,76 @@ torrents, VPN routing, clients, or prior images until an authorized rehearsal.
 9. Start prior Jellyfin against its restored config and unchanged internal media paths.
 10. Validate authentication, counts, history, queues, seeding, VPN and clients.
 
+## Required backup dataset coverage
+
+`scripts/migration.py backup` no longer decides coverage from whichever configured paths happen to
+exist. The operator **declares the deployment** with a required `--mode`
+(`music`, `media`, `jellyfin`, `full-external`, `full-managed`) and, if the optional Jellyfin Compose
+profile also runs, `--with-jellyfin`. Both the dry run and `--execute` evaluate the same rules and
+refuse, before creating any archive, checksum or manifest, unless every required dataset is covered.
+There is no option to skip, relax or partially accept coverage.
+
+**Required datasets** are the backup roles of the declared deployment, using the same role table as
+`host-inventory --expected-mode` (which tracks the Compose profiles and `foxden validate`):
+
+| Mode | Required recovery datasets (variable) |
+|---|---|
+| all modes | `foxden-secrets` (`FOXDEN_SECRETS_DIR`), `portal-config` (`PORTAL_CONFIG_PATH`) |
+| `music`, `full-*` | `music-config`, `music-staging`, `music-downloads` |
+| `media`, `full-*` | `media-config` |
+| `full-managed` | `qbittorrent-config`, `gluetun-config` |
+| `jellyfin`, or `--with-jellyfin` | `jellyfin-config`, `jellyfin-cache` |
+
+Each required path must be set (not missing, blank or a `CHANGE_ME` placeholder), absolute, an
+existing **directory** (the path and every parent component must be a real directory, never a symlink, and symlinks are never followed to decide coverage), readable and traversable by the backup user, contain no symlink, and have every
+entry readable. An **empty but valid** directory is covered (reported as a note, archived as an empty
+role). A path that does not exist is a **failure**, never evidence that a service is disabled.
+
+**Disabled and inapplicable roles.** A service is disabled only by not being declared. A backup role
+outside the declared deployment must be **unconfigured**; if its variable is set the configuration is
+ambiguous and is refused (declare it with `--with-jellyfin`/the right `--mode`, or unset the variable).
+If `PORTAL_MODULES_JSON` is set it must also agree with `--mode`.
+`deploy/examples/full-managed.env.example` sets managed Jellyfin paths: to back up that complete
+declared configuration use `--mode full-managed --with-jellyfin`. If Jellyfin is not part of the
+managed deployment, remove or unset the inapplicable `JELLYFIN_*` path variables. Configured
+application state is never silently excluded.
+
+**Large-data roles** (`music-library`, `media-library`, `torrent-data`, `jellyfin-media`) are never
+copied into this archive and need separate snapshots or backups. They are not required to exist for the
+backup, are printed as "NOT in this archive", and are recorded under
+`coverage.large_data_roles_excluded`.
+
+A required path that is the filesystem root in any spelling (`/`, `//`, `/.`, `/..`, `/a/..`) is refused as
+`filesystem-root` before any filesystem access; a non-text configured value is `invalid-value`.
+`PORTAL_MODULES_JSON`, when set, must be a JSON list of objects with unique string `id` values; anything
+else is `ambiguous-service-configuration`.
+
+**Diagnostics** list each failed role, its variable and a reason code (`missing-key`, `blank`,
+`placeholder`, `not-absolute`, `invalid-value`, `filesystem-root`, `symlinked-path`, `nonexistent`, `not-directory`, `inaccessible`, `unreadable-entry`,
+`contains-symlink`, `inapplicable-configured`, `ambiguous-service-configuration`) with the fix. They
+never print paths, file names or values.
+
+**Operator response.** Fix every listed item and re-run the dry run until it reports
+"Required coverage complete"; do not treat any earlier archive as a substitute. Do not weaken the
+declared mode to make a failure disappear. If the declared mode truly does not match the deployment,
+correct the mode and re-review the plan.
+
+**Archives record the decision.** New manifests carry an additive `coverage` object (`status`,
+`mode`, `with_jellyfin`, required/covered/inapplicable roles, excluded large-data roles).
+`verify` requires an exact integer schema, a valid mode and Jellyfin flag, all four role lists (required, covered, inapplicable, large-data excluded) to equal the canonical classification of that deployment with no duplicates or extras, and the archived role and file records to agree; malformed records are rejected with a controlled error.
+
+**Historical archive limitations.** Archives created before this check have no `coverage` record. They
+still verify and restore unchanged, but verify and the restore report state
+`coverage: not-recorded`: passing integrity checks does not show those archives were complete. Verification
+also never re-checks a recorded decision against a live deployment. This does not cover browser data
+(B-03), metadata fidelity (B-04), rehearsal isolation (B-05), or NAS permissions/contents.
+
+**Known limitation.**
+
+Coverage is validated, then the files are read moments later. A path swapped in between (a
+validation-to-use race) is a documented filesystem-architecture limitation; it is why backups require
+stopped writers and a quiescent host, and why the manifest checksums every file actually archived.
+
 ## Recovery metadata source identity
 
 `scripts/migration.py` binds backup manifests (`platform_version`, `source_commit`) and

@@ -244,12 +244,13 @@ python -B scripts/migration.py host-inventory --env APPROVED_PRIVATE_ENV \
 # commit (see docs/recovery.md, "Recovery metadata source identity"). EXACT_APPROVED_SHA is the commit
 # actually checked out, not GitHub's synthetic PR merge SHA.
 # After A1/A3: backup planning is read-only; --execute writes, requires stopped writers
-python -B scripts/migration.py backup --env APPROVED_PRIVATE_ENV \
+python -B scripts/migration.py backup --mode full-managed --env APPROVED_PRIVATE_ENV \
   --destination APPROVED_BACKUP_ROOT
-python -B scripts/migration.py backup --env APPROVED_PRIVATE_ENV \
+python -B scripts/migration.py backup --mode full-managed --env APPROVED_PRIVATE_ENV \
   --destination APPROVED_BACKUP_ROOT --source-commit EXACT_APPROVED_SHA \
   --require-exact-source --writers-stopped --execute
 python -B scripts/migration.py verify APPROVED_BACKUP_ARCHIVE
+# Add --with-jellyfin to each backup command above when the optional Jellyfin profile is deployed.
 
 # After A1/A3: restore into a separately approved EMPTY isolated root only
 python -B scripts/migration.py restore-rehearsal APPROVED_BACKUP_ARCHIVE \
