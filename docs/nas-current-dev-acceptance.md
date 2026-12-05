@@ -135,6 +135,8 @@ Migration CLI examples (the second, fourth and fifth commands **write** only in 
     python -B scripts/migration.py backup --mode full-managed --env "$REHEARSAL_ENV" --destination /ABSOLUTE/PRIVATE/acceptance-backups
     python -B scripts/migration.py backup --mode full-managed --env "$REHEARSAL_ENV" --destination /ABSOLUTE/PRIVATE/acceptance-backups --source-commit EXACT_APPROVED_SHA --require-exact-source --writers-stopped --execute
     python -B scripts/migration.py verify /ABSOLUTE/PRIVATE/acceptance-backups/foxden-state-TIMESTAMP.tar.gz
+
+(Add `--with-jellyfin` to every `backup` command above when the optional Jellyfin profile is part of the declared deployment; omit it only if Jellyfin is not deployed.)
     python -B scripts/migration.py restore-rehearsal /ABSOLUTE/PRIVATE/acceptance-backups/foxden-state-TIMESTAMP.tar.gz --destination /ABSOLUTE/EMPTY/restore --report /ABSOLUTE/PRIVATE/reports/restore.json --execute
     python -B scripts/migration.py rollback-rehearsal /ABSOLUTE/PRIVATE/acceptance-backups/foxden-state-TIMESTAMP.tar.gz --destination /ABSOLUTE/EMPTY/rollback --report /ABSOLUTE/PRIVATE/reports/rollback.json --execute
 

@@ -18,7 +18,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
 
 from foxden import ConfigError
-from migration import (BACKUP_ROLES, LARGE_DATA_ROLES, PATH_ROLES, archive_coverage, backup_coverage_plan,
+from migration import (BACKUP_ROLES, coverage_classification, LARGE_DATA_ROLES, PATH_ROLES, archive_coverage, backup_coverage_plan,
                        required_backup_roles, EVIDENCE_GATES, REPO_ROOT, MODE_INVENTORY_ROLES, create_backup,
                        discover_qbittorrent_state, discover_sqlite_state, docker_inventory,
                        hardware_inventory, inventory, load_evidence, prepare_rehearsal,
@@ -1007,3 +1007,227 @@ def test_inconsistent_coverage_record_is_rejected(tmp_path: Path) -> None:
         "inapplicable_roles": [], "large_data_roles_excluded": []}}))
     with pytest.raises(ConfigError, match="invalid or inconsistent"):
         archive_coverage(manifest)
+
+
+# ---- B-02 review corrections (B02-REV-01..03) ---------------------------------------------
+
+import copy  # noqa: E402
+
+
+def recorded_manifest(tmp_path: Path, mode: str = "full-managed", with_jellyfin: bool = False) -> dict:
+    archive = attempt(mode_values(tmp_path, mode, with_jellyfin), tmp_path, mode, with_jellyfin=with_jellyfin)
+    return json.loads(archive.with_suffix(archive.suffix + ".manifest.json").read_text(encoding="utf-8"))
+
+
+def mutated(manifest: dict, change) -> dict:
+    clone = copy.deepcopy(manifest)
+    change(clone)
+    return clone
+
+
+def rejects(manifest: dict) -> None:
+    with pytest.raises(ConfigError, match="invalid or inconsistent"):
+        archive_coverage(manifest)
+
+
+@pytest.mark.parametrize(("mode", "with_jellyfin"), MODE_CASES)
+def test_recorded_classification_matches_canonical_for_every_mode(tmp_path: Path, mode: str,
+                                                                 with_jellyfin: bool) -> None:
+    manifest = recorded_manifest(tmp_path, mode, with_jellyfin)
+    record = manifest["coverage"]
+    assert {key: record[key] for key in ("required_roles", "covered_roles", "inapplicable_roles",
+                                          "large_data_roles_excluded")} == coverage_classification(mode, with_jellyfin)
+    assert archive_coverage(manifest)["status"] == "recorded-complete"
+
+
+@pytest.mark.parametrize("key", ["required_roles", "covered_roles", "inapplicable_roles",
+                                 "large_data_roles_excluded"])
+def test_every_classification_list_is_validated_exactly(tmp_path: Path, key: str) -> None:
+    manifest = recorded_manifest(tmp_path)
+    original = manifest["coverage"][key]
+    assert original, key
+    rejects(mutated(manifest, lambda m: m["coverage"].update({key: original[:-1]})))          # missing
+    rejects(mutated(manifest, lambda m: m["coverage"].update({key: [*original, "bogus-role"]})))  # unknown
+    rejects(mutated(manifest, lambda m: m["coverage"].update({key: [*original, original[0]]})))   # duplicate
+    rejects(mutated(manifest, lambda m: m["coverage"].update({key: list(reversed(original))}) if len(original) > 1
+                    else m["coverage"].update({key: []})))
+    rejects(mutated(manifest, lambda m: m["coverage"].update({key: []})))
+    rejects(mutated(manifest, lambda m: m["coverage"].update({key: "not-a-list"})))
+    rejects(mutated(manifest, lambda m: m["coverage"].update({key: [["unhashable"]]})))
+    rejects(mutated(manifest, lambda m: m["coverage"].update({key: [original[0], {"a": 1}]})))
+    rejects(mutated(manifest, lambda m: m["coverage"].pop(key)))
+    # Swapping a role between classes is rejected too.
+    other = "large_data_roles_excluded" if key != "large_data_roles_excluded" else "inapplicable_roles"
+    rejects(mutated(manifest, lambda m: m["coverage"].update({other: [*m["coverage"][other], original[0]]})))
+
+
+def test_classification_must_match_declared_deployment(tmp_path: Path) -> None:
+    manifest = recorded_manifest(tmp_path, "music")
+    rejects(mutated(manifest, lambda m: m["coverage"].update(mode="media")))
+    rejects(mutated(manifest, lambda m: m["coverage"].update(with_jellyfin=True)))
+    rejects(mutated(manifest, lambda m: m["coverage"].update(extra="field")))
+    rejects(mutated(manifest, lambda m: m["coverage"].update(status="partial")))
+    rejects(mutated(manifest, lambda m: m["coverage"].update(status=True)))
+
+
+@pytest.mark.parametrize("schema", [True, "1", 1.0, 2, 0, None, [1], {"v": 1}])
+def test_unsupported_schema_values_are_rejected(tmp_path: Path, schema) -> None:
+    rejects(mutated(recorded_manifest(tmp_path), lambda m: m["coverage"].update(schema=schema)))
+
+
+def test_missing_schema_is_rejected(tmp_path: Path) -> None:
+    rejects(mutated(recorded_manifest(tmp_path), lambda m: m["coverage"].pop("schema")))
+
+
+@pytest.mark.parametrize("mode", [[], ["music"], {}, {"m": 1}, 1, 1.5, None, True, "", "everything", "MUSIC"])
+def test_invalid_recorded_mode_types_are_controlled(tmp_path: Path, mode) -> None:
+    rejects(mutated(recorded_manifest(tmp_path), lambda m: m["coverage"].update(mode=mode)))
+
+
+@pytest.mark.parametrize("flag", [1, 0, "true", "false", None, [], {}, [True]])
+def test_invalid_recorded_jellyfin_flag_types_are_controlled(tmp_path: Path, flag) -> None:
+    rejects(mutated(recorded_manifest(tmp_path), lambda m: m["coverage"].update(with_jellyfin=flag)))
+
+
+@pytest.mark.parametrize("record", [None, [], "complete", 1, True])
+def test_malformed_coverage_record_is_controlled(tmp_path: Path, record) -> None:
+    rejects(mutated(recorded_manifest(tmp_path), lambda m: m.update(coverage=record)))
+
+
+def test_manifest_role_records_must_agree_with_coverage(tmp_path: Path) -> None:
+    manifest = recorded_manifest(tmp_path)
+    first = manifest["roles"][0]
+    rejects(mutated(manifest, lambda m: m["roles"].append(copy.deepcopy(first))))            # duplicate
+    rejects(mutated(manifest, lambda m: m["roles"].pop()))                                    # missing
+    rejects(mutated(manifest, lambda m: m["roles"].append({"role": "media-library"})))        # large data
+    rejects(mutated(manifest, lambda m: m["roles"].append("portal-config")))                  # malformed
+    rejects(mutated(manifest, lambda m: m["roles"].append({"role": ["portal-config"]})))      # unhashable
+    rejects(mutated(manifest, lambda m: m["roles"].append({"no-role": 1})))
+    rejects(mutated(manifest, lambda m: m["roles"].append(None)))
+    rejects(mutated(manifest, lambda m: m.update(roles="portal-config")))
+    rejects(mutated(manifest, lambda m: m.update(roles={"portal-config": 1})))
+    rejects(mutated(manifest, lambda m: m.pop("roles")))
+    rejects(mutated(manifest, lambda m: m["files"].append({"role": "media-library", "path": "x"})))
+    rejects(mutated(manifest, lambda m: m["files"].append({"role": ["x"], "path": "x"})))
+    rejects(mutated(manifest, lambda m: m["files"].append("not-a-record")))
+
+
+def forge(archive: Path, manifest: dict, destination: Path) -> Path:
+    raw = (json.dumps(manifest, indent=2, sort_keys=True) + "\n").encode()
+    forged = destination / archive.name
+    destination.mkdir()
+    with tarfile.open(archive) as old, tarfile.open(forged, "w:gz", format=tarfile.PAX_FORMAT) as new:
+        for member in old.getmembers():
+            if member.name == "backup-manifest.json":
+                member.size = len(raw)
+                new.addfile(member, io.BytesIO(raw))
+            else:
+                new.addfile(member, old.extractfile(member) if member.isfile() else None)
+    forged.with_suffix(forged.suffix + ".manifest.json").write_bytes(raw)
+    forged.with_suffix(forged.suffix + ".sha256").write_text(
+        hashlib.sha256(forged.read_bytes()).hexdigest() + f"  {forged.name}\n", encoding="ascii")
+    return forged
+
+
+@pytest.mark.parametrize("change", [
+    lambda m: m["coverage"].update(schema=True),
+    lambda m: m["coverage"].update(mode=["music"]),
+    lambda m: m["coverage"].update(inapplicable_roles=[]),
+    lambda m: m["coverage"]["covered_roles"].append(m["coverage"]["covered_roles"][0]),
+    lambda m: m["roles"].append(copy.deepcopy(m["roles"][0])),
+])
+def test_verify_and_restore_reject_forged_coverage_with_controlled_errors(tmp_path: Path, change) -> None:
+    archive = attempt(mode_values(tmp_path, "music"), tmp_path, "music")
+    manifest = json.loads(archive.with_suffix(archive.suffix + ".manifest.json").read_text(encoding="utf-8"))
+    forged = forge(archive, mutated(manifest, change), tmp_path / "forged")
+    with pytest.raises(ConfigError):
+        verify_backup(forged)
+    with pytest.raises(ConfigError):
+        restore_rehearsal(forged, tmp_path / "restored", execute=True)
+    assert not (tmp_path / "restored").exists()
+
+
+@pytest.mark.parametrize("modules", [
+    '[{"id": ["media"]}]', '[{"id": {"a": 1}}]', '[{"id": 5}]', '[{"id": null}]', '[{}]', "[1]", '["media"]',
+    "[null]", "[[]]", "null", '"media"', "5", '{"id": "media"}', '[{"id": "media"}, {"id": "media"}]',
+    '[{"id": "media"}, {"id": ["x"]}]', "{", ""])
+def test_malformed_portal_modules_fail_closed_without_traceback(tmp_path: Path, modules: str) -> None:
+    values = mode_values(tmp_path, "media")
+    if modules == "":
+        assert attempt(values | {"PORTAL_MODULES_JSON": modules}, tmp_path, "media", execute=False) is None
+        return
+    refused(tmp_path, values | {"PORTAL_MODULES_JSON": modules}, "media",
+            "deployment \\(PORTAL_MODULES_JSON\\): ambiguous-service-configuration")
+
+
+def test_non_text_configuration_values_fail_closed(tmp_path: Path) -> None:
+    values = mode_values(tmp_path, "music")
+    for bad in (["x"], {"a": 1}, 5, True):
+        refused(tmp_path, values | {"MUSIC_CONFIG_PATH": bad}, "music",
+                "music-config \\(MUSIC_CONFIG_PATH\\): invalid-value")
+        refused(tmp_path, values | {"JELLYFIN_CONFIG_PATH": bad}, "music", "inapplicable-configured")
+        refused(tmp_path, values | {"PORTAL_MODULES_JSON": bad}, "music", "ambiguous-service-configuration")
+
+
+@pytest.mark.parametrize("mode", [[], {}, 1, None, ["music"], "everything"])
+def test_invalid_declared_mode_types_are_controlled(tmp_path: Path, mode) -> None:
+    values = mode_values(tmp_path, "music")
+    for execute in (False, True):
+        with pytest.raises(ConfigError, match="Unknown deployment mode"):
+            create_backup(values, tmp_path / "backups", mode=mode, execute=execute, writers_stopped=True)
+    assert not (tmp_path / "backups").exists()
+
+
+@pytest.mark.parametrize("flag", [1, "true", None, [], {}])
+def test_invalid_declared_jellyfin_flag_types_are_controlled(tmp_path: Path, flag) -> None:
+    values = mode_values(tmp_path, "music")
+    for execute in (False, True):
+        with pytest.raises(ConfigError, match="must be a boolean"):
+            create_backup(values, tmp_path / "backups", mode="music", with_jellyfin=flag, execute=execute,
+                          writers_stopped=True)
+    assert not (tmp_path / "backups").exists()
+
+
+ROOT_SPELLINGS = ["/", "//", "///", "/.", "/./", "/./.", "/..", "/../..", "/./..", " / "]
+
+
+@pytest.mark.parametrize("spelling", ROOT_SPELLINGS)
+def test_filesystem_root_in_any_spelling_is_refused_by_the_cli(tmp_path: Path, spelling: str) -> None:
+    values = mode_values(tmp_path, "music") | {"MUSIC_CONFIG_PATH": spelling}
+    env = tmp_path / "prod.env"
+    env.write_text("".join(f"{key}={value}\n" for key, value in values.items()), encoding="utf-8")
+    destination = tmp_path / "b"
+    for extra in ([], ["--writers-stopped", "--execute"]):
+        result = subprocess.run([sys.executable, "-B", str(ROOT / "scripts" / "migration.py"), "backup",
+                                 "--env", str(env), "--destination", str(destination), "--mode", "music", *extra],
+                                capture_output=True, text=True, timeout=60)
+        assert result.returncode == 2 and "Traceback" not in result.stderr, result.stderr
+        assert "music-config (MUSIC_CONFIG_PATH): " in result.stderr
+        assert "filesystem-root" in result.stderr
+        assert not destination.exists()
+        assert "Created and verified" not in result.stdout
+
+
+def test_root_refusal_precedes_any_filesystem_access(tmp_path: Path, monkeypatch) -> None:
+    import migration
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("filesystem touched for a root-only path")
+
+    for spelling in ("/", "//", "/.", "/..", "/../.."):
+        monkeypatch.setattr(migration.os, "lstat", forbidden)
+        monkeypatch.setattr(migration.os, "walk", forbidden)
+        assert migration._check_required_root(spelling) == (None, "filesystem-root")
+
+
+def test_root_normalisation_does_not_hide_symlink_or_other_failures(tmp_path: Path) -> None:
+    import migration
+
+    link = tmp_path / "link"
+    link.symlink_to(tmp_path, target_is_directory=True)
+    assert migration._check_required_root(str(link))[1] == "symlinked-path"
+    assert migration._check_required_root(str(link / ".."))[1] == "symlinked-path"
+    assert migration._check_required_root(str(tmp_path / "missing" / ".."))[1] == "nonexistent"
+    clean = tmp_path / "clean"
+    clean.mkdir()
+    assert migration._check_required_root(str(clean))[1] is None

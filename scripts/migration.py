@@ -444,6 +444,8 @@ _COVERAGE_HINTS = {
     "not-directory": "The path must be a directory, not another kind of filesystem object.",
     "inaccessible": "Grant the backup user read and traverse access; coverage is never reduced.",
     "unreadable-entry": "Grant the backup user read access to every entry in the role.",
+    "filesystem-root": "A backup role can never be the filesystem root; configure the real dataset directory.",
+    "invalid-value": "The configured value is not text; set it to an absolute host directory.",
     "symlinked-path": ("The configured path or one of its parent components is a symlink; configure the "
                        "real directory path. Symlinks are never followed to decide coverage."),
     "contains-symlink": "Backup source contains a symlink; review it explicitly and remove or replace it.",
@@ -455,6 +457,20 @@ _COVERAGE_HINTS = {
 }
 
 
+def _deployment(mode: Any, with_jellyfin: Any) -> tuple[str, bool]:
+    """Validate the declared deployment's types and value before any membership test."""
+    if not isinstance(mode, str) or mode not in MODE_INVENTORY_ROLES:
+        raise ConfigError("Unknown deployment mode; choose one of: " + ", ".join(sorted(MODE_INVENTORY_ROLES)) + ".")
+    if not isinstance(with_jellyfin, bool):
+        raise ConfigError("The Jellyfin declaration must be a boolean.")
+    return mode, with_jellyfin
+
+
+def _declared_roles(mode: Any, with_jellyfin: Any) -> set[str]:
+    mode, with_jellyfin = _deployment(mode, with_jellyfin)
+    return set(MODE_INVENTORY_ROLES[mode]) | (set(JELLYFIN_ROLES) if with_jellyfin else set())
+
+
 def required_backup_roles(mode: str, with_jellyfin: bool = False) -> set[str]:
     """Application recovery datasets a backup of this declared deployment must contain.
 
@@ -462,22 +478,28 @@ def required_backup_roles(mode: str, with_jellyfin: bool = False) -> set[str]:
     mirrors the Compose profiles in foxden.MODES) intersected with BACKUP_ROLES. Whether a
     service is enabled comes from the declared mode, never from whether its path exists.
     """
-    if mode not in MODE_INVENTORY_ROLES:
-        raise ConfigError("Unknown deployment mode; choose one of: " + ", ".join(sorted(MODE_INVENTORY_ROLES)) + ".")
-    selected = set(MODE_INVENTORY_ROLES[mode]) | (set(JELLYFIN_ROLES) if with_jellyfin else set())
-    return selected & BACKUP_ROLES
+    return _declared_roles(mode, with_jellyfin) & BACKUP_ROLES
 
 
 def large_data_roles_for(mode: str, with_jellyfin: bool = False) -> set[str]:
     """Large-data roles of the declared deployment: protected separately, never in the archive."""
-    required = set(MODE_INVENTORY_ROLES[mode]) | (set(JELLYFIN_ROLES) if with_jellyfin else set())
-    return required & LARGE_DATA_ROLES
+    return _declared_roles(mode, with_jellyfin) & LARGE_DATA_ROLES
 
 
-def _check_required_root(raw: str | None) -> tuple[Path | None, str | None]:
+def coverage_classification(mode: str, with_jellyfin: bool = False) -> dict[str, list[str]]:
+    """The single canonical classification of every role for a declared deployment."""
+    required = sorted(required_backup_roles(mode, with_jellyfin))
+    return {"required_roles": required, "covered_roles": list(required),
+            "inapplicable_roles": sorted(BACKUP_ROLES - set(required)),
+            "large_data_roles_excluded": sorted(large_data_roles_for(mode, with_jellyfin))}
+
+
+def _check_required_root(raw: Any) -> tuple[Path | None, str | None]:
     """Return (resolved directory, failure code) for one required role's configured value."""
     if raw is None:
         return None, "missing-key"
+    if not isinstance(raw, str):
+        return None, "invalid-value"
     raw = raw.strip()
     if not raw:
         return None, "blank"
@@ -486,6 +508,11 @@ def _check_required_root(raw: str | None) -> tuple[Path | None, str | None]:
     path = Path(raw).expanduser()
     if not path.is_absolute():
         return None, "not-absolute"
+    # Refuse the filesystem root in every spelling ("/", "//", "/.", "/..", "/a/.."), before any
+    # filesystem access; a backup role is never the whole filesystem.
+    if os.path.normpath(str(path)).strip("/") == "":
+        return None, "filesystem-root"
+    details = None
     prefix = Path(path.anchor)
     for part in path.parts[1:]:
         prefix = prefix / part
@@ -497,6 +524,8 @@ def _check_required_root(raw: str | None) -> tuple[Path | None, str | None]:
             return None, "inaccessible"
         if stat.S_ISLNK(details.st_mode):  # root or any ancestor, including a broken link
             return None, "symlinked-path"
+    if details is None:
+        return None, "filesystem-root"
     if not stat.S_ISDIR(details.st_mode):
         return None, "not-directory"
     resolved = path.resolve()
@@ -515,6 +544,24 @@ def _check_required_root(raw: str | None) -> tuple[Path | None, str | None]:
     return resolved, None
 
 
+def _module_ids(raw: Any) -> set[str] | None:
+    """Strictly parse PORTAL_MODULES_JSON into module ids; None means malformed."""
+    if not isinstance(raw, str):
+        return None
+    try:
+        decoded = json.loads(raw)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(decoded, list):
+        return None
+    ids: list[str] = []
+    for item in decoded:
+        if not isinstance(item, dict) or not isinstance(item.get("id"), str):
+            return None
+        ids.append(item["id"])
+    return set(ids) if len(ids) == len(set(ids)) else None
+
+
 def backup_coverage_plan(values: dict[str, str], mode: str, *, with_jellyfin: bool = False) -> dict[str, Any]:
     """Decide backup coverage for the declared deployment or raise before anything is written.
 
@@ -523,7 +570,8 @@ def backup_coverage_plan(values: dict[str, str], mode: str, *, with_jellyfin: bo
     disabled. Roles outside the declared deployment must be unconfigured (a configured one is
     ambiguous). Diagnostics name roles and variables only, never paths or file names.
     """
-    required = required_backup_roles(mode, with_jellyfin)
+    classification = coverage_classification(mode, with_jellyfin)
+    required = set(classification["required_roles"])
     failures: list[tuple[str, str, str]] = []
     sources: dict[str, Path] = {}
     empty: list[str] = []
@@ -539,16 +587,13 @@ def backup_coverage_plan(values: dict[str, str], mode: str, *, with_jellyfin: bo
                 sources[role] = resolved
                 if not any(resolved.iterdir()):
                     empty.append(role)
-        elif values.get(key, "").strip():
-            failures.append((role, key, "inapplicable-configured"))
-    raw_modules = values.get("PORTAL_MODULES_JSON", "").strip()
-    if raw_modules:
-        try:
-            decoded = json.loads(raw_modules)
-            ids = {item.get("id") for item in decoded if isinstance(item, dict)} if isinstance(decoded, list) else None
-        except json.JSONDecodeError:
-            ids = None
-        if ids != set(MODES[mode]["modules"]):
+        else:
+            configured = values.get(key)
+            if configured is not None and (not isinstance(configured, str) or configured.strip()):
+                failures.append((role, key, "inapplicable-configured"))
+    raw_modules = values.get("PORTAL_MODULES_JSON")
+    if raw_modules is not None and (not isinstance(raw_modules, str) or raw_modules.strip()):
+        if _module_ids(raw_modules) != set(MODES[mode]["modules"]):
             failures.append(("deployment", "PORTAL_MODULES_JSON", "ambiguous-service-configuration"))
     if failures:
         lines = [f"Refusing incomplete or ambiguous backup coverage for mode '{mode}'"
@@ -558,12 +603,8 @@ def backup_coverage_plan(values: dict[str, str], mode: str, *, with_jellyfin: bo
         raise ConfigError("\n".join(lines))
     return {
         "mode": mode, "with_jellyfin": with_jellyfin, "sources": sources, "empty_roles": sorted(empty),
-        "coverage": {
-            "schema": COVERAGE_SCHEMA, "status": "complete", "mode": mode, "with_jellyfin": with_jellyfin,
-            "required_roles": sorted(required), "covered_roles": sorted(sources),
-            "inapplicable_roles": sorted(BACKUP_ROLES - required),
-            "large_data_roles_excluded": sorted(large_data_roles_for(mode, with_jellyfin)),
-        },
+        "coverage": {"schema": COVERAGE_SCHEMA, "status": "complete", "mode": mode,
+                     "with_jellyfin": with_jellyfin, **classification},
     }
 
 
@@ -571,28 +612,43 @@ def backup_sources(values: dict[str, str], mode: str, *, with_jellyfin: bool = F
     return backup_coverage_plan(values, mode, with_jellyfin=with_jellyfin)["sources"]
 
 
+COVERAGE_KEYS = {"schema", "status", "mode", "with_jellyfin", "required_roles", "covered_roles",
+                 "inapplicable_roles", "large_data_roles_excluded"}
+
+
 def archive_coverage(manifest: dict[str, Any]) -> dict[str, Any]:
-    """Coverage recorded in a manifest. Archives made before B-02 record none and stay unproven."""
+    """Coverage recorded in a manifest. Archives made before B-02 record none and stay unproven.
+
+    A recorded decision must match the canonical classification of its declared deployment exactly
+    (all four role lists, no duplicates, nothing extra) and the archived role and file records.
+    """
     if "coverage" not in manifest:
         return {"status": "not-recorded",
                 "note": "Archive predates required-coverage enforcement; completeness was never established."}
+    invalid = ConfigError("Backup coverage record is invalid or inconsistent with the archived roles.")
     record = manifest["coverage"]
-    roles = {item.get("role") for item in manifest.get("roles", []) if isinstance(item, dict)}
-    valid = (isinstance(record, dict) and record.get("schema") == COVERAGE_SCHEMA
-             and record.get("status") == "complete"
-             and record.get("mode") in MODE_INVENTORY_ROLES
-             and isinstance(record.get("with_jellyfin"), bool)
-             and all(isinstance(record.get(key), list) and all(isinstance(item, str) for item in record[key])
-                     for key in ("required_roles", "covered_roles", "inapplicable_roles",
-                                 "large_data_roles_excluded")))
-    if valid:
-        valid = (set(record["required_roles"]) == required_backup_roles(record["mode"], record["with_jellyfin"])
-                 and set(record["covered_roles"]) == set(record["required_roles"]) == roles)
-    if not valid:
-        raise ConfigError("Backup coverage record is invalid or inconsistent with the archived roles.")
-    return {"status": "recorded-complete", "mode": record["mode"], "with_jellyfin": record["with_jellyfin"],
-            "required_roles": record["required_roles"],
-            "large_data_roles_excluded": record["large_data_roles_excluded"]}
+    if not isinstance(record, dict) or set(record) != COVERAGE_KEYS:
+        raise invalid
+    mode, with_jellyfin = record["mode"], record["with_jellyfin"]
+    if (type(record["schema"]) is not int or record["schema"] != COVERAGE_SCHEMA
+            or record["status"] != "complete" or not isinstance(mode, str)
+            or mode not in MODE_INVENTORY_ROLES or not isinstance(with_jellyfin, bool)):
+        raise invalid
+    expected = coverage_classification(mode, with_jellyfin)
+    if any(record[key] != value for key, value in expected.items()):
+        raise invalid
+    records = manifest.get("roles")
+    if not isinstance(records, list) or any(
+            not isinstance(item, dict) or not isinstance(item.get("role"), str) for item in records):
+        raise invalid
+    if sorted(item["role"] for item in records) != expected["required_roles"]:
+        raise invalid
+    if any(not isinstance(item, dict) or item.get("role") not in expected["required_roles"]
+           for item in manifest.get("files", [])):
+        raise invalid
+    return {"status": "recorded-complete", "mode": mode, "with_jellyfin": with_jellyfin,
+            "required_roles": expected["required_roles"],
+            "large_data_roles_excluded": expected["large_data_roles_excluded"]}
 
 
 def _git(root: Path, *args: str) -> str | None:

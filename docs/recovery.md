@@ -78,8 +78,13 @@ copied into this archive and need separate snapshots or backups. They are not re
 backup, are printed as "NOT in this archive", and are recorded under
 `coverage.large_data_roles_excluded`.
 
+A required path that is the filesystem root in any spelling (`/`, `//`, `/.`, `/..`, `/a/..`) is refused as
+`filesystem-root` before any filesystem access; a non-text configured value is `invalid-value`.
+`PORTAL_MODULES_JSON`, when set, must be a JSON list of objects with unique string `id` values; anything
+else is `ambiguous-service-configuration`.
+
 **Diagnostics** list each failed role, its variable and a reason code (`missing-key`, `blank`,
-`placeholder`, `not-absolute`, `symlinked-path`, `nonexistent`, `not-directory`, `inaccessible`, `unreadable-entry`,
+`placeholder`, `not-absolute`, `invalid-value`, `filesystem-root`, `symlinked-path`, `nonexistent`, `not-directory`, `inaccessible`, `unreadable-entry`,
 `contains-symlink`, `inapplicable-configured`, `ambiguous-service-configuration`) with the fix. They
 never print paths, file names or values.
 
@@ -90,13 +95,19 @@ correct the mode and re-review the plan.
 
 **Archives record the decision.** New manifests carry an additive `coverage` object (`status`,
 `mode`, `with_jellyfin`, required/covered/inapplicable roles, excluded large-data roles).
-`verify` checks that it is consistent with the archived roles.
+`verify` requires an exact integer schema, a valid mode and Jellyfin flag, all four role lists (required, covered, inapplicable, large-data excluded) to equal the canonical classification of that deployment with no duplicates or extras, and the archived role and file records to agree; malformed records are rejected with a controlled error.
 
 **Historical archive limitations.** Archives created before this check have no `coverage` record. They
 still verify and restore unchanged, but verify and the restore report state
 `coverage: not-recorded`: passing integrity checks does not show those archives were complete. Verification
 also never re-checks a recorded decision against a live deployment. This does not cover browser data
 (B-03), metadata fidelity (B-04), rehearsal isolation (B-05), or NAS permissions/contents.
+
+**Known limitation.**
+
+Coverage is validated, then the files are read moments later. A path swapped in between (a
+validation-to-use race) is a documented filesystem-architecture limitation; it is why backups require
+stopped writers and a quiescent host, and why the manifest checksums every file actually archived.
 
 ## Recovery metadata source identity
 

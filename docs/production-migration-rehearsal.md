@@ -75,6 +75,8 @@ python -B scripts/migration.py backup --mode full-managed \
 python -B scripts/migration.py verify /backup/foxden/foxden-state-TIMESTAMP.tar.gz
 ```
 
+(Add `--with-jellyfin` to every `backup` command above when the optional Jellyfin profile is part of the declared deployment; omit it only if Jellyfin is not deployed.)
+
 `--mode` is required and declares the deployment (add `--with-jellyfin` when the
 optional Jellyfin profile runs). The small-state archive covers exactly the
 recovery datasets that mode requires (see [required backup coverage](recovery.md#required-backup-dataset-coverage));
