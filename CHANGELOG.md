@@ -5,7 +5,6 @@
 ### Fixed
 
 - Fixes #109: Cover persistent browser configuration in recovery backups. `BROWSER_CONFIG_PATH` (the optional browser profile's `/config`) was missing from the migration utility's role tables, so a browser-enabled deployment could be backed up without its browser state. The deployment declaration now includes `--with-browser` (matching `foxden.py --browser`; Music modes only) for `backup`, `host-inventory`, `readiness` and the rehearsal preparation checks, and a new `browser-config` recovery role becomes a required dataset when it is declared. Missing, blank, placeholder, relative, nonexistent, inaccessible, invalid, symlinked, root or overlapping browser paths are refused before any archive is created, in dry run and execution alike. Browser state configured without the declaration is refused as ambiguous, and an empty valid directory is covered.
-- Parent acceptance register #18 is referenced but not closed by this change.
 
 ### Validation and rollback
 
