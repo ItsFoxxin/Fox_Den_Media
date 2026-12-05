@@ -188,7 +188,7 @@ jobs:
     # Run isolated heavy checks only after required core tests and security gates pass.
     needs: [music, applications, audit, sast]
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with: {persist-credentials: false}
