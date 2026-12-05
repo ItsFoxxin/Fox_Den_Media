@@ -142,6 +142,13 @@ Operator configuration:
   (a writer) before `--execute`.
 - Browser **disabled**: leave `BROWSER_CONFIG_PATH` unset or blank (compose then uses an inert placeholder) and omit
   `--with-browser`. The archive records `browser: inapplicable`.
+- `readiness --with-browser` passes the declaration to deployment validation and adds a `browser-recovery` check
+  (set, absolute, real non-symlinked directory, readable, not overlapping another storage role). An absent, blank,
+  invalid, overlapping or unsupported-mode browser configuration blocks `CUTOVER_READY` even with all evidence.
+  Without the declaration the browser is never required or judged.
+- `host-inventory --with-browser` reports `complete` as **role presence** (`complete_scope: role-presence`) and adds a
+  `browser` block with validated recoverability; a non-recoverable declared browser makes the report incomplete (it
+  fails unless `--allow-partial`). It stays read-only and names only the role, variable and reason code.
 - `prepare-rehearsal` always writes an isolated `BROWSER_CONFIG_PATH` and never reuses the production value: the
   restored copy (`<destination>/browser-config`) when the archive carries it, otherwise a fresh empty directory.
   Add `--require-browser` to refuse (dry run included, before anything is written) any archive that did not record browser

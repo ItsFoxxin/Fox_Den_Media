@@ -1759,3 +1759,174 @@ def test_host_inventory_and_readiness_use_the_browser_declaration(tmp_path: Path
     assert status(declared) == "fail" and "browser-config" in next(
         c for c in declared["checks"] if c["name"] == "configured-paths")["detail"]
     assert "browser-config" not in next(c for c in plain["checks"] if c["name"] == "configured-paths")["detail"]
+
+
+# ---- B03-R01: browser-declared readiness and host-inventory ---------------------------------
+
+def readiness_values(tmp_path: Path, browser_dir: bool = True) -> dict[str, str]:
+    from test_deployment import configured
+    values = configured(tmp_path, "music")
+    if browser_dir:
+        Path(values[BROWSER_VAR]).mkdir(parents=True, exist_ok=True)
+    return values
+
+
+def check_of(report: dict, name: str) -> dict:
+    return next(item for item in report["checks"] if item["name"] == name)
+
+
+def ready_with_evidence(values: dict, tmp_path: Path, **kwargs) -> dict:
+    source, head = git_source(tmp_path)
+    return readiness(values, "music", evidence_for(head), source_root=source, require_exact_source=True, **kwargs)
+
+
+def test_valid_declared_browser_reaches_cutover_ready_only_with_everything(tmp_path: Path) -> None:
+    values = readiness_values(tmp_path)
+    report = ready_with_evidence(values, tmp_path, with_browser=True)
+    assert check_of(report, "browser-recovery")["status"] == "pass"
+    assert check_of(report, "configuration")["status"] == "pass"
+    assert report["decision"] == "CUTOVER_READY" and report["ready_for_cutover"] is True
+    # Existing source identity and evidence gates still decide: without evidence it stays BLOCKED.
+    source, _ = git_source(tmp_path, name="src2")
+    pending = readiness(values, "music", source_root=source, with_browser=True)
+    assert pending["decision"] == "BLOCKED" and check_of(pending, "browser-recovery")["status"] == "pass"
+    diagnostic = readiness(values, "music", with_browser=True, source_root=exported_source(tmp_path))
+    assert diagnostic["decision"] == "BLOCKED" and diagnostic["grade"] == "diagnostic"
+
+
+def test_undeclared_browser_is_never_required_by_readiness(tmp_path: Path) -> None:
+    for browser_dir in (True, False):
+        values = readiness_values(tmp_path / str(browser_dir), browser_dir)
+        for variant in (values, {k: v for k, v in values.items() if k != BROWSER_VAR}, values | {BROWSER_VAR: ""}):
+            sub = tmp_path / f"{browser_dir}-{len(variant)}-{variant.get(BROWSER_VAR) == ''}"
+            sub.mkdir()
+            report = ready_with_evidence(variant, sub)
+            assert report["decision"] == "CUTOVER_READY"
+            assert not any(item["name"] == "browser-recovery" for item in report["checks"])
+
+
+@pytest.mark.parametrize("case", ["absent", "blank", "whitespace", "placeholder", "relative", "nonexistent",
+                                  "file", "symlink", "root", "non-text", "overlap-downloads", "overlap-parent"])
+def test_declared_browser_failures_block_readiness_even_with_all_evidence(tmp_path: Path, case: str) -> None:
+    values = readiness_values(tmp_path)
+    browser = Path(values[BROWSER_VAR])
+    (browser / "f").write_bytes(b"synthetic")
+    link = tmp_path / "link"
+    link.symlink_to(browser, target_is_directory=True)
+    changes = {
+        "absent": None, "blank": "", "whitespace": "  ", "placeholder": "CHANGE_ME_browser",
+        "relative": "relative/browser", "nonexistent": str(tmp_path / "missing"), "file": str(browser / "f"),
+        "symlink": str(link), "root": "/", "non-text": ["x"],
+        "overlap-downloads": values["MUSIC_DOWNLOAD_PATH"],
+        "overlap-parent": str(Path(values["MUSIC_STAGING_PATH"]).parent),
+    }
+    variant = {k: v for k, v in values.items() if k != BROWSER_VAR}
+    if changes[case] is not None:
+        variant[BROWSER_VAR] = changes[case]
+    report = ready_with_evidence(variant, tmp_path, with_browser=True)
+    assert report["decision"] == "BLOCKED" and report["ready_for_cutover"] is False
+    assert check_of(report, "browser-recovery")["status"] == "fail"
+    assert check_of(report, "configuration")["status"] == "fail" or case in {"symlink", "root"}
+    assert str(tmp_path) not in check_of(report, "browser-recovery")["detail"]
+
+
+def test_overlapping_browser_directory_fails_the_configuration_check(tmp_path: Path) -> None:
+    values = readiness_values(tmp_path)
+    inside = Path(values["MUSIC_DOWNLOAD_PATH"]) / "browser"
+    inside.mkdir()
+    report = ready_with_evidence(values | {BROWSER_VAR: str(inside)}, tmp_path, with_browser=True)
+    assert check_of(report, "configuration")["status"] == "fail"
+    assert check_of(report, "browser-recovery")["status"] == "fail"
+    assert report["decision"] == "BLOCKED"
+
+
+@pytest.mark.parametrize("mode", NON_MUSIC_MODES)
+def test_unsupported_browser_mode_combination_fails_readiness_in_a_controlled_way(tmp_path: Path, mode: str) -> None:
+    from test_deployment import configured
+    values = configured(tmp_path, mode)
+    Path(values[BROWSER_VAR]).mkdir(parents=True, exist_ok=True)
+    source, head = git_source(tmp_path)
+    report = readiness(values, mode, evidence_for(head), source_root=source, require_exact_source=True,
+                       with_browser=True)
+    assert report["decision"] == "BLOCKED"
+    assert check_of(report, "browser-recovery")["status"] == "fail"
+    assert "Music deployment mode" in check_of(report, "browser-recovery")["detail"]
+
+
+@pytest.mark.parametrize("flag", [1, "true", None, [], {}])
+def test_invalid_browser_declaration_type_blocks_readiness(tmp_path: Path, flag) -> None:
+    report = ready_with_evidence(readiness_values(tmp_path), tmp_path, with_browser=flag)
+    assert report["decision"] == "BLOCKED"
+    assert check_of(report, "browser-recovery")["status"] == "fail"
+    assert check_of(report, "configuration")["status"] == "fail"
+
+
+def test_cli_readiness_with_browser_fails_closed_on_missing_variable(tmp_path: Path) -> None:
+    values = readiness_values(tmp_path)
+    del values[BROWSER_VAR]
+    env = write_env(tmp_path, values)
+    result = cli("readiness", "--env", str(env), "--mode", "music", "--output", str(tmp_path / "r.json"),
+                 "--with-browser")
+    assert result.returncode == 0 and "Traceback" not in result.stderr
+    report = json.loads((tmp_path / "r.json").read_text(encoding="utf-8"))
+    assert report["decision"] == "BLOCKED" and check_of(report, "browser-recovery")["status"] == "fail"
+    assert "missing-key" in check_of(report, "browser-recovery")["detail"]
+
+
+def host_inventory_main(tmp_path: Path, monkeypatch, values: dict, *extra: str) -> tuple[int, dict]:
+    monkeypatch.setattr(migration, "docker_inventory", lambda: {"schema": 1})
+    env = write_env(tmp_path, values)
+    output = tmp_path / "inv.json"
+    output.unlink(missing_ok=True)
+    monkeypatch.setattr(sys, "argv", ["migration.py", "host-inventory", "--env", str(env), "--expected-mode",
+                                      "music", "--output", str(output), *extra])
+    code = migration.main()
+    return code, json.loads(output.read_text(encoding="utf-8")) if output.exists() else {}
+
+
+def test_inventory_completeness_is_role_presence_and_browser_recoverability_is_explicit(tmp_path: Path,
+                                                                                         monkeypatch) -> None:
+    monkeypatch.setattr(migration, "docker_inventory", lambda: {"schema": 1})
+    values = browser_values(tmp_path)
+    report = migration.inventory(values, migration._declared_roles("music", False, True))
+    assert report["complete_scope"] == "role-presence"
+    migration.add_browser_recoverability(report, values, "music")
+    assert report["browser"] == {"declared": True, "recoverable": True, "failure": None, "variable": BROWSER_VAR}
+    # Present but not recoverable (a symlink): role presence passes, recoverability fails.
+    link = tmp_path / "link"
+    link.symlink_to(values[BROWSER_VAR], target_is_directory=True)
+    bad = values | {BROWSER_VAR: str(link)}
+    report = migration.inventory(bad, migration._declared_roles("music", False, True))
+    assert report["complete"] is True or "browser-config" in report["configured_roles"]
+    migration.add_browser_recoverability(report, bad, "music")
+    assert report["complete"] is False and report["browser"]["failure"] == "symlinked-path"
+    assert any("not a recoverable dataset" in warning and str(tmp_path) not in warning for warning in report["warnings"])
+
+
+def test_cli_host_inventory_browser_semantics_and_allow_partial(tmp_path: Path, monkeypatch, capsys) -> None:
+    values = browser_values(tmp_path)
+    (tmp_path / "library").mkdir()
+    values["MUSIC_LIBRARY_PATH"] = str(tmp_path / "library")
+    code, report = host_inventory_main(tmp_path, monkeypatch, values, "--with-browser")
+    assert code == 0 and report["complete"] is True and report["browser"]["recoverable"] is True
+    # Not declared: the browser role is neither required nor validated.
+    code, report = host_inventory_main(tmp_path, monkeypatch, values | {BROWSER_VAR: ""})
+    assert code == 0 and "browser" not in report
+    for bad in (None, "", str(tmp_path / "nope"), "/", str(tmp_path / "link")):
+        (tmp_path / "link").symlink_to(values[BROWSER_VAR], target_is_directory=True) \
+            if bad == str(tmp_path / "link") and not (tmp_path / "link").exists() else None
+        variant = {k: v for k, v in values.items() if k != BROWSER_VAR}
+        if bad is not None:
+            variant[BROWSER_VAR] = bad
+        code, report = host_inventory_main(tmp_path, monkeypatch, variant, "--with-browser")
+        assert code == 2 and report["complete"] is False and report["browser"]["recoverable"] is False, bad
+        # --allow-partial keeps writing an explicitly incomplete report and exits 0.
+        code, partial = host_inventory_main(tmp_path, monkeypatch, variant, "--with-browser", "--allow-partial")
+        assert code == 0 and partial["complete"] is False and partial["browser"]["failure"], bad
+        assert str(tmp_path) not in json.dumps(partial["warnings"])
+    capsys.readouterr()
+    # An unsupported browser/mode combination is a controlled error.
+    monkeypatch.setattr(sys, "argv", ["migration.py", "host-inventory", "--env", str(write_env(tmp_path, values)),
+                                      "--expected-mode", "media", "--output", str(tmp_path / "x.json"),
+                                      "--with-browser"])
+    assert migration.main() == 2 and "Music deployment mode" in capsys.readouterr().err

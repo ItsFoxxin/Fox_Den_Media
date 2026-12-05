@@ -9,6 +9,7 @@
 ### Validation and rollback
 
 - New backups record coverage schema 2 (adds `with_browser` and `browser`). Pre-B-02 archives still report `coverage: not-recorded` and schema 1 (0.9.12) archives are validated against their own historical role definitions and report browser coverage as `not-recorded`; checksum and integrity checks are unchanged. `prepare-rehearsal` always uses an isolated browser configuration path (the restored copy when archived, never the production value) and `--require-browser` refuses recovery points that did not record browser coverage.
+- Readiness with `--with-browser` now validates the full declared browser role (including an absent or blank variable, invalid, overlapping and unsupported-mode cases) and can reach `CUTOVER_READY` only with it, the verified source identity and every evidence gate; `host-inventory --with-browser` reports validated browser recoverability separately from role presence.
 - Also fixes an uncaught `RuntimeError` for a `~user` path whose home directory cannot be resolved; it is now a controlled `not-absolute` refusal.
 - Regression tests use synthetic browser data only; permission cases run as an unprivileged uid. No NAS, real backup, restore or Restic is involved. The CI synthetic CLI rehearsal now also covers a browser-enabled backup, verification and `prepare-rehearsal --require-browser`.
 - Roll back through a separately reviewed source revision; no runtime image, NAS state or production service changes.

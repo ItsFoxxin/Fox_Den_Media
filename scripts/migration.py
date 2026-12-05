@@ -139,7 +139,11 @@ def _path_entry(role: str, variable: str, path: Path) -> dict[str, Any]:
 def inventory(values: dict[str, str], required_roles: set[str] | None = None) -> dict[str, Any]:
     entries = []
     for role, key in PATH_ROLES.items():
-        raw = values.get(key, "").strip()
+        raw = values.get(key, "")
+        if not isinstance(raw, str):  # a non-text value is a configured-but-invalid role, never skipped
+            entries.append({"role": role, "variable": key, "path": None, "exists": False, "invalid_value": True})
+            continue
+        raw = raw.strip()
         if raw:
             entries.append(_path_entry(role, key, Path(raw).expanduser()))
     configured = {item["role"] for item in entries}
@@ -154,11 +158,48 @@ def inventory(values: dict[str, str], required_roles: set[str] | None = None) ->
         "schema": 2, "generated_at": _utc(), "read_only": True, "entries": entries,
         "configured_roles": sorted(configured), "missing_required_roles": missing_required,
         "complete": bool(entries) and not missing_required, "warnings": warnings,
+        "complete_scope": "role-presence",
         "notes": [
             "Secret contents, authentication databases, tokens, and VPN keys were not inspected.",
             "Container state and SQLite consistency require the sanitized host inventory and quiesce gate.",
         ],
     }
+
+
+def _browser_overlaps(values: dict[str, Any], mode: str, browser: Path) -> bool:
+    """True when the browser directory equals, contains or sits inside another declared role's directory."""
+    for role in _declared_roles(mode, False) - {BROWSER_ROLE}:
+        raw = values.get(PATH_ROLES[role])
+        if not isinstance(raw, str) or not raw.strip() or raw.startswith("CHANGE_ME"):
+            continue
+        try:
+            other = Path(raw.strip()).expanduser().resolve()
+        except (OSError, RuntimeError):
+            continue
+        if other == browser or other.is_relative_to(browser) or browser.is_relative_to(other):
+            return True
+    return False
+
+
+def add_browser_recoverability(report: dict[str, Any], values: dict[str, str], args_mode: str) -> None:
+    """Add the validated-recoverability state of a declared browser role to an inventory report.
+
+    ``complete`` alone means every required role is configured (role presence). A declared browser
+    role must additionally pass the backup path rules; a failure makes the report incomplete so it
+    fails unless --allow-partial, and it is named by role, variable and reason code (never a path).
+    Read-only: it only inspects the directory.
+    """
+    resolved, code = _check_required_root(values.get(PATH_ROLES[BROWSER_ROLE]))
+    if resolved is not None and _browser_overlaps(values, args_mode, resolved):
+        code = "overlapping-role"
+    report["browser"] = {"declared": True, "recoverable": code is None,
+                         "failure": code, "variable": PATH_ROLES[BROWSER_ROLE]}
+    if code is not None:
+        report["complete"] = False
+        report["warnings"].append(f"browser-config ({PATH_ROLES[BROWSER_ROLE]}) is not a recoverable "
+                                  f"dataset: {code}. {_COVERAGE_HINTS[code]}")
+    report["notes"].append("Inventory completeness is role presence; recoverability is validated by the "
+                           "backup dry run, and for a declared browser role by the check above.")
 
 
 def require_complete_inventory(report: dict[str, Any]) -> None:
@@ -1217,17 +1258,35 @@ def readiness(values: dict[str, str], mode: str, evidence: list[dict[str, Any]] 
         raise ConfigError("Source version is unknown; supply --source-version or run from a tree with a VERSION file.")
     source_commit = identity["commit"] if verified else source_commit
     checks: list[dict[str, Any]] = []
+    declared_browser = with_browser is True
     try:
-        validate(mode, values)
+        if not isinstance(with_browser, bool):
+            raise ConfigError("The browser declaration must be a boolean.")
+        # The declaration reaches the deployment validator: the browser path must then be set, an
+        # existing writable directory, and distinct from every other storage role.
+        validate(mode, values, browser=with_browser)
         checks.append({"name": "configuration", "status": "pass"})
-    except (ConfigError, OSError, ValueError) as exc:
+    except (ConfigError, OSError, ValueError, TypeError, RuntimeError, KeyError, AttributeError) as exc:
         checks.append({"name": "configuration", "status": "fail", "detail": str(exc)})
     path_report = inventory(values)
     # The optional browser dataset is only judged when the deployment declares it.
     missing = [str(item["role"]) for item in path_report["entries"] if not item["exists"]
-               and (item["role"] != BROWSER_ROLE or with_browser)]
+               and (item["role"] != BROWSER_ROLE or declared_browser)]
     checks.append({"name": "configured-paths", "status": "pass" if not missing else "fail",
                    "detail": "all configured paths exist" if not missing else "missing: " + ", ".join(missing)})
+    if with_browser is not False:
+        # Declared browser state must be a recoverable dataset (backup rules), never merely present.
+        try:
+            _declared_roles(mode, False, with_browser)
+            resolved, code = _check_required_root(values.get(PATH_ROLES[BROWSER_ROLE]))
+            if resolved is not None and _browser_overlaps(values, mode, resolved):
+                code = "overlapping-role"
+            ok = code is None
+            detail = ("browser-config (BROWSER_CONFIG_PATH) is a recoverable dataset" if ok
+                      else f"browser-config (BROWSER_CONFIG_PATH): {code}. {_COVERAGE_HINTS[code]}")
+        except ConfigError as exc:
+            ok, detail = False, str(exc)
+        checks.append({"name": "browser-recovery", "status": "pass" if ok else "fail", "detail": detail})
     records = evidence or []
     for key, (label, allowed_environments) in GATE_DEFINITIONS.items():
         candidates = [item for item in records if item["test_name"] == key]
@@ -1366,8 +1425,10 @@ def main() -> int:
         if args.command == "inventory":
             _write_json(args.output, inventory(load_env(args.env.resolve())))
         elif args.command == "host-inventory":
-            report = inventory(load_env(args.env.resolve()),
-                               _declared_roles(args.expected_mode, False, args.with_browser))
+            values = load_env(args.env.resolve())
+            report = inventory(values, _declared_roles(args.expected_mode, False, args.with_browser))
+            if args.with_browser:
+                add_browser_recoverability(report, values, args.expected_mode)
             report["docker"] = docker_inventory()
             _write_json(args.output, report, private=True)
             if not args.allow_partial:
