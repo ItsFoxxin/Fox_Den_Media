@@ -90,7 +90,7 @@ that have not been published; they do not authorize image publication or use.
 
 ## Restic recovery tests
 
-`tests/platform/test_restic_recovery.py` runs in the migration job against a genuine Restic executable (installed from
+`tests/platform/test_restic_recovery.py` and the adversarial `tests/platform/test_restic_recovery_security.py` run in the migration job against a genuine Restic executable (installed from
 Ubuntu's package only for the test job; `FOXDEN_REQUIRE_RESTIC=1` makes a missing binary a failure rather than a skip)
 using disposable local repositories and synthetic data. Wrapper-script tests inject failures a healthy Restic cannot
 produce on demand and are labelled as such. They prove the mechanism only, not NAS behaviour; see

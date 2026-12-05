@@ -38,6 +38,21 @@ supported, including historical archives.
 6. Declaration files: image identities, writer-quiescence evidence, optional exclusions, large-data references
    (formats below).
 
+## Trust model
+
+| Trusted (operator declarations) | Untrusted (read back from the repository) |
+|---|---|
+| The environment file (or `--recovery-mapping`), the deployment mode flags, `--expected-repository-id`, the credential file, the Restic executable, the evidence directory | The embedded manifest, snapshot tags, paths and the node inventory |
+
+Repository-supplied metadata never becomes authority over a filesystem path. Every restore binds each recorded
+dataset path to the trusted declaration and refuses a mismatch (**role remapping**). Disaster recovery does
+**not** depend on the original production datasets still existing: the environment file is only read for the
+declared path strings. For a relocated or lost deployment, give a validated `--recovery-mapping` instead:
+`{"schema":1,"roles":{"<every required dataset>":"/original/absolute/path"},"deployment_files":["/original/env"]}`
+(paths exactly as they were at backup time; `deployment_files` optional but verified when present). The mapping
+names the *original* locations, because Restic stores absolute paths. Files are always restored under
+`<destination>/<original path>`, never to the original location.
+
 ## Dataset model
 
 Coverage is derived by `migration.py` (`backup_coverage_plan`), unchanged: the operator declares `--mode`,
@@ -56,11 +71,34 @@ unambiguous, or the tool refuses before touching the repository.
    opaque label of the independent protection, not a path). The reference is recorded as **declared, not verified**.
    A large-data path overlapping an application dataset is refused so the repository cannot silently absorb media.
    Large media remains byte-for-byte recoverable because it is never transcoded or compressed by this tool.
-4. **Approved exclusions**: `--exclusions-file` `{"schema":1,"exclusions":[{"role","path","reason","approved_by"}]}`;
-   exact relative paths, no patterns, must exist, recorded in the manifest and evidence.
+4. **Approved exclusions**: `--exclusions-file` `{"schema":1,"exclusions":[{"role","path","reason","approved_by"}]}`.
+   Exact, canonical relative paths only (no patterns, `.`/`..`, trailing or doubled slashes or edge whitespace); the
+   path must exist; nested or duplicate entries are refused as ambiguous. Protected state can never be excluded
+   **directly or through a parent directory**: everything in Music staging/downloads, any path with a `BT_backup`
+   component or a `.fastresume`/`.torrent` file, and SQLite/database state (`.db`, `.sqlite*`, `-wal`, `-shm`,
+   `-journal`). Conservative refusal is used where a precise safe subtree cannot be established. There are no default
+   exclusions and caches are never silently dropped. After the backup the snapshot inventory is compared with the
+   manifest (which was computed with the intended exclusions only), so a mismatch with Restic's pattern semantics
+   fails the backup.
 5. **Inapplicable datasets**: reported by role in evidence (`datasets.inapplicable`).
 
 Operator declarations are labelled `operator-declared` / `independently_observed: false` in the evidence.
+
+## What each verification establishes
+
+These are distinct and are reported separately in the evidence; none implies another.
+
+| Guarantee | Established by | Does **not** establish |
+|---|---|---|
+| Source byte-stability | SHA-256 of every dataset and deployment file before and after the snapshot (`source_stability`) | An atomic multi-file snapshot, or that writers were quiescent (a change reverted in between is invisible) |
+| Snapshot/manifest content agreement | `snapshot_identity_verified` (tags, host, paths, stored manifest bytes and a complete node-inventory comparison) and `snapshot_content_verified` (SHA-256 of the bytes Restic stored, streamed from `restic dump`) | That the original application data was complete or consistent |
+| Repository structural integrity | `restic check` (`integrity.level: structure`) | That every pack's data is readable |
+| Full pack-data verification | `restic check --read-data` (`--read-data`, `integrity.level: read-data`) | Application consistency |
+| Operator-declared application consistency | The quiescence, image and large-data declarations | Anything observed: recorded as `operator-declared`, `independently_observed: false` |
+| File restoration verification | `restoration_verified`: restored content, size, mode and directory structure equal the manifest; nothing extra is present | Application acceptance; ownership, ACLs and extended attributes (B-04) |
+| Operational application acceptance | Owner action outside this tool; always `not-granted` here | |
+
+Ordinary `restic check` is **not** equivalent to `restic check --read-data`.
 
 ## Commands
 
@@ -117,22 +155,49 @@ unaccepted snapshot id is noted. Existing snapshots are never deleted, retagged 
 
 ## Restore safeguards
 
-Requires the full 64-hex snapshot id, the expected repository id and the same declaration used to back up. The
-snapshot must carry the Fox Den tag/host and an embedded manifest belonging to it whose datasets equal the required
-set. `restic check` must pass first. The destination must be absolute, symlink-free, and **empty or absent**, and must
-not overlap the repository, evidence, credential, any configured production path (including large data) or any
-recorded production dataset. Restore uses `restic restore --verify --include <role paths>`; files land under
-`<destination>/<original absolute path>`; nothing is moved, overwritten or started, and no Compose stack is launched.
-File restoration is **not** application acceptance.
+Requires the full 64-hex snapshot id, the expected repository id and the same declaration used to back up. Before a
+restore is planned **or** executed (and whatever `--roles` scope is requested) the tool:
+
+1. checks the snapshot carries the Fox Den tag/host and one canonical manifest location, and that its recorded paths equal the manifest's;
+2. validates the manifest against a strict schema (types, canonical forms, hashes, bounds, duplicates and conflicting
+   file/directory records, deployment-file records, images, references, repository association, exact source identity);
+3. binds every recorded dataset path (and optional deployment-file list) to the trusted declaration;
+4. retrieves Restic's node inventory and requires it to equal the manifest exactly (files, sizes, directories, supported
+   node types only, no extra or duplicate entries) apart from Restic's own ancestor directory entries;
+5. runs `restic check` (and `--read-data` when requested).
+
+The destination must be absolute, symlink-free, and **empty or absent**, and must not overlap the repository,
+evidence, credential, any configured production path (including large data) or any recorded production dataset. Its
+identity, emptiness and isolation are re-validated immediately before Restic runs. Restore uses `restic restore
+--verify --include <validated role paths>`; files land under `<destination>/<original absolute path>`; afterwards
+the whole destination tree is compared with the manifest and nothing unexpected may exist. Nothing is moved,
+overwritten or started, and no Compose stack is launched. File restoration is **not** application acceptance.
 
 ## Credential handling
 
 Restic runs with `shell=False`, an **empty inherited environment** (only `PATH`, `HOME`/`TMPDIR` in a private temp
 directory, `LANG`, `RESTIC_PASSWORD_FILE`), `--no-cache`, no password on the command line and stdin closed. Restic's
 stderr is redacted (the secret and key/token patterns) and truncated before being shown or recorded, and evidence
-writing is refused if it would contain the secret. No secret, VPN material or file contents appear in logs, evidence,
+writing is refused if it would contain the secret. Failure handling, including malformed manifests and subprocess
+records, converts every unexpected condition into a controlled non-accepting error without a traceback. No secret, VPN material or file contents appear in logs, evidence,
 PR text or test artifacts. **Keep an independent off-NAS custody copy of the repository password and repository
 identity**: without it the repository is unrecoverable, and a password stored only on the NAS is lost with it.
+
+## Filesystem races and trusted-host assumptions
+
+Validated objects are bound to filesystem identities and re-validated before use: the credential file is opened with
+`O_NOFOLLOW`, checked through its descriptor and re-checked (identity and content digest) before every Restic call;
+the executable and repository (directory and `config`) identities are re-checked before every call; the evidence
+directory is held open and files are written with `dir_fd`, `O_EXCL` and an atomic rename, refusing a replaced
+directory; the restore destination identity is re-checked immediately before restoration. Evidence, repository,
+credential and datasets are overlap-checked **before** any evidence directory or file is created.
+
+This reduces, but does not eliminate, time-of-check/time-of-use races: Restic itself consumes paths, so an attacker
+who can already modify the credential, repository, executable or destination directories between a check and
+Restic's own open is outside what this tool can exclude. The tool assumes a trusted host with no hostile local
+user, credential and evidence directories owned by the invoking user (credential parent directories must not be
+group/world-writable), and no concurrent writer to the repository other than Restic itself. A detected replacement
+is a controlled, non-accepting failure without unsafe writes.
 
 ## Locks and mutation
 

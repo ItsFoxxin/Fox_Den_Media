@@ -233,7 +233,8 @@ def test_real_backup_verify_and_lossless_restore(h: Harness, tmp_path: Path, cap
     evidence = h.backup()
     states = {name: item["status"] for name, item in evidence["dispositions"].items()}
     assert states == {"preflight": "completed", "snapshot_created": "completed",
-                      "snapshot_identity_verified": "completed", "integrity_verified": "completed",
+                      "snapshot_identity_verified": "completed", "snapshot_content_verified": "completed",
+                      "integrity_verified": "completed",
                       "restoration_verified": "not-run", "operational_acceptance": "not-granted"}
     assert evidence["outcome"].startswith("snapshot-verified-pending")
     assert evidence["integrity"] == {"level": "structure", "result": "passed"}
@@ -471,17 +472,17 @@ def test_explicit_exclusions_are_recorded_and_pending_work_cannot_be_excluded(h:
     write([{**item, "role": "music-staging", "path": "pending"}])
     refused(rr.backup, "cannot be excluded", **h.kwargs(exclusions_file=exclusions))
     write([{**item, "role": "qbittorrent-config", "path": "BT_backup"}])
-    refused(rr.backup, "cannot be excluded", **h.kwargs(exclusions_file=exclusions))
+    refused(rr.backup, "protected", **h.kwargs(exclusions_file=exclusions))
     write([{**item, "path": "ca*"}])
-    refused(rr.backup, "without patterns", **h.kwargs(exclusions_file=exclusions))
+    refused(rr.backup, "pattern", **h.kwargs(exclusions_file=exclusions))
     write([{**item, "path": "../x"}])
-    refused(rr.backup, "without patterns", **h.kwargs(exclusions_file=exclusions))
+    refused(rr.backup, "canonical", **h.kwargs(exclusions_file=exclusions))
     write([{**item, "path": "nothing"}])
     refused(rr.backup, "does not exist", **h.kwargs(exclusions_file=exclusions))
     write([{**item, "approved_by": ""}])
-    refused(rr.backup, "approved_by", **h.kwargs(exclusions_file=exclusions))
+    refused(rr.backup, "needs a role", **h.kwargs(exclusions_file=exclusions))
     write([{**item, "role": "jellyfin-config"}])
-    refused(rr.backup, "not a required", **h.kwargs(exclusions_file=exclusions))
+    refused(rr.backup, "not required", **h.kwargs(exclusions_file=exclusions))
     write([item])
     evidence = h.backup(exclusions_file=exclusions)
     assert evidence["exclusions"] == [item]
@@ -544,15 +545,21 @@ def test_corrupted_repository_data_fails_integrity_and_blocks_restore(h: Harness
     with victim.open("r+b") as stream:
         stream.seek(40)
         stream.write(b"\x00corrupted-by-test\x00" * 4)
-    failed = refused(rr.restore, "integrity prerequisite", **h.restore_kwargs(good, tmp_path / "bad", read_data=True))
+    failed = refused(rr.restore, "integrity prerequisite|manifest retrieval|content retrieval", **h.restore_kwargs(good, tmp_path / "bad", read_data=True))
     assert failed and not (tmp_path / "bad").exists()
     record = h.last_evidence()
-    assert record["outcome"] == "failed" and record["integrity"]["result"] == "failed"
-    assert record["dispositions"]["integrity_verified"]["status"] == "failed"
-    refused(rr.backup, "integrity", **h.kwargs(read_data=True))
+    # the corrupted pack may be hit by manifest retrieval before `restic check` runs; either way restore is blocked
+    assert record["outcome"] == "failed"
+    assert record["dispositions"]["restoration_verified"]["status"] != "completed"
+    assert record["dispositions"]["integrity_verified"]["status"] != "completed"
+    refused(rr.backup, "content retrieval|integrity", **h.kwargs(read_data=True))
     last = h.last_evidence()
     assert last["outcome"] == "failed" and last["failure"]["accepted"] is False
-    assert last["dispositions"]["integrity_verified"]["status"] == "failed"
+    # depending on which pack is damaged, corruption is caught by byte-level content verification
+    # or by the `restic check --read-data` prerequisite; it must never be accepted
+    assert "failed" in (last["dispositions"]["snapshot_content_verified"]["status"],
+                        last["dispositions"]["integrity_verified"]["status"])
+    assert last["dispositions"]["integrity_verified"]["status"] != "completed"
 
 
 # ------------------------------------------------------------------ fake wrapper (failure injection)
@@ -627,7 +634,7 @@ def test_fake_integrity_failure_is_not_accepted(h: Harness) -> None:
 @real
 def test_source_changed_during_backup_is_not_accepted(h: Harness) -> None:
     mutate = h.fake("mut", f'[ "$sub" = backup ] && echo late > "{h.data}/portal-config/late.txt"')
-    refused(rr.backup, "changed while", **h.kwargs(restic_binary=mutate))
+    refused(rr.backup, "changed \\(byte-level\\)", **h.kwargs(restic_binary=mutate))
     assert h.last_evidence()["outcome"] == "failed"
 
 

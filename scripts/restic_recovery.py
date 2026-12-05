@@ -7,12 +7,15 @@ stops or starts services, never prunes or applies retention, and never writes to
 dataset. It reuses the migration tooling's deployment declaration, required-dataset coverage and
 exact source identity (B-01/B-02/B-03) instead of defining another selection system.
 
-Operator declarations (writer quiescence, image identities, large-data references) are recorded
-as declarations. Nothing here independently observes container, database or writer state.
+Trust model: operator declarations (environment file or recovery mapping, writer quiescence,
+image identities, large-data references) are recorded as declarations; nothing here observes
+container, database or writer state. Everything read back from a repository (manifest and node
+inventory) is untrusted data, validated by ``restic_safety`` before it can influence a path.
 """
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
 import json
 import os
@@ -21,33 +24,33 @@ import shutil
 import stat
 import subprocess
 import sys
+import tarfile
 import tempfile
 import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 from foxden import ConfigError, load_env
 from migration import (BACKUP_ROLES, LARGE_DATA_ROLES, MODE_INVENTORY_ROLES, PATH_ROLES,
                        backup_coverage_plan, coverage_classification, large_data_roles_for,
                        resolve_source_identity)
+from restic_safety import (GLOB_CHARS, IMAGE_RE, MANIFEST_NAME, MANIFEST_SCHEMA, MAX_MANIFEST_BYTES,
+                           REFERENCE_RE, bind_roles, canonical_abs, canonical_rel, check_exclusion,
+                           file_identity, overlaps, parse_inventory, parse_manifest, sha256_of,
+                           trusted_parent, validate_exclusion_record, validate_inventory)
 
-SUPPORTED_MIN = (0, 16, 0)          # repository format 2 + compression, `restore --verify`
+SUPPORTED_MIN = (0, 16, 0)          # repository format 2 + compression, `restore --verify`, `dump -a tar`
 SUPPORTED_MAX_EXCLUSIVE = (1, 0, 0)  # an unreviewed major version is refused
 REQUIRED_REPOSITORY_FORMAT = 2
 EVIDENCE_SCHEMA = "foxden-restic-evidence/1"
-MANIFEST_SCHEMA = "foxden-restic-manifest/1"
-MANIFEST_NAME = "foxden-recovery-manifest.json"
 DEPLOYMENT_ROLE = "deployment-definitions"
 SNAPSHOT_TAG = "foxden-recovery"
 SNAPSHOT_HOST = "foxden-recovery"
 REPOSITORY_ID_RE = re.compile(r"^[0-9a-f]{64}$")
-IMAGE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/:-]{0,200}@sha256:[0-9a-f]{64}$")
-REFERENCE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:@+-]{2,127}$")
-GLOB_CHARS = set("*?[]\\\x00")
 DEFAULT_RESERVE = 2 * 1024 ** 3
-PHASES = ("preflight", "snapshot_created", "snapshot_identity_verified", "integrity_verified",
-          "restoration_verified", "operational_acceptance")
+PHASES = ("preflight", "snapshot_created", "snapshot_identity_verified", "snapshot_content_verified",
+          "integrity_verified", "restoration_verified", "operational_acceptance")
 ROLE_GROUP = {
     "foxden-secrets": "operator-config", "portal-config": "portal", "music-config": "music",
     "music-staging": "music", "music-downloads": "music", "media-config": "media",
@@ -64,6 +67,14 @@ METADATA_LIMITATIONS = (
     "(comprehensive metadata fidelity remains B-04).",
     "Restoration verification covers content, size, mode and directory structure only.",
 )
+
+
+def _checkpoint(name: str) -> None:
+    """Named points between validation and use. A no-op; tests replace it to inject races."""
+
+
+def _has_pattern_chars(text: str) -> bool:
+    return bool((GLOB_CHARS | {"\x00"}) & set(text))
 
 
 def _now() -> datetime:
@@ -123,21 +134,37 @@ def _parse_time(raw: Any, label: str) -> datetime:
 
 def _load_json(path: Path, label: str) -> Any:
     try:
-        if path.is_symlink() or not path.is_file():
-            raise ConfigError(f"{label} must be a regular file.")
-        return json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError, UnicodeDecodeError) as exc:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise ConfigError(f"{label} must be a regular file.")
+            data = os.read(fd, 1024 * 1024 + 1)
+        finally:
+            os.close(fd)
+        if len(data) > 1024 * 1024:
+            raise ConfigError(f"{label} is too large.")
+        return json.loads(data.decode("utf-8"))
+    except (OSError, ValueError) as exc:
         raise ConfigError(f"{label} is missing or is not valid JSON.") from exc
 
 
 # ---------------------------------------------------------------- evidence
 class Evidence:
-    """One private JSON record per operation, rewritten atomically as dispositions advance."""
+    """One private JSON record per operation, written through a held directory descriptor."""
 
     def __init__(self, directory: Path, operation: str, secrets: list[str]) -> None:
         self.secrets = secrets
+        self.directory = directory
+        self.fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        details = os.fstat(self.fd)
+        if details.st_mode & 0o077 or (hasattr(os, "geteuid") and details.st_uid != os.geteuid()):
+            os.close(self.fd)
+            raise ConfigError("Evidence destination must be owned by the current user and not accessible "
+                              "to group or others (mode 0700).")
+        self.identity = (details.st_dev, details.st_ino)
         self.operation_id = uuid.uuid4().hex
-        self.path = directory / f"restic-{operation}-{self.operation_id}.json"
+        self.name = f"restic-{operation}-{self.operation_id}.json"
+        self.path = directory / self.name
         self.data: dict[str, Any] = {
             "schema": EVIDENCE_SCHEMA, "operation": operation, "operation_id": self.operation_id,
             "started_at": _stamp(), "outcome": "in-progress",
@@ -147,6 +174,18 @@ class Evidence:
                       "Operational acceptance is owner-controlled and is never granted by this tool."],
         }
         self.data["dispositions"]["operational_acceptance"] = {"status": "not-granted", "at": None}
+
+    def check_directory(self) -> None:
+        try:
+            details = os.lstat(self.directory)
+        except OSError as exc:
+            raise ConfigError("The evidence directory disappeared; evidence was not written.") from exc
+        if (details.st_dev, details.st_ino) != self.identity or stat.S_ISLNK(details.st_mode):
+            raise ConfigError("The evidence directory was replaced after validation; evidence was not written.")
+
+    def close(self) -> None:
+        with contextlib.suppress(OSError):
+            os.close(self.fd)
 
     def mark(self, phase: str, status: str) -> None:
         self.data["dispositions"][phase] = {"status": status, "at": _stamp()}
@@ -164,20 +203,28 @@ class Evidence:
         self.data["failure"] = {"phase": current, "message": _redact(str(error), self.secrets, 1500),
                                 "accepted": False}
         self.data["finished_at"] = _stamp()
-        self.save()
+        with contextlib.suppress(ConfigError, OSError):
+            self.save()
 
     def save(self) -> None:
         text = json.dumps(self.data, indent=2, sort_keys=True) + "\n"
         if any(secret and secret in text for secret in self.secrets):
             raise ConfigError("Refusing to write evidence that contains credential material.")
-        temporary = self.path.with_suffix(".tmp")
-        fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as stream:
-            stream.write(text)
-        os.replace(temporary, self.path)
+        self.check_directory()
+        temporary = f".{self.name}.{uuid.uuid4().hex}.tmp"
+        fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600,
+                     dir_fd=self.fd)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                stream.write(text)
+            os.replace(temporary, self.name, src_dir_fd=self.fd, dst_dir_fd=self.fd)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.unlink(temporary, dir_fd=self.fd)
+            raise
 
 
-def _private_directory(raw: Path, label: str) -> Path:
+def _private_directory(raw: Any, label: str) -> Path:
     path = _clean_abs(raw, label)
     if path.exists():
         details = os.lstat(path)
@@ -193,6 +240,23 @@ def _private_directory(raw: Path, label: str) -> Path:
     return path
 
 
+def _declared_paths(values: dict[str, str]) -> list[Path]:
+    result = []
+    for key in PATH_ROLES.values():
+        raw = values.get(key)
+        if isinstance(raw, str) and raw.strip() and not raw.startswith("CHANGE_ME") and os.path.isabs(raw.strip()):
+            result.append(Path(os.path.normpath(raw.strip())))
+    return result
+
+
+def _early_evidence_safety(evidence_dir: Any, protected: list[tuple[Path, str]]) -> None:
+    """Refuse an unsafe evidence destination before anything persistent is created there."""
+    path = _clean_abs(evidence_dir, "Evidence destination")
+    for other, label in protected:
+        if _overlap(path, other):
+            raise ConfigError(f"Unsafe overlap between the evidence destination and {label}.")
+
+
 # ---------------------------------------------------------------- restic runner
 def _version_tuple(text: str) -> tuple[int, int, int]:
     match = re.match(r"^restic (\d+)\.(\d+)\.(\d+)\b", text.strip())
@@ -201,32 +265,119 @@ def _version_tuple(text: str) -> tuple[int, int, int]:
     return int(match[1]), int(match[2]), int(match[3])
 
 
+class Credential:
+    """The credential *reference*: validated through a descriptor and re-validated before each use."""
+
+    def __init__(self, raw: Any) -> None:
+        self.path = _clean_abs(raw, "Credential file", allow_missing=False)
+        trusted_parent(self.path, "Credential file")
+        data, details = self._read()
+        if not stat.S_ISREG(details.st_mode):
+            raise ConfigError("Credential file must be a regular file.")
+        if details.st_mode & 0o077 or (hasattr(os, "geteuid") and details.st_uid != os.geteuid()):
+            raise ConfigError("Credential file must be owned by the current user with mode 0600 or stricter.")
+        if details.st_size == 0 or details.st_size > 4096:
+            raise ConfigError("Credential file is empty or implausibly large.")
+        self.secret = data.decode("utf-8", errors="replace").strip()
+        if not self.secret:
+            raise ConfigError("Credential file contains no credential.")
+        self.identity = file_identity(details)
+        self.digest = hashlib.sha256(data).hexdigest()
+
+    def _read(self) -> tuple[bytes, os.stat_result]:
+        try:
+            fd = os.open(self.path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        except OSError as exc:
+            raise ConfigError("Credential file cannot be opened (missing, replaced or a symlink).") from exc
+        try:
+            return os.read(fd, 4097), os.fstat(fd)
+        finally:
+            os.close(fd)
+
+    def revalidate(self) -> None:
+        data, details = self._read()
+        if file_identity(details) != self.identity or hashlib.sha256(data).hexdigest() != self.digest:
+            raise ConfigError("The credential file was replaced or modified after validation.")
+
+
 class Restic:
-    """Controlled invocations: no shell, empty inherited environment, credential by file reference."""
+    """Controlled invocations: no shell, empty inherited environment, credential by file reference.
 
-    def __init__(self, binary: Path, repository: Path, password_file: Path, workdir: Path,
-                 secrets: list[str]) -> None:
-        self.binary, self.repository, self.secrets = binary, repository, secrets
+    Every invocation re-validates the executable, credential and repository identities. Restic
+    itself consumes paths, so a replacement between this check and Restic's own open cannot be
+    excluded; see the residual-risk notes in the documentation.
+    """
+
+    def __init__(self, binary: Path, repository: Path, credential: Credential, workdir: Path) -> None:
+        self.binary, self.repository, self.credential, self.workdir = binary, repository, credential, workdir
+        self.secrets = [credential.secret]
         self.env = {"PATH": "/usr/bin:/bin", "HOME": str(workdir), "TMPDIR": str(workdir),
-                    "LANG": "C.UTF-8", "RESTIC_PASSWORD_FILE": str(password_file)}
-        self.workdir = workdir
+                    "LANG": "C.UTF-8", "RESTIC_PASSWORD_FILE": str(credential.path)}
+        self.binary_identity = file_identity(os.stat(binary))
+        self.repository_identity = self._repository_state()
 
-    def run(self, args: list[str], *, repo: bool = True, lock: bool = True) -> subprocess.CompletedProcess:
+    def _repository_state(self) -> tuple:
+        try:
+            directory = file_identity(os.lstat(self.repository))
+        except OSError as exc:
+            raise ConfigError("The repository directory disappeared.") from exc
+        try:
+            config = file_identity(os.lstat(self.repository / "config"))
+        except OSError:
+            config = None
+        return directory, config
+
+    def guard(self) -> None:
+        self.credential.revalidate()
+        try:
+            if file_identity(os.stat(self.binary)) != self.binary_identity:
+                raise ConfigError("The Restic executable was replaced or modified after validation.")
+        except OSError as exc:
+            raise ConfigError("The Restic executable disappeared after validation.") from exc
+        if self._repository_state() != self.repository_identity:
+            raise ConfigError("The repository was replaced or its identity changed after validation.")
+
+    def _command(self, args: list[str], repo: bool, lock: bool) -> list[str]:
         command = [str(self.binary)]
         if repo:
             command += ["-r", str(self.repository), "--no-cache"]
             if not lock:
                 command.append("--no-lock")
-        command += args
+        return command + args
+
+    def run(self, args: list[str], *, repo: bool = True, lock: bool = True) -> subprocess.CompletedProcess:
+        self.guard()
         try:
-            return subprocess.run(command, env=self.env, cwd=self.workdir, stdin=subprocess.DEVNULL,
-                                  capture_output=True, shell=False, check=False)
+            return subprocess.run(self._command(args, repo, lock), env=self.env, cwd=self.workdir,
+                                  stdin=subprocess.DEVNULL, capture_output=True, shell=False, check=False)
         except OSError as exc:
             raise ConfigError(f"The Restic executable could not be run: {type(exc).__name__}.") from exc
 
+    @contextlib.contextmanager
+    def stream(self, args: list[str], lock: bool) -> Iterator[subprocess.Popen]:
+        """Stream a command's stdout (for hashing without a disk copy); stderr goes to a private file."""
+        self.guard()
+        errors = tempfile.TemporaryFile(dir=self.workdir)
+        try:
+            proc = subprocess.Popen(self._command(args, True, lock), env=self.env, cwd=self.workdir,
+                                    stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=errors, shell=False)
+        except OSError as exc:
+            errors.close()
+            raise ConfigError(f"The Restic executable could not be run: {type(exc).__name__}.") from exc
+        proc.stderr_file = errors  # type: ignore[attr-defined]
+        try:
+            yield proc
+        finally:
+            with contextlib.suppress(OSError, ValueError):
+                if proc.stdout:
+                    while proc.stdout.read(1024 * 1024):
+                        pass
+            proc.wait()
+            if proc.stdout:
+                proc.stdout.close()
+
     def fail(self, proc: subprocess.CompletedProcess, what: str) -> ConfigError:
-        names = {10: "repository-missing", 11: "repository-locked", 12: "credential-invalid",
-                 130: "interrupted"}
+        names = {10: "repository-missing", 11: "repository-locked", 12: "credential-invalid", 130: "interrupted"}
         code = names.get(proc.returncode, "restic-error")
         text = proc.stderr.decode("utf-8", "replace")
         if code == "restic-error":  # Restic < 0.17 reports these conditions with a generic exit code
@@ -235,11 +386,17 @@ class Restic:
                 code = "credential-invalid"
             elif "is there a repository" in lowered or "unable to open config file" in lowered:
                 code = "repository-missing"
-        detail = _redact(text, self.secrets)
-        return ConfigError(f"Restic {what} failed ({code}, exit {proc.returncode}). {detail}")
+        return ConfigError(f"Restic {what} failed ({code}, exit {proc.returncode}). "
+                           + _redact(text, self.secrets))
+
+    def stream_error(self, proc: subprocess.Popen, what: str) -> ConfigError:
+        errors = proc.stderr_file  # type: ignore[attr-defined]
+        errors.seek(0)
+        text = errors.read(2000).decode("utf-8", "replace")
+        return ConfigError(f"Restic {what} failed (exit {proc.returncode}). " + _redact(text, self.secrets))
 
 
-def validate_binary(raw: Any) -> tuple[Path, str]:
+def validate_binary(raw: Any) -> Path:
     if not isinstance(raw, (str, os.PathLike)) or not os.path.isabs(str(raw)):
         raise ConfigError("The Restic executable must be an explicit absolute path "
                           "(it is never searched for, installed or downloaded).")
@@ -248,7 +405,8 @@ def validate_binary(raw: Any) -> tuple[Path, str]:
         raise ConfigError("The Restic executable is unavailable or not executable.")
     if path.stat().st_mode & (stat.S_IWGRP | stat.S_IWOTH):
         raise ConfigError("The Restic executable must not be group- or world-writable.")
-    return path, ""
+    trusted_parent(path, "The Restic executable")
+    return path
 
 
 def check_version(binary: Path, workdir: Path) -> str:
@@ -260,8 +418,7 @@ def check_version(binary: Path, workdir: Path) -> str:
         raise ConfigError("The Restic executable could not report its version.") from exc
     if proc.returncode != 0:
         raise ConfigError("The Restic executable could not report its version.")
-    text = proc.stdout.decode("utf-8", "replace")
-    version = _version_tuple(text)
+    version = _version_tuple(proc.stdout.decode("utf-8", "replace"))
     if not SUPPORTED_MIN <= version < SUPPORTED_MAX_EXCLUSIVE:
         raise ConfigError("Unsupported Restic version %d.%d.%d; supported: >= %s and < %s."
                           % (*version, ".".join(map(str, SUPPORTED_MIN)),
@@ -269,31 +426,21 @@ def check_version(binary: Path, workdir: Path) -> str:
     return ".".join(map(str, version))
 
 
-def check_credential(raw: Any) -> tuple[Path, str]:
-    """Validate the credential *reference* and return the secret only for redaction."""
-    path = _clean_abs(raw, "Credential file", allow_missing=False)
-    details = os.lstat(path)
-    if not stat.S_ISREG(details.st_mode):
-        raise ConfigError("Credential file must be a regular file.")
-    if details.st_mode & 0o077 or (hasattr(os, "geteuid") and details.st_uid != os.geteuid()):
-        raise ConfigError("Credential file must be owned by the current user with mode 0600 or stricter.")
-    if details.st_size == 0 or details.st_size > 4096:
-        raise ConfigError("Credential file is empty or implausibly large.")
-    secret = path.read_text(encoding="utf-8", errors="replace").strip()
-    if not secret:
-        raise ConfigError("Credential file contains no credential.")
-    return path, secret
+def _json(output: bytes, what: str) -> Any:
+    try:
+        return json.loads(output or b"null")
+    except (ValueError, RecursionError) as exc:
+        raise ConfigError(f"Restic returned an unreadable {what}.") from exc
 
 
 def open_repository(restic: Restic, expected_id: str, *, lock: bool) -> dict[str, Any]:
     proc = restic.run(["cat", "config", "-q"], lock=lock)
     if proc.returncode != 0:
         raise restic.fail(proc, "repository access")
-    try:
-        config = json.loads(proc.stdout)
-    except json.JSONDecodeError as exc:
-        raise ConfigError("Restic returned an unreadable repository configuration.") from exc
-    if config.get("version") != REQUIRED_REPOSITORY_FORMAT:
+    config = _json(proc.stdout, "repository configuration")
+    if not isinstance(config, dict):
+        raise ConfigError("Restic returned an unreadable repository configuration.")
+    if config.get("version") != REQUIRED_REPOSITORY_FORMAT or isinstance(config.get("version"), bool):
         raise ConfigError("Unsupported repository format version; format 2 is required "
                           "(format 1 has no defined compression behaviour). The repository is not "
                           "upgraded or modified by this tool.")
@@ -302,42 +449,64 @@ def open_repository(restic: Restic, expected_id: str, *, lock: bool) -> dict[str
     return {"id": config["id"], "format_version": config["version"]}
 
 
-# ---------------------------------------------------------------- datasets and manifests
+def _snapshot_record(raw: Any) -> dict[str, Any]:
+    if not isinstance(raw, dict) or not isinstance(raw.get("id"), str) or not REPOSITORY_ID_RE.fullmatch(raw["id"]) \
+            or not isinstance(raw.get("short_id", ""), str) or not isinstance(raw.get("hostname"), str) \
+            or not isinstance(raw.get("time"), str) or not isinstance(raw.get("tags", []), list) \
+            or not all(isinstance(tag, str) for tag in raw.get("tags", [])) \
+            or not isinstance(raw.get("paths"), list) or not all(isinstance(p, str) for p in raw["paths"]):
+        raise ConfigError("Restic returned a malformed snapshot record.")
+    return raw
+
+
+# ---------------------------------------------------------------- datasets and trees
 def _walk(root: Path, excluded: set[str]) -> tuple[dict[str, dict[str, Any]], set[str]]:
     files: dict[str, dict[str, Any]] = {}
     directories: set[str] = {""}
     for current, dirs, names in os.walk(root, followlinks=False):
         base = Path(current)
         relative_base = base.relative_to(root).as_posix()
-        for name in list(dirs):
+        for name in sorted(dirs):
             relative = ("" if relative_base == "." else relative_base + "/") + name
+            canonical_rel(relative, "A dataset entry")
             if relative in excluded:
                 dirs.remove(name)
             else:
                 directories.add(relative)
         for name in names:
             relative = ("" if relative_base == "." else relative_base + "/") + name
+            canonical_rel(relative, "A dataset entry")
             if relative in excluded:
                 continue
             details = os.lstat(base / name)
             if not stat.S_ISREG(details.st_mode):
                 raise ConfigError("Recovery datasets may contain only regular files and directories.")
-            files[relative] = {"size": details.st_size, "mode": stat.S_IMODE(details.st_mode),
-                               "mtime_ns": details.st_mtime_ns}
+            files[relative] = {"size": details.st_size, "mode": stat.S_IMODE(details.st_mode)}
     return files, directories
 
 
-def _file_sha256(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as stream:
-        for block in iter(lambda: stream.read(1024 * 1024), b""):
-            digest.update(block)
-    return digest.hexdigest()
+def _tree_matches(root: Path, record: dict[str, Any], excluded: set[str], label: str) -> None:
+    """Byte-level comparison of a directory tree with a manifest dataset record."""
+    if not root.is_dir() or root.is_symlink():
+        raise ConfigError(f"Dataset {label} is missing or not a plain directory.")
+    files, directories = _walk(root, excluded)
+    if set(files) != set(record["files"]) or directories != set(record["directories"]):
+        raise ConfigError(f"Dataset {label} does not match the manifest (missing, extra or changed entries).")
+    for rel, entry in record["files"].items():
+        actual = files[rel]
+        if actual["size"] != entry["size"] or actual["mode"] != entry["mode"] or \
+                sha256_of(root / rel) != entry["sha256"]:
+            raise ConfigError(f"Dataset {label} failed byte-level content or mode verification.")
 
 
-def _glob_free(path: Path, label: str) -> None:
-    if GLOB_CHARS & set(str(path)):
-        raise ConfigError(f"{label} contains characters that Restic would interpret as a pattern.")
+def _file_matches(path: Path, record: dict[str, Any], label: str) -> None:
+    try:
+        details = os.lstat(path)
+    except OSError as exc:
+        raise ConfigError(f"{label} is missing.") from exc
+    if not stat.S_ISREG(details.st_mode) or details.st_size != record["size"] or \
+            stat.S_IMODE(details.st_mode) != record["mode"] or sha256_of(path) != record["sha256"]:
+        raise ConfigError(f"{label} failed byte-level content or mode verification.")
 
 
 def service_groups(required: set[str]) -> set[str]:
@@ -348,32 +517,23 @@ def load_exclusions(path: Path | None, required: set[str], sources: dict[str, Pa
     if path is None:
         return []
     document = _load_json(path, "Exclusions file")
-    items = document.get("exclusions") if isinstance(document, dict) and document.get("schema") == 1 else None
+    items = document.get("exclusions") if isinstance(document, dict) and set(document) == {"schema", "exclusions"} \
+        and document.get("schema") == 1 else None
     if not isinstance(items, list):
         raise ConfigError("Exclusions file must be {schema: 1, exclusions: [...]}.")
-    result, seen = [], set()
+    result: list[dict[str, str]] = []
     for item in items:
-        if not isinstance(item, dict) or set(item) != {"role", "path", "reason", "approved_by"} or \
-                not all(isinstance(value, str) and value.strip() for value in item.values()):
-            raise ConfigError("Every exclusion needs a role, path, reason and approved_by.")
-        role, rel = item["role"], item["path"]
-        if role not in required:
-            raise ConfigError(f"Exclusion for a dataset that is not a required dataset: {role}.")
-        if role in NO_EXCLUSION_ROLES:
-            raise ConfigError(f"Pending or staged work in {role} cannot be excluded.")
-        parts = Path(rel).parts
-        if (not parts or rel.startswith("/") or ".." in parts or "." in parts or GLOB_CHARS & set(rel)
-                or os.path.normpath(rel) != rel):
-            raise ConfigError("Exclusion paths must be exact normalized relative paths without patterns.")
-        if role == "qbittorrent-config" and parts[0] == "BT_backup":
-            raise ConfigError("qBittorrent torrent and resume state cannot be excluded.")
-        if not os.path.lexists(sources[role] / rel):
-            raise ConfigError("An exclusion names a path that does not exist (ambiguous).")
-        if (role, rel) in seen:
-            raise ConfigError("Duplicate exclusion.")
-        seen.add((role, rel))
-        result.append({key: item[key] for key in ("role", "path", "reason", "approved_by")})
-    return result
+        record = validate_exclusion_record(item, required)
+        check_exclusion(record["role"], record["path"], sources[record["role"]], NO_EXCLUSION_ROLES)
+        result.append(record)
+    keys = [(r["role"], r["path"]) for r in result]
+    if len(set(keys)) != len(keys):
+        raise ConfigError("Duplicate exclusion.")
+    for role, rel in keys:
+        if any(other_role == role and other != rel and (rel.startswith(other + "/") or other.startswith(rel + "/"))
+               for other_role, other in keys):
+            raise ConfigError("Nested exclusions are ambiguous; list only the outermost path.")
+    return sorted(result, key=lambda r: (r["role"], r["path"]))
 
 
 def load_quiescence(path: Path, required_groups: set[str], mode: str, with_jellyfin: bool,
@@ -381,9 +541,8 @@ def load_quiescence(path: Path, required_groups: set[str], mode: str, with_jelly
     document = _load_json(path, "Writer-quiescence evidence")
     if not isinstance(document, dict) or document.get("schema") != 1:
         raise ConfigError("Writer-quiescence evidence must be schema 1.")
-    for key in ("declared_by",):
-        if not isinstance(document.get(key), str) or not document[key].strip():
-            raise ConfigError("Writer-quiescence evidence needs a declared_by.")
+    if not isinstance(document.get("declared_by"), str) or not document["declared_by"].strip():
+        raise ConfigError("Writer-quiescence evidence needs a declared_by.")
     declared_at = _parse_time(document.get("declared_at"), "Writer-quiescence declared_at")
     now = _now()
     if declared_at > now + timedelta(minutes=5):
@@ -400,7 +559,7 @@ def load_quiescence(path: Path, required_groups: set[str], mode: str, with_jelly
     if missing:
         raise ConfigError("Writer-quiescence evidence does not cover: " + ", ".join(sorted(missing)) + ".")
     return {"kind": "operator-declared", "independently_observed": False,
-            "sha256": _file_sha256(path), "declared_by": document["declared_by"],
+            "sha256": sha256_of(path), "declared_by": document["declared_by"],
             "declared_at": declared_at.isoformat(), "covers": sorted(set(quiescent))}
 
 
@@ -448,47 +607,111 @@ def _local_repository(raw: Any) -> Path:
     return path
 
 
+# ---------------------------------------------------------------- trusted role mapping
+def declared_roles(values: dict[str, str], mode: str, with_jellyfin: bool, with_browser: bool) -> dict[str, str]:
+    """Trusted role paths from the operator's environment file; production data need not exist."""
+    required = set(coverage_classification(mode, with_jellyfin, with_browser)["required_roles"])
+    result: dict[str, str] = {}
+    for role in sorted(required):
+        raw = values.get(PATH_ROLES[role])
+        if not isinstance(raw, str) or not raw.strip() or raw.strip().startswith("CHANGE_ME"):
+            raise ConfigError(f"Dataset {role} ({PATH_ROLES[role]}) is not declared in the environment file.")
+        result[role] = canonical_abs(raw.strip(), f"Declared path of dataset {role}")
+    for role in sorted(BACKUP_ROLES - required):
+        raw = values.get(PATH_ROLES[role])
+        if isinstance(raw, str) and raw.strip():
+            raise ConfigError(f"Dataset {role} is configured but not part of the declared deployment "
+                              "(ambiguous); declare it or unset the variable.")
+    paths = sorted(result.values())
+    for index, first in enumerate(paths):
+        if any(overlaps(first, second) for second in paths[index + 1:]):
+            raise ConfigError("Declared dataset paths overlap.")
+    return result
+
+
+def load_mapping(path: Path, mode: str, with_jellyfin: bool,
+                 with_browser: bool) -> tuple[dict[str, str], list[str] | None]:
+    """An explicit recovery mapping: the original absolute paths, for a relocated or lost deployment."""
+    required = set(coverage_classification(mode, with_jellyfin, with_browser)["required_roles"])
+    document = _load_json(path, "Recovery mapping")
+    if not isinstance(document, dict) or document.get("schema") != 1 or \
+            not set(document) <= {"schema", "roles", "deployment_files"} or \
+            not isinstance(document.get("roles"), dict) or set(document["roles"]) != required:
+        raise ConfigError("Recovery mapping must be {schema: 1, roles: {<every required dataset>: path}}.")
+    roles = {role: canonical_abs(value, f"Mapped path of dataset {role}") for role, value in document["roles"].items()}
+    paths = sorted(roles.values())
+    for index, first in enumerate(paths):
+        if any(overlaps(first, second) for second in paths[index + 1:]):
+            raise ConfigError("Mapped dataset paths overlap.")
+    files = document.get("deployment_files")
+    if files is not None:
+        if not isinstance(files, list) or not all(isinstance(f, str) for f in files):
+            raise ConfigError("Recovery mapping deployment_files must be a list of paths.")
+        files = sorted(canonical_abs(f, "Mapped deployment file") for f in files)
+    return roles, files
+
+
 # ---------------------------------------------------------------- common preflight
 class Context:
     pass
 
 
-def _common(*, env_file: Path, mode: str, with_jellyfin: bool, with_browser: bool, restic_binary: Any,
-            repository: Any, expected_repository_id: str, password_file: Any, evidence_dir: Path,
-            need_sources: bool, lock: bool) -> Context:
+def _common(*, values: dict[str, str], env_file: Path | None, mode: str, with_jellyfin: bool,
+            with_browser: bool, restic_binary: Any, repository: Any, expected_repository_id: str,
+            password_file: Any, evidence_dir: Path, backup_mode: bool, lock: bool,
+            mapping_file: Path | None = None) -> Context:
     if not isinstance(expected_repository_id, str) or not REPOSITORY_ID_RE.fullmatch(expected_repository_id):
         raise ConfigError("The expected repository identity must be 64 lowercase hexadecimal characters.")
     ctx = Context()
-    ctx.evidence_dir = _private_directory(evidence_dir, "Evidence destination")
-    ctx.values = load_env(env_file.resolve())
-    ctx.env_file = _clean_abs(env_file.resolve(), "Environment file", allow_missing=False)
+    ctx.evidence_dir = _clean_abs(evidence_dir, "Evidence destination")
+    ctx.values = values
+    ctx.env_file = _clean_abs(env_file.resolve(), "Environment file", allow_missing=False) if env_file else None
     classification = coverage_classification(mode, with_jellyfin, with_browser)  # validates deployment
     ctx.mode, ctx.with_jellyfin, ctx.with_browser = mode, with_jellyfin, with_browser
     ctx.classification = classification
     ctx.required = set(classification["required_roles"])
     ctx.groups = service_groups(ctx.required)
-    ctx.plan = backup_coverage_plan(ctx.values, mode, with_jellyfin=with_jellyfin, with_browser=with_browser)
-    ctx.sources = ctx.plan["sources"]
+    ctx.deployment_mapping = None
+    if backup_mode:
+        ctx.plan = backup_coverage_plan(values, mode, with_jellyfin=with_jellyfin, with_browser=with_browser)
+        ctx.sources = ctx.plan["sources"]
+        ctx.trusted = declared_roles(values, mode, with_jellyfin, with_browser)
+        if {role: str(path) for role, path in ctx.sources.items()} != ctx.trusted:
+            raise ConfigError("Declared dataset paths are not canonical real directories; configure the "
+                              "canonical path of each dataset.")
+        guarded = ctx.sources
+    else:
+        if mapping_file is not None:
+            ctx.trusted, ctx.deployment_mapping = load_mapping(mapping_file, mode, with_jellyfin, with_browser)
+        else:
+            ctx.trusted = declared_roles(values, mode, with_jellyfin, with_browser)
+        guarded = {role: Path(path) for role, path in ctx.trusted.items()}
+        ctx.sources = guarded
     ctx.repository = _local_repository(repository)
-    ctx.password_file, ctx.secret = check_credential(password_file)
-    ctx.secrets = [ctx.secret]
+    ctx.credential = Credential(password_file)
+    ctx.password_file = ctx.credential.path
+    ctx.secrets = [ctx.credential.secret]
     for name, path in (("repository", ctx.repository), ("credential file", ctx.password_file),
                        ("evidence destination", ctx.evidence_dir)):
-        _glob_free(path, name)
-        for role, source in ctx.sources.items():
+        if _has_pattern_chars(str(path)):
+            raise ConfigError(f"The {name} path contains characters that Restic would interpret as a pattern.")
+        for role, source in guarded.items():
             if _overlap(path, source):
                 raise ConfigError(f"Unsafe overlap between the {name} and the {role} dataset.")
-    for first, label in ((ctx.repository, "repository"), (ctx.evidence_dir, "evidence destination"),
-                         (ctx.password_file, "credential file")):
-        for second, other in ((ctx.repository, "repository"), (ctx.evidence_dir, "evidence destination"),
-                              (ctx.password_file, "credential file")):
+    labelled = ((ctx.repository, "repository"), (ctx.evidence_dir, "evidence destination"),
+                (ctx.password_file, "credential file"))
+    for first, label in labelled:
+        for second, other in labelled:
             if label != other and _overlap(first, second):
                 raise ConfigError(f"Unsafe overlap between the {label} and the {other}.")
-    ctx.binary, _ = validate_binary(restic_binary)
+    ctx.binary = validate_binary(restic_binary)
     ctx.workdir = Path(tempfile.mkdtemp(prefix="foxden-restic-"))
     os.chmod(ctx.workdir, 0o700)
+    for source in guarded.values():
+        if _overlap(ctx.workdir, source):
+            raise ConfigError("The temporary working directory overlaps a dataset.")
     ctx.version = check_version(ctx.binary, ctx.workdir)
-    ctx.restic = Restic(ctx.binary, ctx.repository, ctx.password_file, ctx.workdir, ctx.secrets)
+    ctx.restic = Restic(ctx.binary, ctx.repository, ctx.credential, ctx.workdir)
     ctx.repo_info = open_repository(ctx.restic, expected_repository_id, lock=lock)
     return ctx
 
@@ -498,58 +721,93 @@ def _cleanup(ctx: Context | None) -> None:
         shutil.rmtree(ctx.workdir, ignore_errors=True)
 
 
-# ---------------------------------------------------------------- backup
-def _fingerprint(sources: dict[str, Path], excluded: dict[str, set[str]]) -> dict[str, Any]:
-    result = {}
-    for role, source in sources.items():
-        files, directories = _walk(source, excluded.get(role, set()))
-        result[role] = ({k: (v["size"], v["mtime_ns"], v["mode"]) for k, v in files.items()}, directories)
-    return result
-
-
-def _expected_nodes(manifest: dict[str, Any]) -> tuple[dict[str, int], set[str]]:
-    files: dict[str, int] = {}
-    directories: set[str] = set()
-    for role in manifest["roles"].values():
-        root = role["path"]
-        directories.add(root)
-        directories.update(f"{root}/{d}" for d in role["directories"] if d)
-        files.update({f"{root}/{rel}": entry["size"] for rel, entry in role["files"].items()})
-    for entry in manifest["deployment_files"]:
-        files[entry["path"]] = entry["size"]
-    return files, directories
-
-
-def _scoped(path: str, roots: list[str]) -> bool:
-    return any(path == root or path.startswith(root + "/") for root in roots)
-
-
-def _list_snapshot(restic: Restic, snapshot_id: str) -> tuple[dict[str, int], set[str]]:
-    proc = restic.run(["ls", "--json", "--long", snapshot_id])
+# ---------------------------------------------------------------- snapshot access
+def _list_snapshot(restic: Restic, snapshot_id: str, lock: bool) -> tuple[dict[str, int], set[str]]:
+    proc = restic.run(["ls", "--json", "--long", snapshot_id], lock=lock)
     if proc.returncode != 0:
         raise restic.fail(proc, "snapshot listing")
-    files: dict[str, int] = {}
-    directories: set[str] = set()
-    for line in proc.stdout.splitlines():
-        node = json.loads(line)
-        if node.get("struct_type") != "node" and node.get("message_type") != "node":
-            continue
-        if node["type"] == "file":
-            files[node["path"]] = node.get("size", 0)
-        elif node["type"] == "dir":
-            directories.add(node["path"])
-        else:
-            files[node["path"]] = -1  # a symlink or special node can never match a manifest
-    return files, directories
+    return parse_inventory(proc.stdout)
 
 
-def _dump_manifest(restic: Restic, snapshot_id: str, path: str) -> bytes:
-    proc = restic.run(["dump", snapshot_id, path])
+def _dump_bytes(restic: Restic, snapshot_id: str, path: str, lock: bool) -> bytes:
+    proc = restic.run(["dump", snapshot_id, path], lock=lock)
     if proc.returncode != 0:
         raise restic.fail(proc, "manifest retrieval")
+    if len(proc.stdout) > MAX_MANIFEST_BYTES:
+        raise ConfigError("The snapshot manifest is too large.")
     return proc.stdout
 
 
+def _find_snapshot(restic: Restic, tag: str, short: Any) -> dict[str, Any]:
+    proc = restic.run(["snapshots", "--json", "--tag", tag])
+    if proc.returncode != 0:
+        raise restic.fail(proc, "snapshot lookup")
+    snapshots = _json(proc.stdout, "snapshot list")
+    if not isinstance(snapshots, list) or len(snapshots) != 1:
+        raise ConfigError("The new snapshot could not be identified uniquely.")
+    record = _snapshot_record(snapshots[0])
+    if isinstance(short, str) and not record["id"].startswith(short):
+        raise ConfigError("The reported snapshot identity does not match the repository record.")
+    return record
+
+
+def verify_snapshot_content(restic: Restic, snapshot_id: str, manifest: dict[str, Any], lock: bool) -> None:
+    """Hash the bytes Restic actually stored (streamed tar dumps) and compare with the manifest."""
+    for name, role in sorted(manifest["roles"].items()):
+        root = role["path"]
+        seen_files: set[str] = set()
+        seen_dirs: set[str] = {""}
+        with restic.stream(["dump", "-a", "tar", snapshot_id, root], lock) as proc:
+            try:
+                with tarfile.open(fileobj=proc.stdout, mode="r|") as tar:
+                    for member in tar:
+                        full = "/" + member.name.strip("/")
+                        if full != root and not full.startswith(root + "/"):
+                            raise ConfigError(f"Snapshot content for {name} contains an entry outside the dataset.")
+                        rel = full[len(root) + 1:]
+                        if member.isdir():
+                            if rel in seen_dirs and rel:
+                                raise ConfigError(f"Snapshot content for {name} has a duplicate directory.")
+                            seen_dirs.add(rel)
+                            continue
+                        entry = role["files"].get(rel)
+                        if not member.isreg() or entry is None or rel in seen_files:
+                            raise ConfigError(f"Snapshot content for {name} contains an unexpected entry.")
+                        stream = tar.extractfile(member)
+                        digest, size = hashlib.sha256(), 0
+                        for block in iter(lambda: stream.read(1024 * 1024), b""):  # type: ignore[union-attr]
+                            digest.update(block)
+                            size += len(block)
+                        if size != entry["size"] or digest.hexdigest() != entry["sha256"] or \
+                                (member.mode & 0o7777) != entry["mode"]:
+                            raise ConfigError(f"Snapshot bytes for dataset {name} differ from the manifest.")
+                        seen_files.add(rel)
+            except tarfile.TarError as exc:
+                with contextlib.suppress(OSError, ValueError):
+                    while proc.stdout.read(1024 * 1024):  # type: ignore[union-attr]
+                        pass
+                if proc.wait() != 0:  # Restic itself failed (for example on corrupted repository data)
+                    raise restic.stream_error(proc, "content retrieval") from None
+                raise ConfigError(f"Snapshot content for {name} could not be read as an archive.") from exc
+            while proc.stdout.read(1024 * 1024):  # type: ignore[union-attr]
+                pass
+            if proc.wait() != 0:
+                raise restic.stream_error(proc, "content retrieval")
+        if seen_files != set(role["files"]) or seen_dirs != set(role["directories"]):
+            raise ConfigError(f"Snapshot content for dataset {name} does not match the manifest.")
+    for item in manifest["deployment_files"]:
+        digest, size = hashlib.sha256(), 0
+        with restic.stream(["dump", snapshot_id, item["path"]], lock) as proc:
+            for block in iter(lambda: proc.stdout.read(1024 * 1024), b""):  # type: ignore[union-attr]
+                digest.update(block)
+                size += len(block)
+            if proc.wait() != 0:
+                raise restic.stream_error(proc, "content retrieval")
+        if size != item["size"] or digest.hexdigest() != item["sha256"]:
+            raise ConfigError("Snapshot bytes of a deployment definition file differ from the manifest.")
+
+
+# ---------------------------------------------------------------- backup
 def backup(*, env_file: Path, mode: str, with_jellyfin: bool = False, with_browser: bool = False,
            restic_binary: Any, repository: Any, expected_repository_id: str, password_file: Any,
            evidence_dir: Path, source_commit: str, images_file: Path, quiescence_file: Path,
@@ -565,14 +823,19 @@ def backup(*, env_file: Path, mode: str, with_jellyfin: bool = False, with_brows
     evidence = None
     ctx = None
     try:
-        # Evidence needs a safe destination first; it is created before anything else can fail.
+        values = load_env(env_file.resolve())
+        protected = [(path, "a configured dataset path") for path in _declared_paths(values)]
+        for raw, label in ((repository, "the repository"), (password_file, "the credential file")):
+            if isinstance(raw, (str, os.PathLike)) and os.path.isabs(str(raw)):
+                protected.append((Path(os.path.normpath(str(raw))), label))
+        _early_evidence_safety(evidence_dir, protected)  # before anything persistent is created
         directory = _private_directory(evidence_dir, "Evidence destination")
         evidence = Evidence(directory, "backup", [])
         evidence.save()
-        ctx = _common(env_file=env_file, mode=mode, with_jellyfin=with_jellyfin, with_browser=with_browser,
-                      restic_binary=restic_binary, repository=repository,
+        ctx = _common(values=values, env_file=env_file, mode=mode, with_jellyfin=with_jellyfin,
+                      with_browser=with_browser, restic_binary=restic_binary, repository=repository,
                       expected_repository_id=expected_repository_id, password_file=password_file,
-                      evidence_dir=evidence_dir, need_sources=True, lock=execute)
+                      evidence_dir=evidence_dir, backup_mode=True, lock=execute)
         evidence.secrets.extend(ctx.secrets)
         _backup_preflight(ctx, evidence, source_commit=source_commit, images_file=images_file,
                           quiescence_file=quiescence_file, large_data_references=large_data_references,
@@ -580,6 +843,8 @@ def backup(*, env_file: Path, mode: str, with_jellyfin: bool = False, with_brows
                           capacity_reserve=capacity_reserve, compression=compression,
                           quiescence_max_age=quiescence_max_age, source_root=source_root)
         evidence.mark("preflight", "completed")
+        _checkpoint("after-preflight")
+        evidence.check_directory()
         print("Preflight completed (operator declarations recorded, not independently verified).")
         print("  datasets covered: " + ", ".join(sorted(ctx.required)))
         print("  separately protected large-data roles: "
@@ -592,7 +857,8 @@ def backup(*, env_file: Path, mode: str, with_jellyfin: bool = False, with_brows
             print(f"Evidence: {evidence.path}")
             return evidence.path
         _backup_execute(ctx, evidence, read_data=read_data, compression=compression)
-        print(f"Snapshot {evidence.data['snapshot']['id']} created, identity verified and integrity checked.")
+        print(f"Snapshot {evidence.data['snapshot']['id']} created; source stability, snapshot/manifest "
+              "agreement and byte content, and integrity were verified.")
         print("This is NOT operational acceptance: restore verification and owner acceptance remain.")
         print(f"Evidence: {evidence.path}")
         return evidence.path
@@ -604,8 +870,15 @@ def backup(*, env_file: Path, mode: str, with_jellyfin: bool = False, with_brows
         if evidence:
             evidence.fail(exc)
         raise
+    except Exception as exc:  # malformed input must fail closed, never as a traceback
+        error = ConfigError(f"Unexpected {type(exc).__name__} while processing input; the operation is not accepted.")
+        if evidence:
+            evidence.fail(error)
+        raise error from None
     finally:
         _cleanup(ctx)
+        if evidence:
+            evidence.close()
 
 
 def _backup_preflight(ctx: Context, evidence: Evidence, *, source_commit: str, images_file: Path,
@@ -615,9 +888,7 @@ def _backup_preflight(ctx: Context, evidence: Evidence, *, source_commit: str, i
     kwargs = {"supplied_commit": source_commit, "require_exact": True}
     identity = resolve_source_identity(source_root, **kwargs) if source_root else resolve_source_identity(**kwargs)
     for role, source in ctx.sources.items():
-        _glob_free(source, f"{role} dataset path")
-        if _overlap(ctx.workdir, source):
-            raise ConfigError("The temporary working directory overlaps a dataset.")
+        canonical_abs(str(source), f"{role} dataset path")
     ctx.large_data = large_data_roles_for(ctx.mode, ctx.with_jellyfin)
     references = parse_large_data(large_data_references, ctx.large_data)
     for large in _large_data_paths(ctx.values):
@@ -636,9 +907,11 @@ def _backup_preflight(ctx: Context, evidence: Evidence, *, source_commit: str, i
     ctx.deployment_files = []
     for raw in [ctx.env_file, *deployment_files]:
         path = _clean_abs(raw, "Deployment definition file", allow_missing=False)
+        canonical_abs(str(path), "Deployment definition file")
         if not path.is_file() or path in ctx.deployment_files:
             raise ConfigError("Deployment definition files must be distinct regular files.")
-        _glob_free(path, "Deployment definition file")
+        if path.name == MANIFEST_NAME:
+            raise ConfigError("A deployment definition file collides with the manifest name.")
         for role, source in ctx.sources.items():
             if _overlap(path, source):
                 raise ConfigError(f"A deployment definition file lies inside the {role} dataset (ambiguous coverage).")
@@ -646,16 +919,15 @@ def _backup_preflight(ctx: Context, evidence: Evidence, *, source_commit: str, i
             if _overlap(path, other):
                 raise ConfigError("A deployment definition file overlaps the repository or evidence destination.")
         ctx.deployment_files.append(path)
-    ctx.walks = {role: _walk(source, excluded.get(role, set())) for role, source in ctx.sources.items()}
-    total = sum(entry["size"] for files, _ in ctx.walks.values() for entry in files.values())
+    ctx.deployment_files.sort(key=str)
+    walks = {role: _walk(source, excluded.get(role, set())) for role, source in ctx.sources.items()}
+    total = sum(entry["size"] for files, _ in walks.values() for entry in files.values())
     total += sum(path.stat().st_size for path in ctx.deployment_files)
-    anchor = ctx.repository
-    free = shutil.disk_usage(anchor).free
+    free = shutil.disk_usage(ctx.repository).free
     # No deduplication or compression benefit is assumed: the whole source size is the worst case.
     if free - total < capacity_reserve:
         raise ConfigError(f"Insufficient repository capacity: worst-case {total} bytes plus a reserve of "
                           f"{capacity_reserve} bytes exceeds the {free} bytes available.")
-    ctx.total_bytes = total
     ctx.identity, ctx.quiescence, ctx.images, ctx.references, ctx.exclusions = (
         identity, quiescence, images, references, exclusions)
     evidence.update(
@@ -681,24 +953,39 @@ def _backup_preflight(ctx: Context, evidence: Evidence, *, source_commit: str, i
 def _build_manifest(ctx: Context, evidence: Evidence) -> dict[str, Any]:
     roles: dict[str, Any] = {}
     for role, source in sorted(ctx.sources.items()):
-        files, directories = ctx.walks[role]
+        files, directories = _walk(source, ctx.excluded.get(role, set()))
         roles[role] = {
             "path": str(source), "directories": sorted(directories),
-            "files": {rel: {"size": meta["size"], "mode": meta["mode"],
-                            "sha256": _file_sha256(source / rel)} for rel, meta in sorted(files.items())}}
-    return {"schema": MANIFEST_SCHEMA, "operation_id": evidence.operation_id, "created_at": _stamp(),
+            "files": {rel: {"size": meta["size"], "mode": meta["mode"], "sha256": sha256_of(source / rel)}
+                      for rel, meta in sorted(files.items())}}
+    deployment = []
+    for path in ctx.deployment_files:
+        details = path.stat()
+        deployment.append({"path": str(path), "size": details.st_size, "mode": stat.S_IMODE(details.st_mode),
+                           "sha256": sha256_of(path)})
+    return {"schema": MANIFEST_SCHEMA, "operation_id": evidence.operation_id,
+            "repository_id": ctx.repo_info["id"], "created_at": _stamp(),
             "source": evidence.data["source"], "deployment": evidence.data["deployment"],
-            "coverage": ctx.classification, "roles": roles,
-            "deployment_files": [{"path": str(path), "size": path.stat().st_size,
-                                  "mode": stat.S_IMODE(path.stat().st_mode), "sha256": _file_sha256(path)}
-                                 for path in ctx.deployment_files],
+            "coverage": ctx.classification, "roles": roles, "deployment_files": deployment,
             "exclusions": ctx.exclusions, "large_data_references": ctx.references,
             "images": ctx.images["images"], "writer_quiescence_sha256": ctx.quiescence["sha256"]}
 
 
+def _verify_sources_unchanged(ctx: Context, manifest: dict[str, Any]) -> None:
+    """Rehash the live sources after the snapshot: bytes must equal the manifest recorded before it.
+
+    Matching before/after digests do not prove the snapshot was atomic or that writers were
+    quiescent (a change that is reverted in between is invisible); the content check that follows
+    ties the snapshot itself to the same digests.
+    """
+    for role, record in manifest["roles"].items():
+        _tree_matches(ctx.sources[role], record, ctx.excluded.get(role, set()), role)
+    for item in manifest["deployment_files"]:
+        _file_matches(Path(item["path"]), item, "A deployment definition file")
+
+
 def _backup_execute(ctx: Context, evidence: Evidence, *, read_data: bool, compression: str) -> None:
     restic = ctx.restic
-    before = _fingerprint(ctx.sources, ctx.excluded)
     manifest = _build_manifest(ctx, evidence)
     manifest_bytes = (json.dumps(manifest, indent=2, sort_keys=True) + "\n").encode()
     manifest_dir = ctx.workdir / "manifest"
@@ -706,62 +993,72 @@ def _backup_execute(ctx: Context, evidence: Evidence, *, read_data: bool, compre
     manifest_path = manifest_dir / MANIFEST_NAME
     manifest_path.write_bytes(manifest_bytes)
     os.chmod(manifest_path, 0o600)
+    manifest_str = canonical_abs(str(manifest_path), "Manifest location")
     exclude_file = ctx.workdir / "excludes.txt"
     lines = [f"{ctx.sources[item['role']]}/{item['path']}" for item in ctx.exclusions]
+    for line in lines:
+        canonical_abs(line, "Exclusion pattern")
     exclude_file.write_text("".join(line + "\n" for line in lines), encoding="utf-8")
     paths = sorted({str(path) for path in ctx.sources.values()} | {str(p) for p in ctx.deployment_files}
-                   | {str(manifest_path)})
-    tags = [SNAPSHOT_TAG, f"foxden-op:{evidence.operation_id}", f"foxden-manifest:{manifest_path}",
+                   | {manifest_str})
+    tags = [SNAPSHOT_TAG, f"foxden-op:{evidence.operation_id}", f"foxden-manifest:{manifest_str}",
             f"foxden-mode:{ctx.mode}", f"foxden-version:{ctx.identity['version']}",
             f"foxden-commit:{ctx.identity['commit']}"]
     command = ["backup", "--json", "--host", SNAPSHOT_HOST, "--compression", compression,
                "--exclude-file", str(exclude_file)]
     for tag in tags:
         command += ["--tag", tag]
+    _checkpoint("before-backup")
     proc = restic.run(command + paths)
     summary = None
     for line in proc.stdout.splitlines():
         try:
             item = json.loads(line)
-        except json.JSONDecodeError:
+        except ValueError:
             continue
-        if item.get("message_type") == "summary":
+        if isinstance(item, dict) and item.get("message_type") == "summary":
             summary = item
+    reported = summary.get("snapshot_id") if isinstance(summary, dict) else None
     if proc.returncode != 0:
         # Exit 3 means Restic stored a snapshot of an INCOMPLETE source read: never accepted.
-        evidence.update(snapshot_unaccepted_id=(summary or {}).get("snapshot_id"))
+        evidence.update(snapshot_unaccepted_id=reported if isinstance(reported, str) else None)
         raise restic.fail(proc, "backup (the result is not an accepted recovery point; "
                                 "existing snapshots were not changed)")
-    if summary is None:
+    if not isinstance(summary, dict):
         raise ConfigError("Restic reported success without a snapshot summary; not accepted.")
     evidence.update(backup_statistics={k: summary.get(k) for k in (
         "files_new", "files_changed", "files_unmodified", "data_added", "data_added_packed",
         "total_bytes_processed")})
-    after = _fingerprint(ctx.sources, ctx.excluded)
-    if after != before:
-        evidence.update(snapshot_unaccepted_id=summary.get("snapshot_id"))
-        raise ConfigError("A dataset changed while the snapshot was being taken; the snapshot is not accepted.")
-    snapshot = _find_snapshot(restic, f"foxden-op:{evidence.operation_id}", summary.get("snapshot_id"))
-    evidence.update(snapshot={"id": snapshot["id"], "short_id": snapshot["short_id"], "time": snapshot["time"],
+    try:
+        _verify_sources_unchanged(ctx, manifest)
+    except ConfigError as exc:
+        evidence.update(snapshot_unaccepted_id=reported if isinstance(reported, str) else None)
+        raise ConfigError("A dataset or deployment definition changed (byte-level) around snapshot creation; "
+                          f"the snapshot is not accepted. {exc}") from None
+    evidence.update(source_stability={"method": "sha256 before and after the snapshot",
+                                      "result": "unchanged", "atomicity_proven": False,
+                                      "quiescence_independently_proven": False})
+    snapshot = _find_snapshot(restic, f"foxden-op:{evidence.operation_id}", reported)
+    evidence.update(snapshot={"id": snapshot["id"], "short_id": snapshot.get("short_id"), "time": snapshot["time"],
                               "tags": sorted(snapshot.get("tags", [])), "host": snapshot["hostname"]})
     evidence.mark("snapshot_created", "completed")
     if (set(snapshot["paths"]) != set(paths) or snapshot["hostname"] != SNAPSHOT_HOST
             or set(tags) - set(snapshot.get("tags", []))):
         raise ConfigError("The snapshot identity does not match the requested operation.")
-    stored = _dump_manifest(restic, snapshot["id"], str(manifest_path))
+    stored = _dump_bytes(restic, snapshot["id"], manifest_str, True)
     if hashlib.sha256(stored).digest() != hashlib.sha256(manifest_bytes).digest():
         raise ConfigError("The manifest stored in the snapshot does not match the one written.")
-    files, directories = _list_snapshot(restic, snapshot["id"])
-    expected_files, expected_dirs = _expected_nodes(manifest)
-    roots = [role["path"] for role in manifest["roles"].values()] + [d["path"] for d in manifest["deployment_files"]]
-    actual_files = {p: s for p, s in files.items() if _scoped(p, roots)}
-    actual_dirs = {p for p in directories if _scoped(p, roots)}
-    if actual_files != expected_files or actual_dirs != expected_dirs:
-        raise ConfigError("The snapshot content does not match the dataset manifest (missing, extra or "
-                          "resized entries).")
+    files, directories = _list_snapshot(restic, snapshot["id"], True)
+    validate_inventory(files, directories, manifest, manifest_str, len(manifest_bytes))
+    evidence.update(inventory={"manifest_agreement": "verified",
+                               "note": "agreement between snapshot and manifest only, not proof that the "
+                                       "original application data was complete"})
     evidence.mark("snapshot_identity_verified", "completed")
-    check = ["check"] + (["--read-data"] if read_data else [])
-    result = restic.run(check)
+    verify_snapshot_content(restic, snapshot["id"], manifest, True)
+    evidence.update(content_verification={"method": "sha256 of Restic-stored bytes (tar dump) vs manifest",
+                                          "result": "matched"})
+    evidence.mark("snapshot_content_verified", "completed")
+    result = restic.run(["check"] + (["--read-data"] if read_data else []))
     evidence.update(integrity={"level": "read-data" if read_data else "structure",
                                "result": "passed" if result.returncode == 0 else "failed"})
     if result.returncode != 0:
@@ -773,58 +1070,16 @@ def _backup_execute(ctx: Context, evidence: Evidence, *, read_data: bool, compre
     evidence.save()
 
 
-def _find_snapshot(restic: Restic, tag: str, short: Any) -> dict[str, Any]:
-    proc = restic.run(["snapshots", "--json", "--tag", tag])
-    if proc.returncode != 0:
-        raise restic.fail(proc, "snapshot lookup")
-    snapshots = json.loads(proc.stdout or "[]")
-    if len(snapshots) != 1 or not REPOSITORY_ID_RE.fullmatch(snapshots[0].get("id", "")):
-        raise ConfigError("The new snapshot could not be identified uniquely.")
-    if isinstance(short, str) and not snapshots[0]["id"].startswith(short):
-        raise ConfigError("The reported snapshot identity does not match the repository record.")
-    return snapshots[0]
-
-
 # ---------------------------------------------------------------- restore
-def _validate_manifest(raw: bytes, snapshot: dict[str, Any], mode: str, with_jellyfin: bool,
-                       with_browser: bool) -> dict[str, Any]:
-    try:
-        manifest = json.loads(raw)
-    except json.JSONDecodeError as exc:
-        raise ConfigError("The snapshot manifest is unreadable.") from exc
-    if not isinstance(manifest, dict) or manifest.get("schema") != MANIFEST_SCHEMA:
-        raise ConfigError("The snapshot manifest schema is unsupported.")
-    if f"foxden-op:{manifest.get('operation_id')}" not in snapshot.get("tags", []):
-        raise ConfigError("The snapshot manifest does not belong to this snapshot.")
-    deployment = manifest.get("deployment") or {}
-    if (deployment.get("mode"), deployment.get("with_jellyfin"), deployment.get("with_browser")) != \
-            (mode, with_jellyfin, with_browser):
-        raise ConfigError("The snapshot was taken for a different deployment declaration.")
-    expected = coverage_classification(mode, with_jellyfin, with_browser)
-    roles = manifest.get("roles")
-    if not isinstance(roles, dict) or set(roles) != set(expected["required_roles"]) or \
-            manifest.get("coverage") != expected:
-        raise ConfigError("The snapshot does not contain every required recovery dataset.")
-    for name, role in roles.items():
-        if not isinstance(role, dict) or not isinstance(role.get("path"), str) or \
-                not os.path.isabs(role["path"]) or not isinstance(role.get("files"), dict) or \
-                not isinstance(role.get("directories"), list):
-            raise ConfigError("The snapshot manifest is malformed.")
-        _glob_free(Path(role["path"]), "A recorded dataset path")
-        for rel, entry in role["files"].items():
-            if rel.startswith("/") or ".." in Path(rel).parts or not isinstance(entry, dict) or \
-                    not isinstance(entry.get("size"), int) or not isinstance(entry.get("mode"), int) or \
-                    not re.fullmatch(r"[0-9a-f]{64}", str(entry.get("sha256", ""))):
-                raise ConfigError("The snapshot manifest is malformed.")
-        for rel in role["directories"]:
-            if not isinstance(rel, str) or rel.startswith("/") or ".." in Path(rel).parts:
-                raise ConfigError("The snapshot manifest is malformed.")
-    return manifest
+def _destination_identity(path: Path) -> tuple:
+    details = os.lstat(path)
+    return (*file_identity(details), details.st_ctime_ns)  # ctime also catches an inode-reusing replacement
 
 
-def _empty_destination(raw: Any, protected: list[tuple[Path, str]]) -> Path:
+def _check_destination(raw: Any, protected: list[tuple[Path, str]]) -> Path:
     path = _clean_abs(raw, "Restore destination")
-    _glob_free(path, "Restore destination")
+    if _has_pattern_chars(str(path)):
+        raise ConfigError("The restore destination contains characters that Restic would interpret as a pattern.")
     resolved = path.resolve()
     for other, label in protected:
         if _overlap(resolved, other):
@@ -837,49 +1092,77 @@ def _empty_destination(raw: Any, protected: list[tuple[Path, str]]) -> Path:
     return path
 
 
-def restore(*, env_file: Path, mode: str, with_jellyfin: bool = False, with_browser: bool = False,
+def restore(*, env_file: Path | None, mode: str, with_jellyfin: bool = False, with_browser: bool = False,
             restic_binary: Any, repository: Any, expected_repository_id: str, password_file: Any,
             evidence_dir: Path, snapshot_id: str, destination: Any, roles: list[str] | None = None,
-            read_data: bool = False, execute: bool = False) -> Path:
+            read_data: bool = False, execute: bool = False, recovery_mapping: Path | None = None) -> Path:
     evidence = None
     ctx = None
     try:
+        if env_file is None and recovery_mapping is None:
+            raise ConfigError("Provide --env (trusted deployment declaration) or --recovery-mapping.")
+        values = load_env(env_file.resolve()) if env_file else {}
+        protected = [(path, "a configured dataset path") for path in _declared_paths(values)]
+        for raw, label in ((repository, "the repository"), (password_file, "the credential file")):
+            if isinstance(raw, (str, os.PathLike)) and os.path.isabs(str(raw)):
+                protected.append((Path(os.path.normpath(str(raw))), label))
+        _early_evidence_safety(evidence_dir, protected)
         directory = _private_directory(evidence_dir, "Evidence destination")
         evidence = Evidence(directory, "restore", [])
         evidence.save()
         if not isinstance(snapshot_id, str) or not REPOSITORY_ID_RE.fullmatch(snapshot_id):
             raise ConfigError("The snapshot must be identified by its full 64-character identity.")
-        ctx = _common(env_file=env_file, mode=mode, with_jellyfin=with_jellyfin, with_browser=with_browser,
-                      restic_binary=restic_binary, repository=repository,
+        ctx = _common(values=values, env_file=env_file, mode=mode, with_jellyfin=with_jellyfin,
+                      with_browser=with_browser, restic_binary=restic_binary, repository=repository,
                       expected_repository_id=expected_repository_id, password_file=password_file,
-                      evidence_dir=evidence_dir, need_sources=False, lock=execute)
+                      evidence_dir=evidence_dir, backup_mode=False, lock=execute, mapping_file=recovery_mapping)
         evidence.secrets.extend(ctx.secrets)
         restic = ctx.restic
-        proc = restic.run(["snapshots", "--json", snapshot_id])
-        if proc.returncode != 0:
+        lock = execute
+        proc = restic.run(["snapshots", "--json", snapshot_id], lock=lock)
+        found = _json(proc.stdout, "snapshot list") if proc.returncode == 0 else []
+        if not isinstance(found, list) or len(found) != 1:
             raise ConfigError("The snapshot is incorrect or unavailable, or is not a Fox Den recovery snapshot.")
-        found = json.loads(proc.stdout or "[]")
-        if len(found) != 1 or found[0].get("id") != snapshot_id or SNAPSHOT_TAG not in found[0].get("tags", []) \
-                or found[0].get("hostname") != SNAPSHOT_HOST:
+        snapshot = _snapshot_record(found[0])
+        if snapshot["id"] != snapshot_id or SNAPSHOT_TAG not in snapshot.get("tags", []) \
+                or snapshot["hostname"] != SNAPSHOT_HOST:
             raise ConfigError("The snapshot is incorrect or unavailable, or is not a Fox Den recovery snapshot.")
-        snapshot = found[0]
-        tag = next((t for t in snapshot["tags"] if t.startswith("foxden-manifest:")), None)
-        if tag is None:
-            raise ConfigError("The snapshot carries no recovery manifest.")
-        manifest = _validate_manifest(_dump_manifest(restic, snapshot_id, tag.split(":", 1)[1]), snapshot,
-                                      mode, with_jellyfin, with_browser)
-        chosen = sorted(manifest["roles"]) + ([DEPLOYMENT_ROLE] if manifest["deployment_files"] else [])
+        tags = [t for t in snapshot["tags"] if t.startswith("foxden-manifest:")]
+        if len(tags) != 1:
+            raise ConfigError("The snapshot carries no unique recovery manifest location.")
+        manifest_path = canonical_abs(tags[0].split(":", 1)[1], "Manifest location")
+        if manifest_path.rsplit("/", 1)[1] != MANIFEST_NAME:
+            raise ConfigError("The manifest location is not a recovery manifest.")
+        files, directories = _list_snapshot(restic, snapshot_id, lock)
+        if manifest_path not in files or files[manifest_path] > MAX_MANIFEST_BYTES:
+            raise ConfigError("The snapshot does not contain a valid recovery manifest.")
+        raw_manifest = _dump_bytes(restic, snapshot_id, manifest_path, lock)
+        if len(raw_manifest) != files[manifest_path]:
+            raise ConfigError("The recovery manifest size differs from the snapshot inventory.")
+        manifest = parse_manifest(raw_manifest, mode=mode, with_jellyfin=with_jellyfin, with_browser=with_browser,
+                                  repository_id=ctx.repo_info["id"], group_names=ctx.groups)
+        if f"foxden-op:{manifest['operation_id']}" not in snapshot["tags"]:
+            raise ConfigError("The snapshot manifest does not belong to this snapshot.")
+        bind_roles(manifest, ctx.trusted, ctx.deployment_mapping)
+        expected_paths = {item["path"] for item in manifest["deployment_files"]}
+        expected_paths |= {role["path"] for role in manifest["roles"].values()} | {manifest_path}
+        if set(snapshot["paths"]) != expected_paths:
+            raise ConfigError("The snapshot's recorded paths do not match its manifest.")
+        # Complete inventory validation applies to every restore, whatever scope is requested.
+        validate_inventory(files, directories, manifest, manifest_path, len(raw_manifest))
+        chosen = sorted(manifest["roles"]) + [DEPLOYMENT_ROLE]
         if roles:
-            if set(roles) - set(chosen) or len(set(roles)) != len(roles):
+            if not all(isinstance(r, str) for r in roles) or set(roles) - set(chosen) or len(set(roles)) != len(roles):
                 raise ConfigError("Requested restore scope names unknown or duplicate datasets.")
             chosen = sorted(roles)
         protected = [(ctx.repository, "the repository"), (ctx.evidence_dir, "the evidence destination"),
                      (ctx.password_file, "the credential file"), (ctx.workdir, "the working directory")]
-        protected += [(Path(os.path.normpath(v)), "a configured production path")
-                      for k, v in ctx.values.items() if k in PATH_ROLES.values() and isinstance(v, str)
-                      and os.path.isabs(v) and v.strip()]
-        protected += [(Path(role["path"]), "a recorded production dataset") for role in manifest["roles"].values()]
-        dest = _empty_destination(destination, protected)
+        protected += [(path, "a configured production path") for path in _declared_paths(values)]
+        protected += [(Path(path), "a trusted production dataset") for path in ctx.trusted.values()]
+        protected += [(Path(item["path"]), "a recorded deployment definition file")
+                      for item in manifest["deployment_files"]]
+        dest = _check_destination(destination, protected)
+        dest_identity = _destination_identity(dest) if dest.exists() else None
         evidence.update(
             deployment=manifest["deployment"], source=manifest["source"],
             repository={"id": ctx.repo_info["id"], "format_version": ctx.repo_info["format_version"],
@@ -889,11 +1172,17 @@ def restore(*, env_file: Path, mode: str, with_jellyfin: bool = False, with_brow
             credential_reference={"kind": "password-file", "mode_checked": True,
                                   "ref_sha256": hashlib.sha256(str(ctx.password_file).encode()).hexdigest()[:16]},
             large_data_references={"declared": manifest["large_data_references"], "verified": False},
-            exclusions=manifest["exclusions"], images={"kind": "operator-declared", "images": manifest["images"],
-                                                       "independently_observed": False})
+            exclusions=manifest["exclusions"],
+            images={"kind": "operator-declared", "images": manifest["images"], "independently_observed": False},
+            recovery_mapping={"source": "recovery-mapping-file" if recovery_mapping else "environment-file",
+                              "roles_bound_to_trusted_declaration": True},
+            inventory={"manifest_agreement": "verified",
+                       "note": "agreement between snapshot and manifest only, not proof that the original "
+                               "application data was complete"})
         evidence.data["dispositions"]["snapshot_identity_verified"] = {"status": "completed", "at": _stamp()}
         evidence.data["dispositions"]["snapshot_created"] = {"status": "not-run", "at": None}
-        check = restic.run(["check"] + (["--read-data"] if read_data else []))
+        evidence.data["dispositions"]["snapshot_content_verified"] = {"status": "not-run", "at": None}
+        check = restic.run(["check"] + (["--read-data"] if read_data else []), lock=lock)
         evidence.update(integrity={"level": "read-data" if read_data else "structure",
                                    "result": "passed" if check.returncode == 0 else "failed"})
         if check.returncode != 0:
@@ -901,6 +1190,8 @@ def restore(*, env_file: Path, mode: str, with_jellyfin: bool = False, with_brow
             raise restic.fail(check, "integrity prerequisite")
         evidence.mark("integrity_verified", "completed")
         evidence.mark("preflight", "completed")
+        _checkpoint("after-preflight")
+        evidence.check_directory()
         print("Restore preflight completed.")
         if not execute:
             evidence.data["dispositions"]["restoration_verified"]["status"] = "not-run"
@@ -909,18 +1200,25 @@ def restore(*, env_file: Path, mode: str, with_jellyfin: bool = False, with_brow
             print("Plan only: nothing was restored. Re-run with --execute to restore into the empty destination.")
             print(f"Evidence: {evidence.path}")
             return evidence.path
-        dest.mkdir(mode=0o700, exist_ok=True)
+        if dest_identity is None:
+            os.mkdir(dest, 0o700)
+            dest_identity = _destination_identity(dest)
         selected = [(name, manifest["roles"][name]) for name in chosen if name != DEPLOYMENT_ROLE]
-        include = [role["path"] for _, role in selected]
-        if DEPLOYMENT_ROLE in chosen:
-            include += [entry["path"] for entry in manifest["deployment_files"]]
+        deployment = manifest["deployment_files"] if DEPLOYMENT_ROLE in chosen else []
+        include = [canonical_abs(role["path"], "Include path") for _, role in selected]
+        include += [canonical_abs(item["path"], "Include path") for item in deployment]
+        _checkpoint("before-restore")
+        # Revalidate identity, emptiness and isolation immediately before Restic consumes the path.
+        if _destination_identity(_clean_abs(dest, "Restore destination", allow_missing=False)) != dest_identity:
+            raise ConfigError("The restore destination was replaced after validation.")
+        _check_destination(dest, protected)
         command = ["restore", snapshot_id, "--target", str(dest), "--verify"]
         for path in include:
             command += ["--include", path]
         proc = restic.run(command)
         if proc.returncode != 0:
             raise restic.fail(proc, "restore (the destination is isolated and may be partial; discard it)")
-        _verify_restored(dest, selected, manifest["deployment_files"] if DEPLOYMENT_ROLE in chosen else [])
+        _verify_restored(dest, selected, deployment)
         evidence.mark("restoration_verified", "completed")
         evidence.update(outcome="restore-verified-application-acceptance-not-established",
                         restore_status="files-verified",
@@ -935,35 +1233,39 @@ def restore(*, env_file: Path, mode: str, with_jellyfin: bool = False, with_brow
         if evidence:
             evidence.fail(ConfigError("Interrupted; the restore is not accepted."))
         raise ConfigError("Interrupted; the restore is not accepted.") from exc
-    except (ConfigError, OSError, json.JSONDecodeError) as exc:
+    except (ConfigError, OSError) as exc:
         if evidence:
             evidence.fail(exc)
-        if isinstance(exc, json.JSONDecodeError):
-            raise ConfigError("Restic returned unreadable output.") from exc
         raise
+    except Exception as exc:  # malformed input must fail closed, never as a traceback
+        error = ConfigError(f"Unexpected {type(exc).__name__} while processing input; the restore is not accepted.")
+        if evidence:
+            evidence.fail(error)
+        raise error from None
     finally:
         _cleanup(ctx)
+        if evidence:
+            evidence.close()
 
 
 def _verify_restored(dest: Path, selected: list[tuple[str, dict[str, Any]]],
                      deployment: list[dict[str, Any]]) -> None:
+    allowed: set[str] = {"/"}
     for name, role in selected:
-        root = dest / role["path"].lstrip("/")
-        if not root.is_dir() or root.is_symlink():
-            raise ConfigError(f"Restored dataset {name} is missing.")
-        files, directories = _walk(root, set())
-        if set(files) != set(role["files"]) or directories != set(role["directories"]) | {""}:
-            raise ConfigError(f"Restored dataset {name} does not match the manifest (missing or extra entries).")
-        for rel, entry in role["files"].items():
-            actual = files[rel]
-            if actual["size"] != entry["size"] or actual["mode"] != entry["mode"] or \
-                    _file_sha256(root / rel) != entry["sha256"]:
-                raise ConfigError(f"Restored dataset {name} failed content or mode verification.")
-    for entry in deployment:
-        path = dest / entry["path"].lstrip("/")
-        if not path.is_file() or path.is_symlink() or _file_sha256(path) != entry["sha256"] \
-                or stat.S_IMODE(path.stat().st_mode) != entry["mode"]:
-            raise ConfigError("A restored deployment definition file failed verification.")
+        _tree_matches(dest / role["path"].lstrip("/"), role, set(), name)
+        allowed |= {role["path"]} | {str(p) for p in Path(role["path"]).parents}
+    for item in deployment:
+        _file_matches(dest / item["path"].lstrip("/"), item, "A restored deployment definition file")
+        allowed |= {item["path"]} | {str(p) for p in Path(item["path"]).parents}
+    roots = [role["path"] for _, role in selected]
+    # Nothing may exist in the destination beyond the approved datasets and their ancestors.
+    for current, dirs, names in os.walk(dest, followlinks=False):
+        for name in [*dirs, *names]:
+            full = "/" + os.path.relpath(os.path.join(current, name), dest).replace(os.sep, "/")
+            if os.path.islink(os.path.join(current, name)):
+                raise ConfigError("The restore destination contains a symlink.")
+            if full not in allowed and not any(full.startswith(root + "/") for root in roots):
+                raise ConfigError("The restore destination contains an unexpected entry.")
 
 
 # ---------------------------------------------------------------- CLI
@@ -972,7 +1274,7 @@ def _parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", required=True)
     for name in ("backup", "restore"):
         command = sub.add_parser(name)
-        command.add_argument("--env", type=Path, required=True)
+        command.add_argument("--env", type=Path, required=(name == "backup"))
         command.add_argument("--mode", choices=tuple(sorted(MODE_INVENTORY_ROLES)), required=True)
         command.add_argument("--with-jellyfin", action="store_true")
         command.add_argument("--with-browser", action="store_true")
@@ -997,6 +1299,8 @@ def _parser() -> argparse.ArgumentParser:
     restore_parser.add_argument("--snapshot-id", required=True)
     restore_parser.add_argument("--destination", required=True)
     restore_parser.add_argument("--roles", action="append", default=None)
+    restore_parser.add_argument("--recovery-mapping", type=Path,
+                                help="validated JSON of the original dataset paths (relocated or lost deployment)")
     return parser
 
 
@@ -1015,7 +1319,8 @@ def main(argv: list[str] | None = None) -> int:
                    capacity_reserve=args.capacity_reserve_bytes, compression=args.compression,
                    quiescence_max_age=timedelta(minutes=args.quiescence_max_age_minutes))
         else:
-            restore(**common, snapshot_id=args.snapshot_id, destination=args.destination, roles=args.roles)
+            restore(**common, snapshot_id=args.snapshot_id, destination=args.destination, roles=args.roles,
+                    recovery_mapping=args.recovery_mapping)
         return 0
     except (ConfigError, OSError) as exc:
         print(f"Restic recovery error: {exc}", file=sys.stderr)
