@@ -36,6 +36,11 @@ def host_probe(tmp_path_factory):
     return rm.probe_capabilities(tmp_path_factory.mktemp("probe"))
 
 
+def chmod(path: Path | str, mode: int) -> None:
+    """Synthetic fixture modes (setuid/setgid/sticky, group/other bits) are the subject under test."""
+    Path(path).chmod(mode)
+
+
 def lenient(**kwargs) -> rm.Policy:
     """Declared-limits policy that a test run can satisfy at either privilege level."""
     declared = frozenset(kwargs.pop("declared_limits", ())) | \
@@ -52,7 +57,7 @@ def need(probe, *keys):
 def write(path: Path, data: bytes = b"data", mode: int = 0o644) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(data)
-    os.chmod(path, mode)
+    chmod(path, mode)
     return path
 
 
@@ -82,7 +87,7 @@ def clone(src: Path, dst: Path) -> None:
         for attr, name in (("acl_access", rm.ACL_ACCESS), ("acl_default", rm.ACL_DEFAULT)):
             if item[attr] is not None:
                 os.setxattr(target, name, bytes.fromhex(item[attr]))
-        os.chmod(target, item["mode"])
+        chmod(target, item["mode"])
         os.utime(target, ns=(item["mtime_ns"], item["mtime_ns"]))
 
 
@@ -107,7 +112,7 @@ def test_t1_exact_special_modes(tmp_path):
     write(root / "setgid", mode=0o2755)
     for name, mode in (("sticky", 0o1777), ("sgdir", 0o2770)):
         (root / name).mkdir()
-        os.chmod(root / name, mode)
+        chmod(root / name, mode)
     entries = rm.capture(root)["entries"]
     assert entries["setuid"]["mode"] == 0o4755
     assert entries["setgid"]["mode"] == 0o2755
@@ -179,7 +184,7 @@ def faithful(tmp_path, host_probe):
     src = tree(tmp_path / "src")
     if host_probe["capabilities"]["hardlink"] == rm.SUPPORTED:
         os.link(src / "plain.txt", src / "linked.txt")
-    os.chmod(src / "empty", 0o2750)
+    chmod(src / "empty", 0o2750)
     if host_probe["capabilities"]["user_xattr"] == rm.SUPPORTED:
         os.setxattr(src / "plain.txt", "user.note", b"v")
     if host_probe["capabilities"]["posix_acl_default"] == rm.SUPPORTED:
@@ -204,11 +209,11 @@ def check_tamper(tmp_path, host_probe, mutate, expect, requires=()):
 
 
 def test_t7_directory_mode(tmp_path, host_probe):
-    check_tamper(tmp_path, host_probe, lambda d: os.chmod(d / "empty", 0o750), ("empty", "mode"))
+    check_tamper(tmp_path, host_probe, lambda d: chmod(d / "empty", 0o750), ("empty", "mode"))
 
 
 def test_t7_file_mode_setuid_bit(tmp_path, host_probe):
-    check_tamper(tmp_path, host_probe, lambda d: os.chmod(d / "plain.txt", 0o4644), ("plain.txt", "mode"))
+    check_tamper(tmp_path, host_probe, lambda d: chmod(d / "plain.txt", 0o4644), ("plain.txt", "mode"))
 
 
 def test_t7_default_acl(tmp_path, host_probe):
@@ -239,7 +244,7 @@ def test_t7_broken_hard_link(tmp_path, host_probe):
         data = (d / "linked.txt").read_bytes()
         os.unlink(d / "linked.txt")
         (d / "linked.txt").write_bytes(data)
-        os.chmod(d / "linked.txt", 0o644)
+        chmod(d / "linked.txt", 0o644)
     src, dst, policy = faithful(tmp_path, host_probe)
     need(host_probe, "hardlink")
     expected = rm.capture(src)
@@ -513,7 +518,7 @@ def rich_record(tmp_path, host_probe):
     src = tree(tmp_path / "t")
     os.setxattr(src / "plain.txt", "user.note", b"v")
     os.link(src / "plain.txt", src / "twin.txt")
-    os.chmod(src / "empty", 0o2750)
+    chmod(src / "empty", 0o2750)
     return rm.capture(src)
 
 
