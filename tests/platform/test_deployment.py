@@ -296,15 +296,23 @@ def test_music_and_media_ci_use_pinned_verified_ffmpeg_and_ffprobe() -> None:
     assert "Install verified FFmpeg and FFprobe test binaries" in music
     assert "Install verified FFmpeg and FFprobe test binaries" in applications
 
-    assert "FFMPEG_ARCHIVE_URL='https://github.com/BtbN/FFmpeg-Builds/releases/download/autobuild-" in installer
-    assert re.search(r"FFMPEG_ARCHIVE_SHA256='[a-f0-9]{64}'$", installer, re.MULTILINE)
+    assert "FFMPEG_VERSION='7:6.1.1-3ubuntu5'" in installer
+    assert re.search(r"FFMPEG_DEB_SHA256='[a-f0-9]{64}'$", installer, re.MULTILINE)
     assert "sha256sum --check -" in installer
-    assert "curl --fail --location --retry 2" in installer
-    assert "--connect-timeout 15 --max-time 240" in installer
-    assert 'install -m 0755 "$ffmpeg_bin" "$bin_dir/ffmpeg"' in installer
-    assert 'install -m 0755 "$ffprobe_bin" "$bin_dir/ffprobe"' in installer
+    assert 'sudo apt-get -o Acquire::Retries=2 update' in installer
+    assert 'apt-get -o Acquire::Retries=2 download "ffmpeg=$FFMPEG_VERSION"' in installer
+    assert 'sudo apt-get -o Acquire::Retries=2 install -y --no-install-recommends "$archive"' in installer
+    assert "dpkg-query -S /usr/bin/ffmpeg" in installer
+    assert "dpkg-query -S /usr/bin/ffprobe" in installer
+    assert 'for codec in mpeg4 aac flac' in installer
+    assert 'run: bash scripts/ci_install_ffmpeg.sh' in workflow
     assert '"$bin_dir" >> "$GITHUB_PATH"' in installer
-    assert "apt-get install" not in workflow
+    assert 'FOX_DEN_CI_FFMPEG_BIN_DIR=%s' in installer
+    assert music.count("bash scripts/ci_assert_ffmpeg_path.sh") == 1
+    assert applications.count("bash scripts/ci_assert_ffmpeg_path.sh") == 2
+    path_assertion = (ROOT / "scripts" / "ci_assert_ffmpeg_path.sh").read_text(encoding="utf-8")
+    assert 'command -v "$binary"' in path_assertion
+    assert 'readlink -f "$actual"' in path_assertion
 
 
 def test_qbittorrent_s6_init_compatible_with_vpn_kill_switch() -> None:

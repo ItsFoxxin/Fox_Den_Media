@@ -38,7 +38,7 @@ The controller also checks resource overrides ending in `_CPUS` or `_MEMORY_LIMI
 | Music | `MUSIC_CONFIG_PATH`, `MUSIC_STAGING_PATH`, `MUSIC_DOWNLOAD_PATH`, `MUSIC_LIBRARY_PATH` | Config/SQLite, staging, inbox, worker library |
 | Movies/TV | `MEDIA_CONFIG_PATH`, `TORRENT_DATA_PATH`, `MEDIA_LIBRARY_PATH` | Config/SQLite, **read-only** downloader payload in Media, writable final library |
 | Managed | `QBIT_CONFIG_PATH`, `GLUETUN_CONFIG_PATH` | qBittorrent application/resume state, VPN state |
-| Optional browser | `BROWSER_CONFIG_PATH`, shared `MUSIC_DOWNLOAD_PATH` | Firefox config and Music download inbox |
+| Optional browser | `BROWSER_CONFIG_PATH`, shared `MUSIC_DOWNLOAD_PATH` | Firefox config (sensitive; backed up as its own `browser-config` role when `migration.py backup --with-browser` is declared, see [recovery](recovery.md#browser-configuration-recovery)) and Music download inbox |
 | Optional Jellyfin | `JELLYFIN_CONFIG_PATH`, `JELLYFIN_CACHE_PATH`, `JELLYFIN_MEDIA_PATH` | Persisted config/cache, **read-only** media; container root `JELLYFIN_MEDIA_CONTAINER_PATH` |
 
 `validate` enforces absolute, existing directories with access and rejects overlapping writable role paths; Jellyfin's read-only media root can intentionally encompass separate music/video library roots. The actual container UID/GID (optionally `MUSIC_*`, `MEDIA_*`, `QBIT_*`, `JELLYFIN_*`) must have host filesystem/ACL access; passing host-user `os.access` checks alone does **not** guarantee runtime writes.

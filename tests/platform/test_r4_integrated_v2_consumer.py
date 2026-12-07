@@ -19,6 +19,7 @@ import pytest
 from scripts import ghcr_digest_security as producer
 from scripts import r4_release_ready as consumer
 from scripts import verify_security_dispositions as verifier
+import lifecycle_fixtures as lf
 from test_ghcr_digest_security import (
     SOURCE, decimal_trivy_fixture, metadata, v2_fixture,
 )
@@ -147,17 +148,11 @@ def evidence(tmp_path, severity="HIGH", status="FIXED"):
             "public_key_pem": public(owner),
         },
     }
-    lifecycle = {
-        "schema_version": 1,
-        "issued_at": utc(now - timedelta(minutes=10)),
-        "expires_at": utc(now + timedelta(hours=12)),
-        "revoked_document_sha256": [], "superseded_document_sha256": [],
-    }
+    owner_lifecycle = lf.owner_state(trust, now=now)
+    lifecycle = owner_lifecycle["lifecycle"]
     trusted = tmp_path / "owner-managed"
     write(trusted / "trust.json", trust)
-    write(trusted / "lifecycle.json", lifecycle)
-    (trusted / "lifecycle.sig").write_text(
-        sign(owner, b"foxden.lifecycle.v1\n", lifecycle), encoding="ascii")
+    write_owner_lifecycle(trusted, owner_lifecycle)
     write(review_dir / "review/dispositions.json", document)
     write(review_dir / "review/signatures.json", signature_doc)
 
@@ -183,8 +178,7 @@ def evidence(tmp_path, severity="HIGH", status="FIXED"):
 
     result = verifier.verify(
         context=context, dispositions=document, signatures=signature_doc,
-        lifecycle=lifecycle,
-        lifecycle_signature=(trusted / "lifecycle.sig").read_text(),
+        **lf.verify_kwargs(owner_lifecycle),
         trust=trust, evidence_dir=scan, proofs_dir=review_dir / "review",
         lock_path=scan / "release-lock.json", scanner=scanner,
         scanner_path=scan / "scanner.json", exceptions=policy,
@@ -209,8 +203,18 @@ def evidence(tmp_path, severity="HIGH", status="FIXED"):
         "lock": json.loads(lock_path.read_text()), "review": review_dir,
         "scan": scan, "final": final, "trust": trusted, "owner": owner,
         "lifecycle": lifecycle, "output": tmp_path / "r4-output",
+        "owner_lifecycle": owner_lifecycle, "trust_doc": trust, "now": now,
         "source_policy": source_policy, "reports": reports,
     }
+
+
+def write_owner_lifecycle(trusted, state):
+    """Owner-managed delivery copies plus source policy and ledger snapshot."""
+    write(trusted / "lifecycle.json", state["lifecycle"])
+    (trusted / "lifecycle.sig").write_text(state["lifecycle_signature"],
+                                           encoding="ascii")
+    write(trusted / "key-policy.json", state["key_policy"])
+    write(trusted / "ledger.json", state["ledger"])
 
 
 def accept(case, **changes):
@@ -223,6 +227,8 @@ def accept(case, **changes):
         review_dir=case["review"], trust_path=case["trust"] / "trust.json",
         lifecycle_path=case["trust"] / "lifecycle.json",
         lifecycle_signature_path=case["trust"] / "lifecycle.sig",
+        key_policy_path=case["trust"] / "key-policy.json",
+        ledger_path=case["trust"] / "ledger.json",
     )
     inputs.update(changes)
     return consumer.revalidate_independent_dispositions(**inputs)
@@ -265,6 +271,8 @@ def test_real_integrated_v2_verifier_to_r4_signed_handoff(tmp_path, severity, st
     "missing-proof", "missing-owner", "missing-lifecycle", "stale-lifecycle",
     "revoked-lifecycle", "tampered-lifecycle-signature",
     "tampered-review", "unresolved-high",
+    "rolled-back-lifecycle", "unpinned-lifecycle-key", "missing-ledger",
+    "missing-key-policy", "lifecycle-v1",
 ])
 def test_real_integrated_consumer_rejects_broken_security_evidence(
     tmp_path, mutation,
@@ -309,17 +317,32 @@ def test_real_integrated_consumer_rejects_broken_security_evidence(
         write(path, sigs)
     elif mutation == "missing-lifecycle":
         (case["trust"] / "lifecycle.json").unlink()
-    elif mutation in ("stale-lifecycle", "revoked-lifecycle"):
-        lifecycle = case["lifecycle"]
-        if mutation == "stale-lifecycle":
-            lifecycle["expires_at"] = utc(datetime.now(timezone.utc) - timedelta(minutes=1))
-        else:
-            lifecycle["revoked_document_sha256"] = [
-                verifier.canonical_digest(case["document"])]
-        write(case["trust"] / "lifecycle.json", lifecycle)
-        (case["trust"] / "lifecycle.sig").write_text(
-            sign(case["owner"], b"foxden.lifecycle.v1\n", lifecycle),
-            encoding="ascii")
+    elif mutation == "stale-lifecycle":
+        write_owner_lifecycle(case["trust"], lf.owner_state(
+            case["trust_doc"], now=datetime.now(timezone.utc) - timedelta(hours=13)))
+    elif mutation == "revoked-lifecycle":
+        write_owner_lifecycle(case["trust"], lf.owner_state(
+            case["trust_doc"], now=datetime.now(timezone.utc),
+            revoke=[verifier.canonical_digest(case["document"])]))
+    elif mutation == "rolled-back-lifecycle":
+        # Valid, unexpired, correctly signed record 1 while the independent
+        # ledger head is record 2 (which revokes the document).
+        state = lf.extend(case["owner_lifecycle"],
+                          issued_at=datetime.now(timezone.utc) - timedelta(minutes=5),
+                          revoke=[verifier.canonical_digest(case["document"])])
+        write(case["trust"] / "ledger.json", state["ledger"])
+    elif mutation == "unpinned-lifecycle-key":
+        other = lf.owner_state(case["trust_doc"], now=datetime.now(timezone.utc))
+        write(case["trust"] / "key-policy.json", other["key_policy"])
+    elif mutation == "missing-ledger":
+        (case["trust"] / "ledger.json").unlink()
+    elif mutation == "missing-key-policy":
+        (case["trust"] / "key-policy.json").unlink()
+    elif mutation == "lifecycle-v1":
+        legacy = {"schema_version": 1, "issued_at": case["lifecycle"]["issued_at"],
+                  "expires_at": case["lifecycle"]["expires_at"],
+                  "revoked_document_sha256": [], "superseded_document_sha256": []}
+        write(case["trust"] / "lifecycle.json", legacy)
     elif mutation == "tampered-lifecycle-signature":
         (case["trust"] / "lifecycle.sig").write_text(
             base64.b64encode(b"\0" * 64).decode(), encoding="ascii")
@@ -353,8 +376,7 @@ def test_signed_v2_contract_rejects_unknown_and_nonempty_exception(tmp_path):
             context=case["context"],
             dispositions=case["document"], signatures=verifier.load_json(
                 case["review"] / "review/signatures.json"),
-            lifecycle=case["lifecycle"],
-            lifecycle_signature=(case["trust"] / "lifecycle.sig").read_text(),
+            **lf.verify_kwargs(case["owner_lifecycle"]),
             trust=verifier.load_json(case["trust"] / "trust.json"),
             evidence_dir=case["scan"], proofs_dir=case["review"] / "review",
             lock_path=case["scan"] / "release-lock.json",

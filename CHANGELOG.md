@@ -1,5 +1,55 @@
 # Changelog
 
+## 0.9.13 - 2026-12-05
+
+### Fixed
+
+- Fixes #109: Cover persistent browser configuration in recovery backups. `BROWSER_CONFIG_PATH` (the optional browser profile's `/config`) was missing from the migration utility's role tables, so a browser-enabled deployment could be backed up without its browser state. The deployment declaration now includes `--with-browser` (matching `foxden.py --browser`; Music modes only) for `backup`, `host-inventory`, `readiness` and the rehearsal preparation checks, and a new `browser-config` recovery role becomes a required dataset when it is declared. Missing, blank, placeholder, relative, nonexistent, inaccessible, invalid, symlinked, root or overlapping browser paths are refused before any archive is created, in dry run and execution alike. Browser state configured without the declaration is refused as ambiguous, and an empty valid directory is covered.
+
+### Validation and rollback
+
+- New backups record coverage schema 2 (adds `with_browser` and `browser`). Pre-B-02 archives still report `coverage: not-recorded` and schema 1 (0.9.12) archives are validated against their own historical role definitions and report browser coverage as `not-recorded`; checksum and integrity checks are unchanged. `prepare-rehearsal` always uses an isolated browser configuration path (the restored copy when archived, never the production value) and `--require-browser` refuses recovery points that did not record browser coverage.
+- Readiness with `--with-browser` now validates the full declared browser role (including an absent or blank variable, invalid, overlapping and unsupported-mode cases) and can reach `CUTOVER_READY` only with it, the verified source identity and every evidence gate; `host-inventory --with-browser` reports validated browser recoverability separately from role presence.
+- Also fixes an uncaught `RuntimeError` for a `~user` path whose home directory cannot be resolved; it is now a controlled `not-absolute` refusal.
+- Regression tests use synthetic browser data only; permission cases run as an unprivileged uid. No NAS, real backup, restore or Restic is involved. The CI synthetic CLI rehearsal now also covers a browser-enabled backup, verification and `prepare-rehearsal --require-browser`.
+- Roll back through a separately reviewed source revision; no runtime image, NAS state or production service changes.
+
+## 0.9.12 - 2026-12-04
+
+### Fixed
+
+- Fixes #107: Enforce required backup dataset coverage. `backup_sources()` silently dropped blank, absent or missing application state, so an incomplete archive could be represented as a complete recovery point. `migration.py backup` now requires a declared `--mode` (and `--with-jellyfin` for the optional profile), derives the required recovery datasets from the supported deployment modes, and refuses in both dry-run and execution, before any archive is created, when a required dataset is missing, blank, non-directory, inaccessible, unreadable, symlinked or ambiguously configured.
+
+### Validation and rollback
+
+- Empty valid directories remain covered, large-data roles stay separate, diagnostics name roles and variables without paths or values, new manifests record an additive `coverage` object, and pre-existing archives still verify and restore but are reported as `coverage: not-recorded` rather than complete. B-01 exact source identity, checksum/integrity, overlap and unsafe-path protections are unchanged.
+- Regression tests use disposable synthetic fixtures only (permission cases run as an unprivileged uid); no NAS, real backup or restore is involved. The CI synthetic CLI rehearsal now declares `--mode full-managed` with every required role.
+- Roll back through a separately reviewed source revision; no runtime image, NAS state or production service changes.
+
+## 0.9.11 - 2026-12-04
+
+### Fixed
+
+- Fixes #105: Bind recovery metadata to the actual reviewed source. Backup manifests and readiness reports no longer record the stale hard-coded platform version 0.9.1 or default to an unknown commit; the version comes from the source tree VERSION and the commit from the clean Git checkout HEAD, and a supplied SHA that does not match is rejected.
+
+### Validation and rollback
+
+- Add `--require-exact-source` for acceptance-grade backup and readiness: it rejects unknown, malformed, mismatched, dirty, untracked/ignored-source (outside a narrow inert-operational policy), hidden-tracked-state, Git-inspection-failure and unverifiable (exported or packaged) identities. Readiness returns `CUTOVER_READY` only for a verified source identity and evidence bound to its exact version and commit; otherwise it is `grade: diagnostic` and `BLOCKED`. Existing schema 2 manifests, including historical 0.9.1/unknown ones, still verify and restore unchanged, and restore reports now separate the historical backup source from the current restore utility version.
+- Regression tests use disposable synthetic Git repositories and fixtures only; no NAS, real backup or restore is involved.
+- Roll back through a separately reviewed source revision; no runtime image, NAS state or production service changes.
+
+## 0.9.10 - 2026-12-04
+
+### Fixed
+
+- Fixes #102: Restore the shared CI FFmpeg/FFprobe installer using Ubuntu's signed, versioned and checksum-verified package instead of short-lived autobuilds.
+
+### Validation and rollback
+
+- Verify the package hash, both binary versions and required codecs; route downstream tests to the verified executables and reject unsupported platforms or invalid packages without a system-binary fallback.
+- Validate synthetic installer failure cases, real audio, Portal/Media and downstream container CI at the corrected draft PR head.
+- Roll back through a separately reviewed source revision; no application runtime image, NAS state or production service is changed by this CI tooling patch.
+
 ## 0.9.9 - 2026-11-11
 
 ### Fixed

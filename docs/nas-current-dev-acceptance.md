@@ -128,13 +128,17 @@ Runtime network mode should resolve to a *container namespace* for rehearsal Glu
 - [ ] **G03 [ONSITE] Empty restore.** Restore archive to another **empty** isolated destination with restore-rehearsal --execute. Check byte hashes, ownership, schema/data counts and synthetic payload mapping; start compatible versions *only* on restored copy. **PASS:** same bytes and clean state. **FAIL:** nonempty target, missing secret, incompatible DB or unsafe paths. **Evidence:** private restore JSON, comparison and boot proof.
 - [ ] **G04 [ONSITE] Actual rollback rehearsal.** Preserve failed test logs, close test ingress to writes, stop all new test writers, run rollback-rehearsal into a third empty root from *pre-upgrade* snapshot, then start prior compatible images against restored old data. Validate Portal/Music/Media/Jellyfin counts, client access and qBittorrent VPN isolation; record measured RTO/RPO and approval. **PASS:** prior stack operational from intact backup. **FAIL:** any unrestoreable state, lost history or keys. **Evidence:** rollback report, hashes, timed sign-off.
 
+Acceptance-grade runs must use a clean dedicated checkout of the exact approved commit and `python -B` (see [recovery](recovery.md#recovery-metadata-source-identity)). `--require-exact-source` rejects ambiguous trees; a verified checkout is local inspection, not upstream attestation or owner approval, and the tree must not change during the run. Record the commit actually used (not GitHub's synthetic PR merge SHA).
+
 Migration CLI examples (the second, fourth and fifth commands **write** only in the separately authorized isolated rehearsal; replace ALL placeholders, do NOT run now):
 
-    python scripts/migration.py backup --env "$REHEARSAL_ENV" --destination /ABSOLUTE/PRIVATE/acceptance-backups
-    python scripts/migration.py backup --env "$REHEARSAL_ENV" --destination /ABSOLUTE/PRIVATE/acceptance-backups --source-commit EXACT_APPROVED_SHA --writers-stopped --execute
-    python scripts/migration.py verify /ABSOLUTE/PRIVATE/acceptance-backups/foxden-state-TIMESTAMP.tar.gz
-    python scripts/migration.py restore-rehearsal /ABSOLUTE/PRIVATE/acceptance-backups/foxden-state-TIMESTAMP.tar.gz --destination /ABSOLUTE/EMPTY/restore --report /ABSOLUTE/PRIVATE/reports/restore.json --execute
-    python scripts/migration.py rollback-rehearsal /ABSOLUTE/PRIVATE/acceptance-backups/foxden-state-TIMESTAMP.tar.gz --destination /ABSOLUTE/EMPTY/rollback --report /ABSOLUTE/PRIVATE/reports/rollback.json --execute
+    python -B scripts/migration.py backup --mode full-managed --env "$REHEARSAL_ENV" --destination /ABSOLUTE/PRIVATE/acceptance-backups
+    python -B scripts/migration.py backup --mode full-managed --env "$REHEARSAL_ENV" --destination /ABSOLUTE/PRIVATE/acceptance-backups --source-commit EXACT_APPROVED_SHA --require-exact-source --writers-stopped --execute
+    python -B scripts/migration.py verify /ABSOLUTE/PRIVATE/acceptance-backups/foxden-state-TIMESTAMP.tar.gz
+
+(Add `--with-jellyfin` to every `backup` command above when the optional Jellyfin profile is part of the declared deployment, and `--with-browser` when the optional browser profile is deployed (its `BROWSER_CONFIG_PATH` is then a required, private, sensitive dataset); omit each only if that profile is not deployed. For a browser-enabled `prepare-rehearsal` add `--require-browser`.)
+    python -B scripts/migration.py restore-rehearsal /ABSOLUTE/PRIVATE/acceptance-backups/foxden-state-TIMESTAMP.tar.gz --destination /ABSOLUTE/EMPTY/restore --report /ABSOLUTE/PRIVATE/reports/restore.json --execute
+    python -B scripts/migration.py rollback-rehearsal /ABSOLUTE/PRIVATE/acceptance-backups/foxden-state-TIMESTAMP.tar.gz --destination /ABSOLUTE/EMPTY/rollback --report /ABSOLUTE/PRIVATE/reports/rollback.json --execute
 
 Never run an older Jellyfin image against a DB upgraded by a newer candidate. Never use docker compose down -v, prune, recursive chown/chmod or delete existing Test57/Test51/production data for rollback.
 

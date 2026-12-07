@@ -1,0 +1,31 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Fox Den pinned owner lifecycle-signing key policy v1",
+  "description": "security/disposition-owner-keys.json. An empty key list is the unprovisioned, fail-closed state. Keys are never removed; use revoked_from_sequence.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "repository", "purpose", "policy_version", "keys"],
+  "properties": {
+    "schema_version": {"const": 1},
+    "repository": {"const": "ItsFoxxin/Fox_Den_Media"},
+    "purpose": {"const": "foxden.lifecycle-signing.v1"},
+    "policy_version": {"type": "integer", "minimum": 1},
+    "keys": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["key_id", "algorithm", "public_key_raw_hex", "fingerprint_sha256",
+                     "valid_from_sequence", "revoked_from_sequence"],
+        "properties": {
+          "key_id": {"type": "string", "pattern": "^[a-z0-9][a-z0-9._-]{2,63}$"},
+          "algorithm": {"const": "ed25519"},
+          "public_key_raw_hex": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+          "fingerprint_sha256": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"},
+          "valid_from_sequence": {"type": "integer", "minimum": 1},
+          "revoked_from_sequence": {"type": ["integer", "null"], "minimum": 2}
+        }
+      }
+    }
+  }
+}

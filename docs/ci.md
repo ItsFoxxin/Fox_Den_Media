@@ -44,6 +44,50 @@ docker compose --env-file deploy/examples/full-managed.env.example -f deploy/com
 
 Do not commit generated reports, temporary secrets, real environment files or production paths.
 
+## CI FFmpeg test binaries
+
+`scripts/ci_install_ffmpeg.sh` installs the Ubuntu Noble `ffmpeg`
+`7:6.1.1-3ubuntu5` package on the Linux amd64 CI runner. Ubuntu's signed
+`noble/universe` repository index records the package as
+`pool/universe/f/ffmpeg/ffmpeg_6.1.1-3ubuntu5_amd64.deb` (1,878,920 bytes)
+with SHA-256 `1a23baace5f2688a47e28119aedae6993cd638e6279a7227dfc52d9a337a1c17`.
+Apt verifies signed repository metadata and dependency hashes; the installer
+also verifies the downloaded `.deb` against that pinned SHA-256 before invoking
+APT to install it. It verifies the package version, ownership of both binaries,
+reported FFmpeg/FFprobe versions, and the MPEG-4, AAC and FLAC encoders. This
+is disposable CI test tooling only, not a production runtime package.
+The installer links both verified binaries into a persistent runner-local
+directory and prepends it through `GITHUB_PATH`; package-download cleanup does
+not remove that directory. Immediately before Music tests for both Python
+versions and the Movies/TV and Portal suites, `scripts/ci_assert_ffmpeg_path.sh`
+logs the effective paths and fails if either executable resolves elsewhere.
+This detects a later workflow step that changes PATH precedence.
+
+The previous third-party `publicala/ffmpeg-static` mirror remains an historical
+candidate. Direct retrieval of John Van Sickle's original archive and MD5
+returned HTTP 403 on 2026-12-04, so the mirror's byte equivalence to that
+publisher could not be independently established. The Ubuntu package avoids
+that unresolved mirror provenance claim and does not extract an arbitrary
+tar archive. Its GNU GPL version and Ubuntu package distribution terms remain
+those of the Ubuntu archive; no binary is republished by this project.
+
+To update, choose a versioned Ubuntu package for the supported runner release.
+Check the signed Ubuntu Packages index, exact package path, size and SHA-256,
+then update version, filename, hash and version assertions together. Run the
+installer regression suite, a clean Ubuntu runner install, real-audio tests and
+full CI. APT dependencies are selected from the runner's signed repositories
+at install time, so their exact versions can change; record them if an exact
+dependency inventory is needed. This is less reproducible than a full package
+lock, but package provenance is authenticated by Ubuntu's APT metadata.
+
+If the versioned package disappears, its hash changes, a binary is missing or
+a required codec is unavailable, installation fails. Recover by reviewing a
+new package version and its signed index; never fall back to whatever FFmpeg
+is preinstalled. Ubuntu Noble's repository is maintained for its supported
+life, but permanent retention of a specific historical package is not
+guaranteed. The 0.9.13 Compose image defaults in this draft reference images
+that have not been published; they do not authorize image publication or use.
+
 ## Version and release process
 
 At the verified 2026-11-12 protected `dev` baseline `4df56bf467055e10d1406fec160693316dfcbeb8`, root `VERSION` is **`0.9.9`** (the earlier `0.9.6` at `9d770faa…` is historical only). [`scripts/check_release.py`](../scripts/check_release.py) verifies semantic version format, the Media image tag in Compose, bold README version, dated [changelog](../CHANGELOG.md), and Dockerfile version copy. For a stable promotion it can additionally compare `--base` against an earlier commit and enforce an increase; it can check JUnit report skip/failure policy with `--reports`. `apps/media/VERSION` remains part of the image build.

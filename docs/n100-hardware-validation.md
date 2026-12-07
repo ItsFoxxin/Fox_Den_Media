@@ -10,7 +10,7 @@ The 2026-11-03 Ugreen inventory found `/dev/dri/card0` at group 44 and
 ## Read-only discovery
 
 ```bash
-python scripts/migration.py hardware-inventory --output private-reports/n100-hardware.json
+python -B scripts/migration.py hardware-inventory --output private-reports/n100-hardware.json
 ls -l /dev/dri
 getent group video
 getent group render
