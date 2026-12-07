@@ -170,7 +170,8 @@ duplicate, missing, altered or symlinked proofs, or missing signed-map
 entries, fail closed. No unsigned sidecar and no competing R5 schema
 are introduced.
 
-**Owner-state freshness versus monotonic continuity (F-04):** R4 requires a
+**Owner-state freshness versus monotonic continuity (F-04; superseded in
+source by Issue #99, see [owner lifecycle v2](security/owner-lifecycle-v2.md)):** R4 requires a
 separately provisioned protected read-only credential
 'SECURITY_DISPOSITION_STATE_READ_TOKEN' to re-fetch GitHub Actions
 repository variables and compare the owner-managed trust/lifecycle values
@@ -347,20 +348,27 @@ responses, preventing silent overwrite/rebuild of that component. However,
 following a partially successful dispatch, another run could still publish
 previously absent component tags using the unchanged source GO, while jobs
 for existing tags fail. This is an **operational retry authorization
-limitation**, not an enforced single-use guarantee. The owner must revoke or
-disable the old authorization after dispatch, inspect partial digests and
-explicitly authorize a scoped recovery plan before retrying. The existing
-operating rule is 'dispatch once'; automatic one-shot consumption or
-per-run authorization is NOT IMPLEMENTED. No force push, retag, second
+limitation**, not an enforced single-use guarantee. Because R3 rechecks
+the newest owner directive immediately before its writes, revoking right
+after dispatch would abort the authorized run. **Temporary operating
+procedure (until the post-1.0.0 R3 hardening):** dispatch once; post
+`GHCR-CANDIDATE-REVOKE <source-sha>` as soon as that run reaches a terminal
+state (success, failure or cancellation) and before any other dispatch;
+then inspect partial digests and explicitly authorize a scoped recovery
+plan before retrying. Automatic one-shot consumption or per-run
+authorization is NOT IMPLEMENTED. No force push, retag, second
 dispatch or GO authorization-model redesign is approved here. Any mandatory
 one-shot enforcement requires separately authorized scoped design/review.
 
 **F-04 — independent lifecycle continuity.** Owner-variable equality and
-signed freshness/expiry/revocation are NOT an externally anchored monotonic
-history. A coordinated rollback of all variables can replay a prior valid
-unexpired snapshot. Independent lifecycle continuity is **PENDING — NOT
-OPERATIONALLY VERIFIED**, pending a separately approved authoritative
-continuity mechanism and review.
+signed freshness/expiry/revocation alone are NOT an anchored monotonic
+history. Issue #99 adds pinned owner lifecycle-signing keys in protected
+source and the append-only `refs/tags/lifecycle/v2/` ledger; every lifecycle
+acceptance point now requires the delivered lifecycle to equal the verified
+ledger head ([owner lifecycle v2](security/owner-lifecycle-v2.md)).
+Independent lifecycle continuity remains **PENDING — NOT OPERATIONALLY
+VERIFIED** until the owner provisions the key, ledger and rulesets and an
+independent review completes.
 
 **Security boundaries:** All tests use synthetic evidence. No live R3/R4
 dispatch, GHCR publication, R5 handoff, source promotion, release or NAS

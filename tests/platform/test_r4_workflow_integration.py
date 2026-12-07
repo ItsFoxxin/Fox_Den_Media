@@ -82,6 +82,8 @@ def test_r4_assembler_rejects_signed_scanner_failure_before_staging(
             trust_path=tmp_path / "trust.json",
             lifecycle_path=tmp_path / "lifecycle.json",
             lifecycle_signature_path=tmp_path / "lifecycle.sig",
+            key_policy_path=tmp_path / "key-policy.json",
+            ledger_path=tmp_path / "ledger.json",
             candidates_dir=candidates,
             provenance_dir=tmp_path / "provenance",
             integration_path=tmp_path / "integration.json",

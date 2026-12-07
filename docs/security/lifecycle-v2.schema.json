@@ -1,0 +1,32 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Fox Den owner disposition lifecycle v2",
+  "description": "Signed with Ed25519 over 'foxden.lifecycle.v2\\n' + raw canonical SHA-256 digest. Recorded as annotated tag refs/tags/lifecycle/v2/<9-digit sequence>. See owner-lifecycle-v2.md.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "repository", "sequence", "previous_lifecycle_sha256",
+               "issued_at", "expires_at", "owner_key_id", "key_policy_sha256",
+               "trust_sha256", "revoked_document_sha256", "superseded_document_sha256"],
+  "properties": {
+    "schema_version": {"const": 2},
+    "repository": {"const": "ItsFoxxin/Fox_Den_Media"},
+    "sequence": {"type": "integer", "minimum": 1, "maximum": 999999999},
+    "previous_lifecycle_sha256": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$",
+      "description": "Canonical digest of the predecessor; 64 zeros only for sequence 1."},
+    "issued_at": {"type": "string", "pattern": "^\\d{4}-\\d\\d-\\d\\dT\\d\\d:\\d\\d:\\d\\dZ$"},
+    "expires_at": {"type": "string", "pattern": "^\\d{4}-\\d\\d-\\d\\dT\\d\\d:\\d\\d:\\d\\dZ$",
+      "description": "After issued_at, by at most 24 hours."},
+    "owner_key_id": {"type": "string", "pattern": "^[a-z0-9][a-z0-9._-]{2,63}$"},
+    "key_policy_sha256": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"},
+    "trust_sha256": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"},
+    "revoked_document_sha256": {"$ref": "#/$defs/cumulative"},
+    "superseded_document_sha256": {"$ref": "#/$defs/cumulative"}
+  },
+  "$defs": {
+    "cumulative": {
+      "type": "array", "uniqueItems": true,
+      "description": "Sorted; must contain every entry of the predecessor record.",
+      "items": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"}
+    }
+  }
+}

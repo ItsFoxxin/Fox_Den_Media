@@ -88,13 +88,13 @@ docker image inspect fox-den-music:2.3.4 fox-den-liquidsoap:2.4.5 fox-den-icecas
 After copying qBittorrent and application state into an isolated rehearsal tree:
 
 ```bash
-python scripts/migration.py qbit-discovery \
+python -B scripts/migration.py qbit-discovery \
   --config-root /rehearsal/copied/qbittorrent \
   --output /rehearsal/private-reports/qbit-state.json
-python scripts/migration.py sqlite-discovery \
+python -B scripts/migration.py sqlite-discovery \
   --state-root /rehearsal/copied/music/config \
   --output /rehearsal/private-reports/music-sqlite.json
-python scripts/migration.py sqlite-discovery \
+python -B scripts/migration.py sqlite-discovery \
   --state-root /rehearsal/copied/jellyfin/config \
   --output /rehearsal/private-reports/jellyfin-sqlite.json
 ```
