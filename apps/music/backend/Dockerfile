@@ -20,8 +20,11 @@ RUN test "${APP_UID}" -gt 0 \
     && apt-get install -y --no-install-recommends \
         ca-certificates \
         ffmpeg \
-    && apt-get install -y --no-install-recommends --only-upgrade libzstd1 \
+    && apt-get install -y --no-install-recommends --only-upgrade openssl libssl3t64 openssl-provider-legacy libzstd1 \
     && dpkg --compare-versions "$(dpkg-query -W -f='${Version}' libzstd1)" ge '1.5.7+dfsg-1+deb13u1' \
+    && dpkg --compare-versions "$(dpkg-query -W -f='${Version}' openssl)" ge '3.5.10-1~deb13u1' \
+    && dpkg --compare-versions "$(dpkg-query -W -f='${Version}' libssl3t64)" ge '3.5.10-1~deb13u1' \
+    && dpkg --compare-versions "$(dpkg-query -W -f='${Version}' openssl-provider-legacy)" ge '3.5.10-1~deb13u1' \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --gid "${APP_GID}" foxden \
     && useradd --uid "${APP_UID}" --gid "${APP_GID}" \

@@ -9,10 +9,22 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 from collections import Counter
 from pathlib import Path
 
 SEVERE = {"CRITICAL", "HIGH"}
+
+
+def family(pkg: str) -> str:
+    """Heuristic library family: drops the Debian t64 suffix and trailing soname digits.
+
+    libssl3 and libssl3t64 -> libssl; libmbedcrypto7 and libmbedcrypto16 -> libmbedcrypto.
+    Trivy vulnerability rows carry binary package names only, so this is a name heuristic,
+    not proof of a rename; rows it matches stay labelled "heuristic" in the report.
+    """
+    name = re.sub(r"t64$", "", pkg)
+    return re.sub(r"[-.0-9]+$", "", name) or pkg
 
 
 def rows(path: Path) -> list[dict]:
@@ -39,8 +51,8 @@ def classify(base: list[dict], cand: list[dict]) -> dict:
     removed = sorted(base_severe - cand_severe_keys)
     retained = sorted(base_severe & cand_severe_keys)
     categories: dict[str, list[dict]] = {
-        "severity_changed_same_package": [], "package_rename_same_source": [],
-        "reported_against_different_source": [], "ecosystem_or_class_changed": [], "new_cve_id": [],
+        "severity_changed_same_package": [], "package_rename_same_family_heuristic": [],
+        "same_id_different_package_unrelated_name": [], "ecosystem_or_class_changed": [], "new_cve_id": [],
     }
     seen = set()
     for r in cand_severe:
@@ -54,12 +66,12 @@ def classify(base: list[dict], cand: list[dict]) -> dict:
         elif any(p["pkg"] == r["pkg"] for p in prior):
             categories["severity_changed_same_package"].append(r)
         elif any(p["class"] != r["class"] or p["type"] != r["type"] for p in prior) and \
-                not any(p["src"] == r["src"] for p in prior):
+                not any(family(p["pkg"]) == family(r["pkg"]) for p in prior):
             categories["ecosystem_or_class_changed"].append(r)
-        elif any(p["src"] == r["src"] for p in prior):
-            categories["package_rename_same_source"].append(r)
+        elif any(family(p["pkg"]) == family(r["pkg"]) for p in prior):
+            categories["package_rename_same_family_heuristic"].append(r)
         else:
-            categories["reported_against_different_source"].append(r)
+            categories["same_id_different_package_unrelated_name"].append(r)
     return {"removed": removed, "retained": retained, "categories": categories}
 
 
@@ -78,7 +90,8 @@ def self_test() -> None:
         out = classify(rows(b), rows(c))
         assert out["retained"] == [("CVE-3", "x")] and out["removed"] == [("CVE-1", "libssl3")], out
         cat = out["categories"]
-        assert [r["id"] for r in cat["package_rename_same_source"]] == ["CVE-1"]
+        assert [r["id"] for r in cat["package_rename_same_family_heuristic"]] == ["CVE-1"]
+        assert family("libmbedcrypto16") == family("libmbedcrypto7") == "libmbedcrypto"
         assert [r["id"] for r in cat["severity_changed_same_package"]] == ["CVE-2"]
         assert [r["id"] for r in cat["new_cve_id"]] == ["CVE-9"]
     print("self-test ok")

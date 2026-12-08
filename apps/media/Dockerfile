@@ -6,8 +6,11 @@ ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
 RUN test "$APP_UID" -gt 0 && test "$APP_GID" -gt 0 \
     && apt-get -o Acquire::Retries=0 update \
     && apt-get install -y --no-install-recommends ffmpeg ca-certificates \
-    && apt-get install -y --no-install-recommends --only-upgrade libzstd1 \
+    && apt-get install -y --no-install-recommends --only-upgrade openssl libssl3t64 openssl-provider-legacy libzstd1 \
     && dpkg --compare-versions "$(dpkg-query -W -f='${Version}' libzstd1)" ge '1.5.7+dfsg-1+deb13u1' \
+    && dpkg --compare-versions "$(dpkg-query -W -f='${Version}' openssl)" ge '3.5.10-1~deb13u1' \
+    && dpkg --compare-versions "$(dpkg-query -W -f='${Version}' libssl3t64)" ge '3.5.10-1~deb13u1' \
+    && dpkg --compare-versions "$(dpkg-query -W -f='${Version}' openssl-provider-legacy)" ge '3.5.10-1~deb13u1' \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd -g "$APP_GID" foxden && useradd -u "$APP_UID" -g "$APP_GID" -M foxden
 WORKDIR /app
