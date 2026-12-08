@@ -156,6 +156,9 @@ jobs:
       # Unlike job-start 'vars', it lets R5 reject supersession/revocation
       # that happens between the earlier R4 and current publication approval.
       SECURITY_DISPOSITION_STATE_READ_TOKEN: ${{ secrets.SECURITY_DISPOSITION_STATE_READ_TOKEN }}
+      # Environment-only credential for the protection check (verify_environment)
+      # and nothing else. No fallback to the job token if absent (Issue #124).
+      RELEASE_PROTECTION_CHECK_TOKEN: ${{ secrets.RELEASE_PROTECTION_CHECK_TOKEN }}
       SECURITY_DISPOSITION_TRUST_B64: ${{ vars.SECURITY_DISPOSITION_TRUST_B64 }}
       SECURITY_DISPOSITION_LIFECYCLE_B64: ${{ vars.SECURITY_DISPOSITION_LIFECYCLE_B64 }}
       SECURITY_DISPOSITION_LIFECYCLE_SIG_B64: ${{ vars.SECURITY_DISPOSITION_LIFECYCLE_SIG_B64 }}

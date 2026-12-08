@@ -2594,10 +2594,22 @@ class EnvironmentVerificationTests(unittest.TestCase):
            "deployment_branch_policy": {"protected_branches": False,
                                         "custom_branch_policies": True}}
     POLICIES = {"total_count": 1, "branch_policies": [{"name": "main", "type": "branch"}]}
+    PROTECTION_TOKEN = "synthetic-protection-check-credential"
     RULESET = {"target": "tag", "enforcement": "active", "bypass_actors": [],
+               "current_user_can_bypass": "never",
                "conditions": {"ref_name": {"include": ["refs/tags/v*"], "exclude": []}},
                "rules": [{"type": "deletion"}, {"type": "update"},
                          {"type": "non_fast_forward"}]}
+
+    def setUp(self):
+        # Synthetic credentials only; the job and Variables-read tokens differ.
+        patcher = patch.dict(os.environ, {
+            "RELEASE_PROTECTION_CHECK_TOKEN": self.PROTECTION_TOKEN,
+            "GH_TOKEN": "synthetic-job-token",
+            "GITHUB_TOKEN": "synthetic-job-token",
+            "SECURITY_DISPOSITION_STATE_READ_TOKEN": "synthetic-variables-token"})
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
     def test_complete_protection_set_passes(self):
         self.assertIsNone(R5.validate_publication_environment(self.ENV, self.POLICIES))
@@ -2710,6 +2722,108 @@ class EnvironmentVerificationTests(unittest.TestCase):
         with patch.object(R5, "api", side_effect=self.fake_api(responses)), \
                 self.assertRaisesRegex(R5.ReleaseBlocked, "write access"):
             R5.verify_environment()
+
+    # -- Issue #124: dedicated environment-only protection-check credential ----
+    def test_missing_or_unsuitable_protection_credential_blocks_before_any_request(self):
+        base = {"GH_TOKEN": "synthetic-job-token", "GITHUB_TOKEN": "synthetic-job-token",
+                "SECURITY_DISPOSITION_STATE_READ_TOKEN": "synthetic-variables-token"}
+        cases = {
+            "absent": None, "empty": "", "blank": "   ", "inner space": "abc def",
+            "padded": " tok ", "newline": "tok\n",
+            "same as job token": "synthetic-job-token",
+            "same as variables token": "synthetic-variables-token",
+        }
+        for label, value in cases.items():
+            env = dict(base)
+            if value is not None:
+                env["RELEASE_PROTECTION_CHECK_TOKEN"] = value
+            with self.subTest(label=label), \
+                    patch.dict(os.environ, env), \
+                    patch.object(R5, "api", side_effect=AssertionError("request made")) as api, \
+                    patch.object(R5, "pages", side_effect=AssertionError("request made")):
+                if value is None:
+                    os.environ.pop("RELEASE_PROTECTION_CHECK_TOKEN", None)
+                with self.assertRaises(R5.ReleaseBlocked) as caught:
+                    R5.verify_environment()
+                api.assert_not_called()
+                for secret in ("synthetic-job-token", "synthetic-variables-token",
+                               "abc def"):
+                    self.assertNotIn(secret, str(caught.exception))
+
+    def test_dedicated_credential_is_used_only_for_every_protection_call(self):
+        seen = []
+        responses = self.live_responses()
+        responses["rulesets"] = [{"id": 4, "source_type": "Repository"},
+                                 {"id": 8, "source_type": "Organization",
+                                  "source": "ExampleOrg"}]
+        responses["orgs/ExampleOrg/rulesets/8"] = self.RULESET
+        fake = self.fake_api(responses)
+        def spy(path, **kw):
+            seen.append((path, kw.get("token")))
+            return fake(path.replace("orgs/ExampleOrg",
+                                     "repos/" + R5.REPOSITORY + "/orgs/ExampleOrg"), **kw)
+        with patch.object(R5, "api", side_effect=spy):
+            R5.verify_environment()
+        self.assertEqual(len(seen), 6)  # env, policies, list, two details, immutable
+        for path, token in seen:
+            self.assertEqual(token, self.PROTECTION_TOKEN, path)
+
+    def test_real_request_carries_dedicated_credential_and_never_the_job_token(self):
+        headers = []
+        class Response:
+            status = 200
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+            def __init__(self, body): self.body = body
+            def read(self, *a): return self.body
+        responses = self.live_responses()
+        def urlopen(request, timeout=None):
+            headers.append(request.get_header("Authorization"))
+            key = request.full_url.split("repos/" + R5.REPOSITORY + "/", 1)[-1] \
+                .split("?", 1)[0]
+            return Response(json.dumps(responses[key]).encode())
+        with patch.object(R5.urllib.request, "urlopen", side_effect=urlopen):
+            R5.verify_environment()
+        self.assertTrue(headers)
+        self.assertEqual(set(headers), {"Bearer " + self.PROTECTION_TOKEN})
+
+    def test_failures_never_echo_the_credential(self):
+        import io, contextlib
+        for failure in (R5.ReleaseBlocked("GitHub verification API unavailable (HTTP 403)"),
+                        R5.ReleaseBlocked("GitHub verification API unavailable (HTTP 404)")):
+            responses = self.live_responses()
+            responses["environments/release-publication"] = failure
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out), \
+                    patch.object(R5, "api", side_effect=self.fake_api(responses)), \
+                    self.assertRaises(R5.ReleaseBlocked) as caught:
+                R5.verify_environment()
+            self.assertNotIn(self.PROTECTION_TOKEN, str(caught.exception) + out.getvalue())
+
+    def test_omitted_bypass_actors_is_distinguished_from_an_empty_list(self):
+        omitted = dict(self.RULESET)
+        del omitted["bypass_actors"]
+        with self.assertRaisesRegex(R5.ReleaseBlocked, "omitted by GitHub"):
+            R5.validate_tag_ruleset([omitted])
+        self.assertIsNone(R5.validate_tag_ruleset([self.RULESET]))  # genuinely empty
+        # A hidden ruleset is never rescued by another ruleset that does not cover v*.
+        other = dict(self.RULESET, conditions={"ref_name": {
+            "include": ["refs/tags/other"], "exclude": []}})
+        with self.assertRaisesRegex(R5.ReleaseBlocked, "omitted by GitHub"):
+            R5.validate_tag_ruleset([other, omitted])
+        # null, false and a non-list are not an empty list either.
+        for value in (None, False, "", 0, {}):
+            with self.subTest(value=value), self.assertRaises(R5.ReleaseBlocked):
+                R5.validate_tag_ruleset([dict(self.RULESET, bypass_actors=value)])
+
+    def test_current_user_can_bypass_must_be_explicit_never(self):
+        missing = dict(self.RULESET)
+        del missing["current_user_can_bypass"]
+        for ruleset in (missing, dict(self.RULESET, current_user_can_bypass="always"),
+                        dict(self.RULESET, current_user_can_bypass="pull_request"),
+                        dict(self.RULESET, current_user_can_bypass=None)):
+            with self.subTest(ruleset=ruleset), self.assertRaises(R5.ReleaseBlocked):
+                R5.validate_tag_ruleset([ruleset])
 
     def test_inherited_organization_rulesets_are_evaluated_and_paginated(self):
         responses = self.live_responses()
@@ -3128,6 +3242,8 @@ class ProductionWiringTests(PublicationHarness):
             return calls, fake
         # protections: environment, policies, ruleset list, one ruleset, immutable
         env_tests = EnvironmentVerificationTests("test_complete_protection_set_passes")
+        env_tests.setUp()
+        self.addCleanup(env_tests.doCleanups)
         responses = env_tests.live_responses()
         calls, fake = counting(lambda path: responses[
             path.split("repos/" + R5.REPOSITORY + "/", 1)[-1].split("?", 1)[0]])
@@ -3236,8 +3352,15 @@ class R5WorkflowStaticTests(unittest.TestCase):
         self.assertEqual(self.publish["needs"], "preflight")
         self.assertEqual(self.preflight["name"], R5.PREFLIGHT_JOB_NAME)
         self.assertEqual(sorted(set(re.findall(r"secrets\.([A-Z_]+)", self.text))),
-                         ["RELEASE_PUBLICATION_ARMED",
+                         ["RELEASE_PROTECTION_CHECK_TOKEN",
+                          "RELEASE_PUBLICATION_ARMED",
                           "SECURITY_DISPOSITION_STATE_READ_TOKEN"])
+        # The protection-check credential belongs to the environment job only.
+        self.assertNotIn("RELEASE_PROTECTION_CHECK_TOKEN", json.dumps(self.preflight))
+        self.assertIn("RELEASE_PROTECTION_CHECK_TOKEN", json.dumps(self.publish["env"]))
+        self.assertNotIn("RELEASE_PROTECTION_CHECK_TOKEN",
+                         json.dumps({k: v for k, v in self.workflow.items()
+                                     if k != "jobs"}))
         triggers = self.workflow.get("on", self.workflow.get(True))
         self.assertEqual(list(triggers), ["workflow_dispatch"])
         for forbidden in ("packages: write", "id-token", "actions: write",
