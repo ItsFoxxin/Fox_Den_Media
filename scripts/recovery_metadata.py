@@ -153,19 +153,32 @@ def _xattrs(path: str, privileged: bool) -> tuple[dict[str, str], dict[str, str]
     return user, priv, acl
 
 
+MAX_DEPTH = 200  # recursion over directory descriptors; deeper trees are refused, not truncated
+
+
 def capture(root: Path | str, *, excluded: Iterable[str] = (), privileged: bool | None = None,
             max_entries: int = MAX_ENTRIES) -> dict[str, Any]:
-    """Read-only metadata record of ``root`` (the root itself is entry ``""``)."""
+    """Read-only metadata record of ``root`` (the root itself is entry ``""``).
+
+    The walk is descriptor based: the root is opened with O_NOFOLLOW|O_DIRECTORY and every
+    child is examined relative to its parent descriptor, so a directory swapped for a
+    symlink during the walk is refused instead of followed. Hard-linked files whose other
+    names are not all inside the captured tree (outside the root or under an excluded path)
+    are refused, matching the legacy archive path's hard-link stance. Timestamps before the
+    epoch are refused.
+    """
     root_path = Path(root)
-    if root_path.is_symlink() or not root_path.is_dir():
-        raise MetadataError("Capture root is missing or not a plain directory.")
     priv = (os.geteuid() == 0) if privileged is None else bool(privileged)
     skip = set(excluded)
     entries: dict[str, dict[str, Any]] = {}
-    inodes: dict[tuple[int, int], list[str]] = {}
+    inodes: dict[tuple[int, int], tuple[int, list[str]]] = {}
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    try:
+        root_fd = os.open(root_path, flags)
+    except OSError as exc:
+        raise MetadataError("Capture root is missing, not a plain directory or a symlink.") from exc
 
-    def record(rel: str, path: str) -> list[str]:
-        details = os.lstat(path)
+    def record(rel: str, fd: int, name: str | None, details: os.stat_result) -> None:
         mode = details.st_mode
         if stat.S_ISDIR(mode):
             kind = "dir"
@@ -175,6 +188,10 @@ def capture(root: Path | str, *, excluded: Iterable[str] = (), privileged: bool 
             raise MetadataError(f"Only regular files and directories are allowed: {rel or '.'!r} is {_kind_name(mode)}.")
         if len(entries) >= max_entries:
             raise MetadataError("Entry cap exceeded; refusing instead of truncating.")
+        if details.st_mtime_ns < 0:
+            raise MetadataError(f"Timestamp before 1970-01-01 is not supported: {rel or '.'!r}.")
+        # Final component is never followed (l*xattr); the parent is a pinned descriptor.
+        path = f"/proc/self/fd/{fd}" + (f"/{name}" if name is not None else "")
         user, privx, acl = _xattrs(path, priv)
         item: dict[str, Any] = {
             "type": kind, "mode": stat.S_IMODE(mode), "uid": details.st_uid, "gid": details.st_gid,
@@ -184,30 +201,61 @@ def capture(root: Path | str, *, excluded: Iterable[str] = (), privileged: bool 
         }
         entries[rel] = item
         if kind == "file" and details.st_nlink > 1:
-            inodes.setdefault((details.st_dev, details.st_ino), []).append(rel)
-        if kind != "dir":
-            return []
-        children = []
-        for child in os.scandir(path):
-            check_name(child.name, f" under {rel or '.'!r}")
-            children.append(child.name)
-        return sorted(children, key=lambda n: n.encode("utf-8"))
+            inodes.setdefault((details.st_dev, details.st_ino), (details.st_nlink, []))[1].append(rel)
 
-    stack: list[tuple[str, str]] = [("", str(root_path))]
-    while stack:
-        rel, path = stack.pop()
-        for name in record(rel, path):
+    def walk(rel: str, fd: int, depth: int) -> None:
+        if depth > MAX_DEPTH:
+            raise MetadataError("Directory nesting is too deep; refusing instead of truncating.")
+        names = []
+        with os.scandir(fd) as scanner:
+            for child in scanner:
+                check_name(child.name, f" under {rel or '.'!r}")
+                names.append(child.name)
+        for name in sorted(names, key=lambda n: n.encode("utf-8")):
             child_rel = f"{rel}/{name}" if rel else name
             if child_rel in skip:
                 continue
-            stack.append((child_rel, os.path.join(path, name)))
-    for members in inodes.values():
+            details = os.stat(name, dir_fd=fd, follow_symlinks=False)
+            record(child_rel, fd, name, details)
+            if stat.S_ISDIR(details.st_mode):
+                child_fd = _open_dir(fd, name, details, child_rel)
+                try:
+                    walk(child_rel, child_fd, depth + 1)
+                finally:
+                    os.close(child_fd)
+            elif stat.S_ISREG(details.st_mode):
+                after = os.stat(name, dir_fd=fd, follow_symlinks=False)
+                if (after.st_dev, after.st_ino, after.st_mode, after.st_ctime_ns) != \
+                        (details.st_dev, details.st_ino, details.st_mode, details.st_ctime_ns):
+                    raise MetadataError(f"Entry changed during capture: {child_rel!r}.")
+
+    try:
+        record("", root_fd, None, os.fstat(root_fd))
+        walk("", root_fd, 0)
+    except OSError as exc:
+        raise MetadataError(f"Capture failed ({errno.errorcode.get(exc.errno or 0, 'OSError')}).") from exc
+    finally:
+        os.close(root_fd)
+    for count, members in inodes.values():
+        if count != len(members):
+            raise MetadataError(
+                f"Hard-linked file {min(members)!r} has links outside the captured tree; refusing "
+                "(a restored copy could not preserve the link).")
         group = min(members)
         for member in members:
             entries[member]["link_group"] = group
     unsupported = [] if priv else [UNSUPPORTED_PRIVILEGED_XATTRS]
     return {"schema": RECORD_SCHEMA, "privileged": priv, "unsupported": unsupported,
             "entries": dict(sorted(entries.items()))}
+
+
+def _open_dir(parent_fd: int, name: str, expected: os.stat_result, rel: str) -> int:
+    fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=parent_fd)
+    now = os.fstat(fd)
+    if (now.st_dev, now.st_ino) != (expected.st_dev, expected.st_ino):
+        os.close(fd)
+        raise MetadataError(f"Directory changed during capture: {rel!r}.")
+    return fd
 
 
 def _kind_name(mode: int) -> str:
@@ -275,14 +323,23 @@ def validate_record(record: Any) -> None:
                 raise MetadataError(f"Metadata entry field {key} is not a non-negative integer.")
         if item["mode"] > 0o7777:
             raise MetadataError("Metadata entry mode is out of range.")
-        if item["link_group"] is not None and (item["type"] != "file" or item["link_group"] not in entries):
-            raise MetadataError("Metadata entry has an invalid hard-link group.")
+        if item["link_group"] is not None:
+            head = entries.get(item["link_group"]) if isinstance(item["link_group"], str) else None
+            if item["type"] != "file" or not isinstance(head, dict) or head.get("type") != "file" or \
+                    head.get("link_group") != item["link_group"] or item["link_group"] > rel:
+                raise MetadataError("Metadata entry has an invalid hard-link group.")
         for key in ("acl_access", "acl_default"):
             if item[key] is not None and not _is_hex(item[key]):
                 raise MetadataError(f"Metadata entry field {key} is not canonical hex.")
         for key in ("xattrs", "priv_xattrs"):
             if not isinstance(item[key], dict) or not all(isinstance(k, str) and _is_hex(v) for k, v in item[key].items()):
                 raise MetadataError(f"Metadata entry field {key} is invalid.")
+    members: dict[str, int] = {}
+    for item in entries.values():
+        if item["link_group"] is not None:
+            members[item["link_group"]] = members.get(item["link_group"], 0) + 1
+    if any(count < 2 for count in members.values()):
+        raise MetadataError("Metadata record has a hard-link group with fewer than two members.")
 
 
 # ------------------------------------------------------------------ comparison

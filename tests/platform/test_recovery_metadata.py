@@ -48,9 +48,14 @@ def lenient(**kwargs) -> rm.Policy:
     return rm.Policy(accept_unprivileged=True, declared_limits=declared, **kwargs)
 
 
+REQUIRE_PRIVILEGED = os.environ.get("FOXDEN_REQUIRE_PRIVILEGED") == "1"
+
+
 def need(probe, *keys):
     for key in keys:
         if probe["capabilities"][key] != rm.SUPPORTED:
+            if REQUIRE_PRIVILEGED:
+                pytest.fail(f"privileged gate: scratch filesystem lacks {key}")
             pytest.skip(f"not-exercised: scratch filesystem lacks {key}")
 
 
@@ -625,3 +630,126 @@ def test_c6_collision_cannot_be_waived_by_declaration(tmp_path):
                        declared_limits=frozenset({"case_sensitive", "normalization_preserving"}))
     with pytest.raises(rm.CapabilityError, match="collide"):
         rm.require_capabilities(rm.capture(root), probe_with(case_sensitive=rm.UNSUPPORTED), policy)
+
+
+# ------------------------------------------------------------------ review findings (PR #115 independent review)
+def test_privileged_gate_requires_root_when_requested():
+    """CI sets FOXDEN_REQUIRE_PRIVILEGED=1 on its root step so privileged tests cannot silently skip."""
+    if not REQUIRE_PRIVILEGED:
+        pytest.skip("not-exercised: privileged gate not requested (FOXDEN_REQUIRE_PRIVILEGED unset)")
+    assert IS_ROOT, "privileged gate requested but the process is not euid 0"
+
+
+def linked_record(tmp_path, host_probe):
+    need(host_probe, "hardlink")
+    root = tree(tmp_path / "t")
+    os.link(root / "plain.txt", root / "alias.txt")
+    os.link(root / "plain.txt", root / "zeta.txt")
+    return rm.capture(root)
+
+
+@pytest.mark.parametrize("mutate", [
+    lambda e: e["zeta.txt"].update(link_group="sub"),                  # head is a directory
+    lambda e: e["zeta.txt"].update(link_group="missing"),              # head absent
+    lambda e: e["zeta.txt"].update(link_group=7),                      # not a string
+    lambda e: e["alias.txt"].update(link_group="zeta.txt"),            # head not the minimum member
+    lambda e: e["alias.txt"].update(link_group="plain.txt"),           # head's own group is another entry
+    lambda e: [e[k].update(link_group=None) for k in ("alias.txt", "zeta.txt")],  # singleton group left
+    lambda e: e["sub"].update(link_group="alias.txt"),                 # directory in a group
+])
+def test_n4_hand_made_hard_link_groups_are_rejected(tmp_path, host_probe, mutate):
+    record = linked_record(tmp_path, host_probe)
+    assert rm.from_canonical(rm.to_canonical(record)) == record
+    mutate(record["entries"])
+    with pytest.raises(rm.MetadataError):
+        rm.validate_record(record)
+
+
+def test_n2_hard_link_with_names_outside_the_tree_is_refused(tmp_path, host_probe):
+    need(host_probe, "hardlink")
+    root = tree(tmp_path / "t")
+    write(tmp_path / "outside.txt")
+    os.link(tmp_path / "outside.txt", root / "inside.txt")
+    with pytest.raises(rm.MetadataError, match="outside the captured tree"):
+        rm.capture(root)
+
+
+def test_n2_hard_link_to_an_excluded_path_is_refused(tmp_path, host_probe):
+    need(host_probe, "hardlink")
+    root = tree(tmp_path / "t")
+    os.link(root / "plain.txt", root / "sub" / "alias.txt")
+    with pytest.raises(rm.MetadataError, match="outside the captured tree"):
+        rm.capture(root, excluded={"sub"})
+    assert "plain.txt" in rm.capture(root)["entries"]  # fully inside: fine
+
+
+def test_n3_pre_1970_timestamp_is_refused_at_capture(tmp_path):
+    root = tree(tmp_path / "t")
+    try:
+        os.utime(root / "plain.txt", ns=(-5_000_000_000, -5_000_000_000))
+    except OSError:
+        pytest.skip("not-exercised: scratch filesystem rejects pre-1970 timestamps")
+    with pytest.raises(rm.MetadataError, match="before 1970"):
+        rm.capture(root)
+
+
+def swap_during_capture(monkeypatch, victim: str, action):
+    real = rm._xattrs
+    done = []
+
+    def hooked(path, privileged):
+        result = real(path, privileged)
+        if path.endswith("/" + victim) and not done:
+            done.append(True)
+            action()
+        return result
+
+    monkeypatch.setattr(rm, "_xattrs", hooked)
+
+
+def test_n5_directory_swapped_for_symlink_is_not_followed(tmp_path, monkeypatch):
+    root = tree(tmp_path / "t")
+    outside = tree(tmp_path / "outside")
+    write(outside / "leaked.txt")
+
+    def swap():
+        shutil.move(root / "sub", tmp_path / "moved")
+        os.symlink(outside, root / "sub")
+
+    swap_during_capture(monkeypatch, "sub", swap)
+    with pytest.raises(rm.MetadataError, match="ELOOP|ENOTDIR|changed"):
+        rm.capture(root)
+
+
+def test_n5_directory_replaced_by_another_directory_is_refused(tmp_path, monkeypatch):
+    root = tree(tmp_path / "t")
+
+    def swap():
+        shutil.move(root / "sub", tmp_path / "moved")
+        (root / "sub").mkdir()
+
+    swap_during_capture(monkeypatch, "sub", swap)
+    with pytest.raises(rm.MetadataError, match="changed during capture"):
+        rm.capture(root)
+
+
+def test_n5_file_replaced_during_capture_is_refused(tmp_path, monkeypatch):
+    root = tree(tmp_path / "t")
+
+    def swap():
+        os.unlink(root / "plain.txt")
+        os.symlink("/etc/hostname", root / "plain.txt")
+
+    swap_during_capture(monkeypatch, "plain.txt", swap)
+    with pytest.raises(rm.MetadataError, match="changed during capture"):
+        rm.capture(root)
+
+
+def test_n5_excessive_nesting_is_refused(tmp_path):
+    root = tmp_path / "t"
+    current = root
+    for _ in range(rm.MAX_DEPTH + 3):
+        current = current / "d"
+    current.mkdir(parents=True) if len(str(current)) < 3800 else pytest.skip("not-exercised: path too long")
+    with pytest.raises(rm.MetadataError, match="too deep"):
+        rm.capture(root)
