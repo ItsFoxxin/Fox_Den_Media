@@ -1045,6 +1045,16 @@ def verify_backup(archive: Path) -> bool:
     return True
 
 
+def _require_special_bits(path: Path, recorded: int, apply_ownership: bool) -> None:
+    """Fail closed if a recorded setuid/setgid/sticky bit is not present after ownership and mode were applied."""
+    if not apply_ownership or not recorded & 0o7000:
+        return
+    actual = stat.S_IMODE(os.stat(path).st_mode)
+    if (actual ^ recorded) & 0o7000:
+        raise ConfigError("Restore could not preserve the recorded special permission bits "
+                          f"(recorded {recorded & 0o7777:04o}, restored {actual:04o}) on a restored path.")
+
+
 def _restore(archive: Path, destination: Path, *, apply_ownership: bool = False) -> dict[str, Any]:
     if apply_ownership and (not hasattr(os, "geteuid") or os.geteuid() != 0):
         raise ConfigError("Applying recorded numeric ownership requires root on a POSIX rehearsal host.")
@@ -1054,9 +1064,11 @@ def _restore(archive: Path, destination: Path, *, apply_ownership: bool = False)
         for role in manifest["roles"]:
             role_path = destination / role["role"]
             role_path.mkdir(mode=int(role["mode"]), parents=True, exist_ok=True)
-            os.chmod(role_path, int(role["mode"]))
+            # Ownership first: chown(2) clears setuid/setgid, so the recorded mode is applied afterwards.
             if apply_ownership and role.get("uid") is not None and role.get("gid") is not None:
                 os.chown(role_path, int(role["uid"]), int(role["gid"]))
+            os.chmod(role_path, int(role["mode"]))
+            _require_special_bits(role_path, int(role["mode"]), apply_ownership)
         for item in manifest["files"]:
             target = destination / item["role"] / item["path"]
             target.parent.mkdir(parents=True, exist_ok=True)
@@ -1065,9 +1077,10 @@ def _restore(archive: Path, destination: Path, *, apply_ownership: bool = False)
                 raise ConfigError("Backup file disappeared during restore.")
             with target.open("xb") as output:
                 shutil.copyfileobj(stream, output)
-            os.chmod(target, int(item["mode"]))
             if apply_ownership and item.get("uid") is not None and item.get("gid") is not None:
                 os.chown(target, int(item["uid"]), int(item["gid"]))
+            os.chmod(target, int(item["mode"]))
+            _require_special_bits(target, int(item["mode"]), apply_ownership)
             os.utime(target, ns=(int(item["mtime_ns"]), int(item["mtime_ns"])))
     failures = []
     for item in manifest["files"]:

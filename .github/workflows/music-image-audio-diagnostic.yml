@@ -1,0 +1,136 @@
+name: Music image real-audio diagnostic (Issue 76, advisory)
+
+on:
+  pull_request:
+    branches: [dev]
+    paths:
+      - .github/workflows/music-image-audio-diagnostic.yml
+  workflow_dispatch:
+
+# Advisory evidence only: no secrets, registry login, push, package publication,
+# deployment or NAS access. It builds disposable images on the hosted runner and
+# runs them with no network, a read-only root, no capabilities and synthetic audio.
+permissions:
+  contents: read
+
+concurrency:
+  group: music-image-audio-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  audio:
+    name: Music image synthetic audio (${{ matrix.variant }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Application source and build context always come from this checkout.
+          # Only the Dockerfile differs, taken from the exact commit named here.
+          - variant: dev-baseline
+            dockerfile_sha: ''
+          - variant: pr97-bookworm-3.12.16
+            dockerfile_sha: 9892808b367fce3f56fdf987c3166c6483743148
+          - variant: trixie-experiment
+            dockerfile_sha: ''
+            dockerfile_ref: refs/heads/experiment/76-trixie-evidence
+          - variant: bookworm-apt-upgrades
+            dockerfile_sha: ''
+            dockerfile_ref: refs/heads/security/76-bookworm-apt-upgrades
+    steps:
+      - name: Checkout source without persisted credentials
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Select the Dockerfile under test and record its identity
+        shell: bash
+        env:
+          DOCKERFILE_SHA: ${{ matrix.dockerfile_sha }}
+          DOCKERFILE_REF: ${{ matrix.dockerfile_ref }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          mkdir -p evidence
+          cp apps/music/backend/Dockerfile evidence/Dockerfile.under-test
+          source_label="checkout:$(git rev-parse HEAD)"
+          if [ -n "$DOCKERFILE_SHA" ] || [ -n "$DOCKERFILE_REF" ]; then
+            if [ -n "$DOCKERFILE_SHA" ]; then
+              [[ "$DOCKERFILE_SHA" =~ ^[0-9a-f]{40}$ ]]
+              git fetch --no-tags origin "$DOCKERFILE_SHA"
+              commit="$DOCKERFILE_SHA"
+            else
+              git fetch --no-tags origin "$DOCKERFILE_REF"
+              commit="$(git rev-parse FETCH_HEAD)"
+            fi
+            git cat-file -e "$commit^{commit}"
+            git show "$commit:apps/music/backend/Dockerfile" > evidence/Dockerfile.under-test
+            source_label="dockerfile:$commit"
+          fi
+          sha256sum evidence/Dockerfile.under-test | tee evidence/dockerfile.sha256
+          printf '%s\n' "$source_label" > evidence/dockerfile.source
+          grep -m1 '^FROM ' evidence/Dockerfile.under-test | tee evidence/base-image.txt
+      - name: Build the Music image from the selected Dockerfile
+        id: image
+        shell: bash
+        run: |
+          set -euo pipefail
+          image_ref="foxden-audio-diag-${{ matrix.variant }}:$GITHUB_SHA"
+          docker build --pull --file evidence/Dockerfile.under-test --tag "$image_ref" apps/music/backend
+          image_id="$(docker image inspect --format '{{.Id}}' "$image_ref")"
+          printf 'ref=%s\nid=%s\n' "$image_ref" "$image_id" >> "$GITHUB_OUTPUT"
+          echo "$image_id" > evidence/image-id.txt
+      - name: Record package versions and process synthetic audio inside the exact image
+        shell: bash
+        env:
+          IMAGE: ${{ steps.image.outputs.ref }}
+        run: |
+          set -euo pipefail
+          cat > evidence/probe.sh <<'PROBE'
+          set -eu
+          cd /tmp
+          echo "== os"; . /etc/os-release; echo "$PRETTY_NAME"; python --version; uname -m
+          echo "== packages"
+          dpkg-query -W -f='${Package} ${Version}\n' ffmpeg libavcodec59 libavcodec61 libavformat59 libavformat61 \
+            libaom3 libsqlite3-0 zlib1g libxml2 libexpat1 libzstd1 libpam0g openssl libssl3 libssl3t64 libmbedcrypto7 libmbedcrypto16 2>/dev/null | sort || true
+          echo "== ffmpeg"; ffmpeg -hide_banner -version | head -1; ffprobe -hide_banner -version | head -1
+          echo "== synthetic flac"
+          ffmpeg -hide_banner -loglevel error -f lavfi -i "sine=frequency=440:duration=2" -c:a flac /tmp/t.flac
+          ffprobe -v error -show_entries stream=codec_name,sample_rate,channels:format=duration -of json /tmp/t.flac
+          echo "== synthetic aac then copy rewrap to m4a (as the Music pipeline does)"
+          ffmpeg -hide_banner -loglevel error -f lavfi -i "sine=frequency=660:duration=2" -c:a aac -f adts /tmp/t.aac
+          ffmpeg -hide_banner -loglevel error -i /tmp/t.aac -c:a copy -movflags +faststart /tmp/t.m4a
+          ffprobe -v error -show_entries stream=codec_name,sample_rate,channels:format=duration -of json /tmp/t.m4a
+          echo "== mutagen"
+          python - <<'PY'
+          import mutagen
+          from mutagen.flac import FLAC
+          from mutagen.mp4 import MP4
+          f = FLAC("/tmp/t.flac"); m = MP4("/tmp/t.m4a")
+          print("mutagen", mutagen.version_string, "flac_length", round(f.info.length, 2), "m4a_length", round(m.info.length, 2))
+          assert 1.9 < f.info.length < 2.1 and 1.9 < m.info.length < 2.2
+          PY
+          echo "AUDIO_DIAGNOSTIC_OK"
+          PROBE
+          docker run --rm --network none --read-only --cap-drop ALL \
+            --security-opt no-new-privileges --pids-limit 256 --memory 512m \
+            --tmpfs /tmp:rw,nosuid,size=64m -e HOME=/tmp \
+            --entrypoint sh --volume "$PWD/evidence/probe.sh:/probe.sh:ro" \
+            "$IMAGE" /probe.sh 2>&1 | tee evidence/audio-probe.log
+          grep -qx AUDIO_DIAGNOSTIC_OK evidence/audio-probe.log
+          {
+            echo "### Music image synthetic audio: ${{ matrix.variant }}"
+            echo "- Dockerfile: \`$(cat evidence/dockerfile.source)\` sha256 \`$(cut -d' ' -f1 evidence/dockerfile.sha256)\`"
+            echo "- Base: \`$(cat evidence/base-image.txt)\`"
+            echo "- Image ID: \`$(cat evidence/image-id.txt)\`"
+            echo '```'; sed -n '/== packages/,/== synthetic flac/p' evidence/audio-probe.log; echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: music-image-audio-${{ matrix.variant }}-${{ github.run_id }}
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 21
