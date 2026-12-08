@@ -22,8 +22,6 @@ Stdlib only. Imported by the legacy rehearsal commands in a later work package.
 from __future__ import annotations
 
 import argparse
-import hashlib
-import hmac
 import ipaddress
 import json
 import os
@@ -99,6 +97,7 @@ _PASS_THROUGH: tuple[tuple[re.Pattern[str], re.Pattern[str]], ...] = (
     (re.compile(r"^[A-Z]+(_[A-Z]+)*_MEMORY_LIMIT$"), re.compile(r"^[0-9]+(\.[0-9]+)?[kKmMgG]?$")),
     (re.compile(r"^[A-Z]+(_[A-Z]+)*_CPUS$"), re.compile(r"^[0-9]+(\.[0-9]+)?$")),
 )
+_SAFE_NAMESPACE_MODES = frozenset({"none", "bridge", "private", "shareable", "default"})
 _PATH_KEY_RE = re.compile(r"(_FILE|_PATH|_DIR|_DIRS|_SECRETFILE|_URL|_URI)$")
 
 
@@ -147,6 +146,8 @@ class Overlap:
 class OverlapResult:
     overlaps: tuple[Overlap, ...]
     production_paths_reused: bool
+    subjects: frozenset[tuple[str, ...]] = frozenset()  # folded paths this result actually checked
+    production_input_supplied: bool = False
 
     @property
     def ok(self) -> bool:
@@ -213,7 +214,7 @@ def compute_overlaps(rehearsal: Mapping[str, str | os.PathLike[str]],
             # equal a rehearsal role path or contain one.
             if rel in {"equal", "ancestor"}:
                 found.append(Overlap(f"path:{name}", f"rehearsal:{rname}", rel))
-    return OverlapResult(tuple(found), reused)
+    return OverlapResult(tuple(found), reused, frozenset(reh.values()) | frozenset(excl.values()), bool(prod))
 
 
 def require_no_overlap(result: OverlapResult) -> None:
@@ -282,8 +283,8 @@ def build_rehearsal_env(production_env: Mapping[str, str] | None, destination: s
     the archive map to a fresh directory under ``destination``; production paths are never kept.
     """
     dest = Path(os.fspath(destination))
-    if not dest.is_absolute():
-        raise IsolationError("Rehearsal destination must be absolute.")
+    if not dest.is_absolute() or any(ch in str(dest) for ch in "$`\n\r\x00"):
+        raise IsolationError("Rehearsal destination must be absolute and free of '$', backtick and control characters.")
     prod = dict(production_env or {})
     validate_project_name(project_name, [prod.get("COMPOSE_PROJECT_NAME", "")])
     ports = plan_ports(prod, requested_ports)
@@ -397,7 +398,7 @@ def synthetic_secret(name: str) -> bytes:
 _MAX_SCAN_BYTES = 1 << 20
 
 
-def _digest(path: Path) -> str | None:
+def _read_small(path: Path) -> bytes | None:
     try:
         fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
     except OSError:
@@ -407,35 +408,41 @@ def _digest(path: Path) -> str | None:
         if not stat.S_ISREG(info.st_mode) or info.st_size > _MAX_SCAN_BYTES:
             return None
         with os.fdopen(fd, "rb", closefd=False) as handle:
-            return hashlib.sha256(handle.read(_MAX_SCAN_BYTES + 1)).hexdigest()
+            return handle.read(_MAX_SCAN_BYTES + 1)
     finally:
         os.close(fd)
+
+
+_MIN_SECRET_BYTES = 8
 
 
 def find_leaked_credentials(production_secrets_dir: str | os.PathLike[str],
                             rehearsal_root: str | os.PathLike[str],
                             names: Iterable[str] | None = None) -> list[str]:
-    """Names of external production credentials whose bytes appear in any file under the rehearsal root.
+    """Names of external production credentials found in any file under the rehearsal root.
 
-    Symlinks are not followed. Reports names only. A missing production file is skipped.
+    BEST EFFORT detective control: it flags a file that equals the credential, differs only by
+    surrounding whitespace, or contains the whitespace-stripped credential verbatim (files up to
+    1 MiB). Encoded or split copies are NOT detected; the primary control is structural (external
+    credentials are never copied). Symlinks are not followed. Reports names only.
     """
     wanted = [n for n in (names if names is not None else EXTERNAL_CONSUMERS) if CREDENTIAL_CLASSES.get(n) == EXTERNAL]
-    prod_hashes: dict[str, str] = {}
+    needles: dict[str, bytes] = {}
     for name in wanted:
-        digest = _digest(Path(production_secrets_dir) / name)
-        if digest:
-            prod_hashes[name] = digest
+        data = _read_small(Path(production_secrets_dir) / name)
+        if data is not None and len(data.strip()) >= _MIN_SECRET_BYTES:
+            needles[name] = data.strip()
     leaked: set[str] = set()
-    if not prod_hashes:
+    if not needles:
         return []
     for current, dirs, files in os.walk(rehearsal_root, followlinks=False):
         dirs[:] = [d for d in dirs if not (Path(current) / d).is_symlink()]
         for filename in files:
-            digest = _digest(Path(current) / filename)
-            if not digest:
+            data = _read_small(Path(current) / filename)
+            if data is None:
                 continue
-            for name, prod_digest in prod_hashes.items():
-                if hmac.compare_digest(digest, prod_digest):
+            for name, needle in needles.items():
+                if needle in data:
                     leaked.add(name)
     return sorted(leaked)
 
@@ -458,10 +465,22 @@ def write_rehearsal_env(path: str | os.PathLike[str], env: RehearsalEnv, overlap
     target = Path(os.fspath(path))
     if not target.is_absolute() or target.is_symlink() or target.exists():
         raise IsolationError("Environment output must be a new absolute path that is not a symlink.")
+    if not overlap.production_input_supplied:
+        raise IsolationError("Overlap result was computed without production paths.")
+    unchecked = [p for p in (*env.role_paths.values(), str(target)) if _fold_parts(p) not in overlap.subjects]
+    if unchecked:
+        raise IsolationError("Overlap result does not cover the environment's paths and output file.")
+    for key, value in env.values.items():
+        if any(ch in value for ch in "$`\n\r\x00"):
+            raise IsolationError(f"Value for {key} contains characters unsafe for Compose interpolation.")
     target.parent.mkdir(parents=True, exist_ok=True)
     body = "\n".join(f"{k}={json.dumps(v)}" for k, v in sorted(env.values.items())) + "\n"
     tmp = target.with_name(f".{target.name}.{secrets.token_hex(4)}.tmp")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    old_umask = os.umask(0o177)
+    try:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    finally:
+        os.umask(old_umask)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             handle.write(body)
@@ -500,6 +519,7 @@ class ModelReport:
 
     def as_dict(self) -> dict[str, Any]:
         return {"schema": SCHEMA, "result": "pass" if self.ok else "fail",
+                "production_input_supplied": bool(self.summary.get("production_input_supplied")),
                 "violations": [v.as_dict() for v in self.violations], "summary": self.summary}
 
 
@@ -558,6 +578,8 @@ def verify_compose_model(model: Mapping[str, Any], *, expected_project: str,
     except IsolationError as exc:
         add("expected-name-invalid", "-", str(exc))
     root_parts = _fold_parts(rehearsal_root)
+    if not root_parts:
+        raise IsolationError("Rehearsal root must not be the filesystem root.")
     prod_parts = {k: _fold_parts(v) for k, v in (production_paths or {}).items()}
     prod_ports = {int(p) for p in production_port_set}
     prod_names = {_norm_name(n) for n in production_project_names if n} | {PRODUCTION_PROJECT_NAME}
@@ -606,11 +628,20 @@ def verify_compose_model(model: Mapping[str, Any], *, expected_project: str,
         if not isinstance(svc, Mapping):
             add("service-malformed", sname, "Service definition is not an object.")
             continue
-        if svc.get("network_mode") == "host":
-            add("network-mode-host", sname, "network_mode host is forbidden.")
-        for key in ("pid", "ipc", "userns_mode", "uts"):
-            if svc.get(key) == "host":
-                add(f"{key}-host", sname, f"{key}: host is forbidden.")
+        for key in ("network_mode", "pid", "ipc", "uts", "userns_mode", "cgroup"):
+            value = svc.get(key)
+            if value in (None, "") or value in _SAFE_NAMESPACE_MODES:
+                continue
+            if isinstance(value, str) and value.startswith("service:") and value[8:] in services and value[8:] != sname:
+                continue
+            code = "network-mode-host" if key == "network_mode" and value == "host" else (
+                f"{key}-host" if value == "host" else f"{key}-foreign-namespace")
+            add(code, sname, f"{key} {value!r} is not allowed (only same-model service: references).")
+        if svc.get("volumes_from"):
+            add("volumes-from", sname, "volumes_from is forbidden.")
+        for opt in svc.get("security_opt") or []:
+            if "unconfined" in str(opt).lower():
+                add("security-opt-unconfined", sname, "Unconfined security profiles are forbidden.")
         if svc.get("privileged") in (True, "true"):
             add("privileged", sname, "Privileged containers are forbidden.")
         extra = {str(c).upper().removeprefix("CAP_") for c in svc.get("cap_add") or []} - {c.removeprefix("CAP_") for c in allowed_caps}
@@ -638,11 +669,20 @@ def verify_compose_model(model: Mapping[str, Any], *, expected_project: str,
         for mount in mounts:
             if mount["type"] == "bind":
                 check_source(sname, mount["source"], "bind mount")
+            elif mount["type"] == "volume":
+                if mount["source"] and mount["source"] not in (model.get("volumes") or {}):
+                    add("volume-undefined", sname, "Named volume mount is not defined in the model.")
+            elif mount["type"] not in ("tmpfs",):
+                add("mount-type", sname, f"Mount type {mount['type']!r} is not allowed.")
         for secret in svc.get("secrets") or []:
             sname_ref = secret.get("source") if isinstance(secret, Mapping) else secret
             if sname_ref not in (model.get("secrets") or {}):
                 add("secret-undefined", sname, "Service references an undefined secret.")
-        env = svc.get("environment") or {}
+        env = svc.get("environment")
+        if env is not None and not isinstance(env, Mapping):
+            add("environment-not-mapping", sname, "Environment must be a mapping in the resolved model.")
+            env = {}
+        env = env or {}
         if isinstance(env, Mapping):
             for key, value in env.items():
                 if key.startswith("WIREGUARD_") and key != "WIREGUARD_PRIVATE_KEY_SECRETFILE" and key != "WIREGUARD_ENDPOINT_PORT" \
@@ -663,6 +703,16 @@ def verify_compose_model(model: Mapping[str, Any], *, expected_project: str,
             if definition.get("external"):
                 add(f"external-{kind[:-1]}", "-", f"{kind[:-1].capitalize()} {key} is external.")
                 continue
+            if kind == "volumes":
+                opts = definition.get("driver_opts") or {}
+                if definition.get("driver") not in (None, "", "local"):
+                    add("volume-driver", "-", f"Volume {key} uses a non-local driver.")
+                if opts:
+                    device = opts.get("device") if isinstance(opts, Mapping) else None
+                    if isinstance(device, str) and device:
+                        check_source("-", device, f"volume {key} device")
+                    else:
+                        add("volume-driver-opts", "-", f"Volume {key} has driver options without a checkable device.")
             resolved = definition.get("name")
             if isinstance(resolved, str) and name and not resolved.startswith(f"{expected_project}_"):
                 add(f"unprefixed-{kind[:-1]}", "-", f"{kind[:-1].capitalize()} {key} is not prefixed by the project name.")
@@ -672,7 +722,7 @@ def verify_compose_model(model: Mapping[str, Any], *, expected_project: str,
                 add("external-secret", "-", f"Secret {key} is external.")
             elif definition.get("file"):
                 check_source("-", definition["file"], f"secret {key}")
-    report.summary = {"project": name, "services": summary_services,
+    report.summary = {"project": name, "production_input_supplied": bool(prod_parts), "services": summary_services,
                       "networks": sorted((model.get("networks") or {}).keys()),
                       "volumes": sorted((model.get("volumes") or {}).keys())}
     return report
@@ -734,6 +784,7 @@ class TeardownPlan:
     compose_down_command: tuple[str, ...]
     resource_label_filter: str
     refusals: tuple[str, ...]
+    production_input_supplied: bool = False
 
     @property
     def ok(self) -> bool:
@@ -743,7 +794,8 @@ class TeardownPlan:
         return {"schema": SCHEMA, "plan_only": True, "result": "ready" if self.ok else "refused",
                 "project": self.project_name, "operation_id": self.operation_id,
                 "directories": list(self.directories), "compose_down_command": list(self.compose_down_command),
-                "resource_label_filter": self.resource_label_filter, "refusals": list(self.refusals)}
+                "resource_label_filter": self.resource_label_filter, "refusals": list(self.refusals),
+                "production_input_supplied": self.production_input_supplied}
 
 
 def teardown_plan(root: str | os.PathLike[str], project_name: str, operation_id: str,
@@ -796,7 +848,8 @@ def teardown_plan(root: str | os.PathLike[str], project_name: str, operation_id:
                     directories.append(str(root_path.resolve()))
     return TeardownPlan(project_name, operation_id, tuple(directories),
                         ("docker", "compose", "-p", project_name, "down"),
-                        f"label=com.docker.compose.project={project_name}", tuple(refusals))
+                        f"label=com.docker.compose.project={project_name}", tuple(refusals),
+                        bool(production_paths))
 
 
 # --------------------------------------------------------------------------- evidence

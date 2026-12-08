@@ -295,7 +295,7 @@ def test_i12_teardown_refuses_symlink_mountpoint_foreign_marker(tmp_path, monkey
 def test_i13_env_written_only_after_checks_mode_0600_atomic(tmp_path):
     dest, env = make_env(tmp_path)
     out = tmp_path / "out" / "rehearsal.env"
-    ok_overlap = ri.compute_overlaps({"dest": dest}, {"p": tmp_path / "prod"})
+    ok_overlap = ri.compute_overlaps(env.role_paths, {"p": tmp_path / "prod"}, {"env": out})
     ok_creds = ri.classify_credentials(["portal-secret"])
     bad_overlap = ri.compute_overlaps({"dest": tmp_path / "prod" / "x"}, {"p": tmp_path / "prod"})
     with pytest.raises(IsolationError):
@@ -303,7 +303,25 @@ def test_i13_env_written_only_after_checks_mode_0600_atomic(tmp_path):
     with pytest.raises(IsolationError):
         ri.write_rehearsal_env(out, env, ok_overlap, ri.classify_credentials(["mystery"]))
     assert not out.exists() and not out.parent.exists() or not list(out.parent.iterdir())
-    ri.write_rehearsal_env(out, env, ok_overlap, ok_creds)
+    # F-6: result must cover this env's paths and output file, and include production input.
+    with pytest.raises(IsolationError):
+        ri.write_rehearsal_env(out, env, ri.compute_overlaps({"dest": dest}, {"p": tmp_path / "prod"}), ok_creds)
+    with pytest.raises(IsolationError):
+        ri.write_rehearsal_env(out, env, ri.compute_overlaps(env.role_paths, {}, {"env": out}), ok_creds)
+    with pytest.raises(IsolationError):
+        ri.write_rehearsal_env(tmp_path / "other.env", env, ok_overlap, ok_creds)
+    seen = {}
+    real_replace = os.replace
+    os.replace = lambda src, dst: (seen.update(mode=stat.S_IMODE(os.stat(src).st_mode)), real_replace(src, dst))[1]
+    try:
+        old = os.umask(0)  # even with a permissive umask the temp file is never group/world readable
+        try:
+            ri.write_rehearsal_env(out, env, ok_overlap, ok_creds)
+        finally:
+            os.umask(old)
+    finally:
+        os.replace = real_replace
+    assert seen["mode"] == 0o600
     assert stat.S_IMODE(out.stat().st_mode) == 0o600
     assert not [p for p in out.parent.iterdir() if p.name != out.name]  # no temp file left
     from foxden import load_env
@@ -427,3 +445,84 @@ def test_model_cli_exit_codes(tmp_path):
     assert subprocess.run(cmd, capture_output=True, text=True).returncode == 2
     stdin = subprocess.run(cmd[:5] + ["-"] + cmd[6:], input=json.dumps(good_model(dest)), capture_output=True, text=True)
     assert stdin.returncode == 0
+
+
+# --- review corrections F-1..F-6 ----------------------------------------------------------------
+@pytest.mark.parametrize("code,fn", [
+    ("network_mode-foreign-namespace", lambda m: m["services"]["portal"].update(network_mode="container:other")),
+    ("network_mode-foreign-namespace", lambda m: m["services"]["portal"].update(network_mode="service:missing")),
+    ("network_mode-foreign-namespace", lambda m: m["services"]["portal"].update(network_mode="service:portal")),
+    ("pid-foreign-namespace", lambda m: m["services"]["portal"].update(pid="container:other")),
+    ("ipc-foreign-namespace", lambda m: m["services"]["portal"].update(ipc="container:other")),
+    ("volumes-from", lambda m: m["services"]["portal"].update(volumes_from=["container:prod"])),
+    ("security-opt-unconfined", lambda m: m["services"]["portal"].update(security_opt=["seccomp=unconfined"])),
+    ("volume-driver", lambda m: m["volumes"].update(v={"name": "foxden-rehearsal-ab12cd34_v", "driver": "nfs"})),
+    ("volume-driver-opts", lambda m: m["volumes"].update(v={"name": "foxden-rehearsal-ab12cd34_v", "driver_opts": {"o": "bind"}})),
+    ("source-overlaps-production", lambda m: m["volumes"].update(
+        v={"name": "foxden-rehearsal-ab12cd34_v", "driver_opts": {"type": "none", "o": "bind", "device": "PRODDIR"}})),
+    ("source-outside-rehearsal-root", lambda m: m["volumes"].update(
+        v={"name": "foxden-rehearsal-ab12cd34_v", "driver_opts": {"type": "none", "o": "bind", "device": "/etc"}})),
+    ("volume-undefined", lambda m: m["services"]["portal"]["volumes"].append({"type": "volume", "source": "ghost", "target": "/g"})),
+    ("mount-type", lambda m: m["services"]["portal"]["volumes"].append({"type": "npipe", "source": "x", "target": "/g"})),
+    ("environment-not-mapping", lambda m: m["services"]["portal"].update(environment=["WIREGUARD_ADDRESSES=10.0.0.2/32"])),
+])
+def test_review_f1_f3_negative_fixtures(tmp_path, code, fn):
+    dest, prod = tmp_path / "reh", tmp_path / "prod"
+
+    def prepared(m):
+        fn(m)
+        for v in m.get("volumes", {}).values():
+            if v.get("driver_opts", {}).get("device") == "PRODDIR":
+                v["driver_opts"]["device"] = str(prod / "d")
+
+    rep = ri.verify_compose_model(mutate(dest, prepared), expected_project="foxden-rehearsal-ab12cd34",
+                                  rehearsal_root=dest, production_paths={"cfg": prod})
+    assert code in codes(rep), codes(rep)
+
+
+def test_review_positive_variants_still_pass(tmp_path):
+    dest = tmp_path / "reh"
+
+    def fn(m):
+        m["services"]["qbit"] = {"image": "q:1", "network_mode": "service:gluetun"}
+        m["services"]["portal"]["volumes"].append({"type": "volume", "source": "data", "target": "/d"})
+        m["services"]["portal"]["security_opt"] = ["no-new-privileges:true"]
+        m["volumes"]["data"] = {"name": "foxden-rehearsal-ab12cd34_data"}
+        m["volumes"]["bound"] = {"name": "foxden-rehearsal-ab12cd34_bound",
+                                 "driver_opts": {"type": "none", "o": "bind", "device": str(dest / "b")}}
+    rep = ri.verify_compose_model(mutate(dest, fn), expected_project="foxden-rehearsal-ab12cd34", rehearsal_root=dest)
+    assert rep.ok, rep.violations
+
+
+def test_review_f5_production_input_recorded_and_root_refused(tmp_path):
+    dest = tmp_path / "reh"
+    assert ri.verify_compose_model(good_model(dest), expected_project="foxden-rehearsal-ab12cd34",
+                                   rehearsal_root=dest).as_dict()["production_input_supplied"] is False
+    assert ri.verify_compose_model(good_model(dest), expected_project="foxden-rehearsal-ab12cd34", rehearsal_root=dest,
+                                   production_paths={"p": tmp_path / "p"}).as_dict()["production_input_supplied"] is True
+    with pytest.raises(IsolationError):
+        ri.verify_compose_model(good_model(dest), expected_project="foxden-rehearsal-ab12cd34", rehearsal_root="/")
+    root, project, op = make_root(tmp_path)
+    assert ri.teardown_plan(root, project, op).as_dict()["production_input_supplied"] is False
+    assert ri.teardown_plan(root, project, op, {"p": tmp_path / "x"}).as_dict()["production_input_supplied"] is True
+
+
+def test_review_f4_leak_scan_variants(tmp_path):
+    prod_dir, root = tmp_path / "ps", tmp_path / "reh"
+    prod_dir.mkdir()
+    root.mkdir()
+    (prod_dir / "wireguard-private-key").write_bytes(b"  SYNTHETIC-KEY-0123456789\n")
+    (root / "a").write_bytes(b"SYNTHETIC-KEY-0123456789")                      # whitespace differs
+    assert ri.find_leaked_credentials(prod_dir, root) == ["wireguard-private-key"]
+    (root / "a").write_bytes(b"[x]\nkey=SYNTHETIC-KEY-0123456789\n")            # embedded
+    assert ri.find_leaked_credentials(prod_dir, root) == ["wireguard-private-key"]
+    (root / "a").write_bytes(b"unrelated")
+    assert ri.find_leaked_credentials(prod_dir, root) == []
+    (prod_dir / "wireguard-private-key").write_bytes(b"\n")                    # empty secret never matches everything
+    assert ri.find_leaked_credentials(prod_dir, root) == []
+
+
+def test_review_f6_dollar_and_control_characters_refused(tmp_path):
+    for bad in ("$HOME", "a`b", "a\nb"):
+        with pytest.raises(IsolationError):
+            ri.build_rehearsal_env(PROD_ENV, tmp_path / bad, project_name="foxden-rehearsal-ab12cd34")
