@@ -118,6 +118,12 @@ def main() -> None:
         for r in sorted(items, key=lambda r: (r["sev"], r["id"], r["pkg"])):
             lines.append(f"{r['sev']}\t{r['id']}\t{r['pkg']} (src {r['src']})\tinstalled {r['ver']}\tfixed {r['fix']}")
         lines.append("")
+    lines.append("## rename-hypothesis evidence: baseline rows carrying the same CVE ID as each heuristic rename row")
+    for r in sorted(out["categories"]["package_rename_same_family_heuristic"], key=lambda r: (r["id"], r["pkg"])):
+        lines.append(f"candidate\t{r['id']}\t{r['pkg']}\tinstalled {r['ver']}\t{r['sev']}\tfixed {r['fix']}")
+        for b in sorted((b for b in base if b["id"] == r["id"]), key=lambda b: b["pkg"]):
+            lines.append(f"baseline\t{b['id']}\t{b['pkg']}\tinstalled {b['ver']}\t{b['sev']}\tfixed {b['fix']}")
+    lines.append("")
     lines.append("## candidate critical/high rows with a populated FixedVersion")
     for r in sorted((r for r in cand if r["sev"] in SEVERE and r["fix"] != "-"), key=lambda r: (r["pkg"], r["id"])):
         lines.append(f"{r['sev']}\t{r['id']}\t{r['pkg']}\tinstalled {r['ver']}\tfixed {r['fix']}")

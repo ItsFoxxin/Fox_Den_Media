@@ -67,6 +67,18 @@ jobs:
             docker image inspect --format "$v id={{.Id}} os={{.Os}}/{{.Architecture}}" "ti-$v-${{ matrix.component }}:$GITHUB_SHA" | tee -a evidence/images.txt
           done
           docker run --rm --entrypoint sh "ti-trixie-${{ matrix.component }}:$GITHUB_SHA" -c 'dpkg-query -W -f="${Package} ${Version}\n" openssl libssl3t64 libssl3 libzstd1 zlib1g libsqlite3-0 libxml2 2>/dev/null | sort' | tee evidence/trixie-packages.txt
+      - name: Record package provenance, base digest and the full Trixie package list
+        shell: bash
+        run: |
+          set -euo pipefail
+          img="ti-trixie-${{ matrix.component }}:$GITHUB_SHA"
+          docker run --rm --entrypoint dpkg-query "$img" -W -f='${Package} ${Version}\n' | sort > evidence/trixie-dpkg-all.txt
+          docker run --rm --entrypoint dpkg-query "ti-baseline-${{ matrix.component }}:$GITHUB_SHA" -W -f='${Package} ${Version}\n' | sort > evidence/baseline-dpkg-all.txt
+          grep -m1 '^FROM ' evidence/Dockerfile.trixie | tee evidence/trixie-base.txt
+          base_ref="$(sed -n 's/^FROM \(.*\)$/\1/p' evidence/Dockerfile.trixie | head -1)"
+          docker image inspect --format '{{json .RepoDigests}} {{.Os}}/{{.Architecture}}' "$base_ref" | tee evidence/trixie-base-digest.txt
+          # Provenance: apt origin and signature chain as seen by a fresh `apt-get update` in the image (needs normal runner network).
+          docker run --rm --entrypoint sh "$img" -c 'set -e; . /etc/os-release; echo "$PRETTY_NAME"; dpkg -s debian-archive-keyring 2>/dev/null | grep -E '^(Package|Version):' || true; ls /usr/share/keyrings /etc/apt/trusted.gpg.d 2>/dev/null; cat /etc/apt/sources.list.d/* 2>/dev/null || cat /etc/apt/sources.list; apt-get update 2>&1 | tail -12; apt-cache policy openssl libssl3t64 openssl-provider-legacy libzstd1 2>/dev/null' | tee evidence/apt-provenance.txt
       - name: Scan both images with identical Trivy and database
         shell: bash
         run: |

@@ -34,7 +34,7 @@ jobs:
             dockerfile_sha: 9892808b367fce3f56fdf987c3166c6483743148
           - variant: trixie-experiment
             dockerfile_sha: ''
-            dockerfile_ref: refs/heads/experiment/76-trixie-evidence
+            dockerfile_ref: refs/heads/experiment/76-trixie-identity-openssl
           - variant: bookworm-apt-upgrades
             dockerfile_sha: ''
             dockerfile_ref: refs/heads/security/76-bookworm-apt-upgrades
