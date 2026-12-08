@@ -156,9 +156,6 @@ jobs:
       # Unlike job-start 'vars', it lets R5 reject supersession/revocation
       # that happens between the earlier R4 and current publication approval.
       SECURITY_DISPOSITION_STATE_READ_TOKEN: ${{ secrets.SECURITY_DISPOSITION_STATE_READ_TOKEN }}
-      # Environment-only credential for the protection check (verify_environment)
-      # and nothing else. No fallback to the job token if absent (Issue #124).
-      RELEASE_PROTECTION_CHECK_TOKEN: ${{ secrets.RELEASE_PROTECTION_CHECK_TOKEN }}
       SECURITY_DISPOSITION_TRUST_B64: ${{ vars.SECURITY_DISPOSITION_TRUST_B64 }}
       SECURITY_DISPOSITION_LIFECYCLE_B64: ${{ vars.SECURITY_DISPOSITION_LIFECYCLE_B64 }}
       SECURITY_DISPOSITION_LIFECYCLE_SIG_B64: ${{ vars.SECURITY_DISPOSITION_LIFECYCLE_SIG_B64 }}
@@ -181,6 +178,10 @@ jobs:
           fi
       - name: Verify publication environment and release protections before any write
         shell: bash
+        # Step-level only (Issue #124, B-1): environment-only credential for the
+        # protection check. Not set at workflow or job level; no job-token fallback.
+        env:
+          RELEASE_PROTECTION_CHECK_TOKEN: ${{ secrets.RELEASE_PROTECTION_CHECK_TOKEN }}
         run: |
           set -euo pipefail
           # Fails closed unless the live environment (reviewers, main only),
@@ -226,11 +227,19 @@ jobs:
           mkdir -p release-assets
           python -m scripts.release_publication assets --source-sha "$SOURCE_SHA" \
             --r4-run-id "$R4_RUN_ID"
-      - name: Reconcile and publish under a fresh run-bound owner approval
+      - name: Install pinned cryptography (without the protection-check credential)
         shell: bash
         run: |
           set -euo pipefail
           python -m pip install cryptography==50.0.2
+      - name: Reconcile and publish under a fresh run-bound owner approval
+        shell: bash
+        # Step-level only (Issue #124, B-1): the publisher repeats the protection
+        # check before every write.
+        env:
+          RELEASE_PROTECTION_CHECK_TOKEN: ${{ secrets.RELEASE_PROTECTION_CHECK_TOKEN }}
+        run: |
+          set -euo pipefail
           # Re-verifies live reviewer trust, the F-04 lifecycle ledger and the
           # protected source, then classifies the remote tag/release state.
           # Before EVERY write (tag, draft, each asset, publish) it re-reads

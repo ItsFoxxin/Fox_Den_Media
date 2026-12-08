@@ -2800,6 +2800,39 @@ class EnvironmentVerificationTests(unittest.TestCase):
                 R5.verify_environment()
             self.assertNotIn(self.PROTECTION_TOKEN, str(caught.exception) + out.getvalue())
 
+    def test_child_processes_never_receive_the_protection_credential(self):
+        seen = []
+        class Done:
+            returncode = 0
+            stdout = b"x" * 10
+        def capture(*args, **kwargs):
+            seen.append(kwargs.get("env"))
+            return Done()
+        with patch.object(R5.subprocess, "run", side_effect=capture):
+            R5.run_command(["true"], output=True)
+            R5.source_key_policy(SHA)
+        from scripts import lifecycle_final_gate as gate
+        with patch.object(gate.subprocess, "run", side_effect=capture):
+            gate.git_show(SHA, "x")
+        self.assertEqual(len(seen), 3)
+        for env in seen:
+            self.assertIsInstance(env, dict)
+            self.assertNotIn("RELEASE_PROTECTION_CHECK_TOKEN", env)
+            self.assertEqual(env.get("GH_TOKEN"), "synthetic-job-token")  # others pass through
+        self.assertEqual(R5.child_environment().get("GH_TOKEN"), "synthetic-job-token")
+        self.assertNotIn("RELEASE_PROTECTION_CHECK_TOKEN", R5.child_environment())
+        self.assertIn("RELEASE_PROTECTION_CHECK_TOKEN", os.environ)  # parent keeps it
+
+    def test_every_child_process_launch_scrubs_the_credential(self):
+        # Static guard: a new subprocess launch in the F-03/F-04 publisher code
+        # that does not pass an explicit scrubbed env would inherit the secret.
+        for name in ("scripts/release_publication.py", "scripts/lifecycle_final_gate.py"):
+            source = (ROOT / name).read_text()
+            launches = re.findall(r"subprocess\.(?:run|Popen|check_output|check_call|call)\(",
+                                  source)
+            scrubbed = source.count("env=child_environment()") + source.count("check=False, env=env)")
+            self.assertEqual(len(launches), scrubbed, name)
+
     def test_omitted_bypass_actors_is_distinguished_from_an_empty_list(self):
         omitted = dict(self.RULESET)
         del omitted["bypass_actors"]
@@ -3355,12 +3388,34 @@ class R5WorkflowStaticTests(unittest.TestCase):
                          ["RELEASE_PROTECTION_CHECK_TOKEN",
                           "RELEASE_PUBLICATION_ARMED",
                           "SECURITY_DISPOSITION_STATE_READ_TOKEN"])
-        # The protection-check credential belongs to the environment job only.
-        self.assertNotIn("RELEASE_PROTECTION_CHECK_TOKEN", json.dumps(self.preflight))
-        self.assertIn("RELEASE_PROTECTION_CHECK_TOKEN", json.dumps(self.publish["env"]))
-        self.assertNotIn("RELEASE_PROTECTION_CHECK_TOKEN",
-                         json.dumps({k: v for k, v in self.workflow.items()
-                                     if k != "jobs"}))
+        # B-1: the protection-check credential is assigned ONLY at step level, on
+        # exactly the two authorized steps; never at workflow, job or other steps.
+        secret = "RELEASE_PROTECTION_CHECK_TOKEN"
+        self.assertNotIn(secret, json.dumps({k: v for k, v in self.workflow.items()
+                                             if k != "jobs"}))
+        for name, job in self.workflow["jobs"].items():
+            self.assertNotIn(secret, json.dumps(job.get("env", {})), name)
+        self.assertNotIn(secret, json.dumps(self.preflight))
+        holders = [step.get("name") for step in self.publish["steps"]
+                   if secret in json.dumps(step.get("env", {}))]
+        self.assertEqual(holders, [
+            "Verify publication environment and release protections before any write",
+            "Reconcile and publish under a fresh run-bound owner approval"])
+        for step in self.publish["steps"]:
+            if step.get("name") in holders:
+                self.assertEqual(step["env"], {secret: "${{ secrets." + secret + " }}"})
+                # Only the publisher entrypoint runs here: no pip, gh, docker or
+                # other tool inherits the credential from the shell.
+                commands = [line.strip() for line in step["run"].splitlines()
+                            if line.strip() and not line.strip().startswith("#")]
+                for line in commands:
+                    for forbidden in ("pip ", "docker ", "gh ", "curl ", "wget ", "printf"):
+                        self.assertNotIn(forbidden, line, step["name"])
+            else:
+                self.assertNotIn(secret, json.dumps(step), step.get("name"))
+        # The only references to the secret anywhere are those two assignments
+        # plus explanatory comments.
+        self.assertEqual(len(re.findall(r"\$\{\{\s*secrets\." + secret, self.text)), 2)
         triggers = self.workflow.get("on", self.workflow.get(True))
         self.assertEqual(list(triggers), ["workflow_dispatch"])
         for forbidden in ("packages: write", "id-token", "actions: write",

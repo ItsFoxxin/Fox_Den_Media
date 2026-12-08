@@ -680,8 +680,20 @@ def live_check(source_sha: str, r4_id: int) -> dict:
     return run
 
 
+def child_environment() -> dict[str, str]:
+    """Environment for child processes, without the protection-check credential.
+
+    The credential is only needed by this process's own HTTP calls
+    (``verify_environment``). Children such as gh, docker and git never need it,
+    so they are not given it. Other variables are inherited unchanged.
+    """
+    return {key: value for key, value in os.environ.items()
+            if key != "RELEASE_PROTECTION_CHECK_TOKEN"}
+
+
 def run_command(command: list[str], *, output: bool = False) -> str:
-    result = subprocess.run(command, text=True, capture_output=True, check=False)
+    result = subprocess.run(command, text=True, capture_output=True, check=False,
+                            env=child_environment())
     require(result.returncode == 0, "External image/attestation verifier failed: " + command[0:3].__repr__())
     return result.stdout if output else ""
 
@@ -848,7 +860,7 @@ def source_key_policy(source_sha: str) -> bytes:
     """
     require(valid_sha(source_sha), "Invalid key policy source commit")
     raw = subprocess.run(["git", "show", source_sha + ":" + KEY_POLICY_PATH],
-                         capture_output=True, check=False)
+                         capture_output=True, check=False, env=child_environment())
     require(raw.returncode == 0 and 0 < len(raw.stdout) < 1024 * 1024,
             "Pinned owner lifecycle key policy unavailable at source commit")
     return raw.stdout
