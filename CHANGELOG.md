@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.10.1 - 2026-12-08
+
+### Fixed
+
+- Fixes #117: Legacy restore with `--apply-ownership` applied the recorded mode before changing ownership, and Linux `chown(2)` clears setuid/setgid on regular files, so recorded special permission bits were silently discarded. Ownership is now applied first and the recorded mode afterwards, and restore fails closed if a recorded special bit is not present on a restored path. Archive formats, commands and the non-ownership restore path are unchanged.
+
+### Validation and rollback
+
+- Regression tests use synthetic archives only and are labelled: one PRIVILEGED test performs a real `chown` and runs only as root in a disposable identity; the others SIMULATE the kernel behaviour and run unprivileged. No NAS, real backup, restore or credential is involved.
+- Roll back through a separately reviewed source revision; no runtime image, NAS state or production service changes.
+
 ## 0.10.0 - 2026-12-05
 
 ### Added
