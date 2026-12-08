@@ -1,20 +1,15 @@
-FROM python:3.12.15-slim-bookworm
+FROM python:3.12.16-slim-trixie@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016
 ARG APP_UID=10001
 ARG APP_GID=10001
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
-# Debian DLA-4880-1: bootstrap APT without retry-based verification bypass.
-RUN set -eu; \
-    apt-get -o Acquire::Retries=0 update; \
-    apt-get -o Acquire::Retries=0 install -y --no-install-recommends --only-upgrade apt libapt-pkg6.0; \
-    dpkg --compare-versions "$(dpkg-query -W -f='${Version}' apt)" ge '2.6.2'; \
-    dpkg --compare-versions "$(dpkg-query -W -f='${Version}' libapt-pkg6.0)" ge '2.6.2'; \
-    rm -rf /var/lib/apt/lists/*
-# Debian Bookworm DTLS security fix (CVE-2026-84782); fail closed for stale mirrors.
+# EXPERIMENT (Issue #76, evidence only, NOT authorized for adoption): Debian Trixie base; Bookworm-specific apt/OpenSSL guards removed.
 RUN set -eu; \
     apt-get update; \
-    apt-get install -y --no-install-recommends --only-upgrade openssl libssl3; \
-    dpkg --compare-versions "$(dpkg-query -W -f='${Version}' openssl)" ge '3.0.22-1~deb12u2'; \
-    dpkg --compare-versions "$(dpkg-query -W -f='${Version}' libssl3)" ge '3.0.22-1~deb12u2'; \
+    apt-get install -y --no-install-recommends --only-upgrade openssl libssl3t64 openssl-provider-legacy libzstd1; \
+    dpkg --compare-versions "$(dpkg-query -W -f='${Version}' libzstd1)" ge '1.5.7+dfsg-1+deb13u1'; \
+    dpkg --compare-versions "$(dpkg-query -W -f='${Version}' openssl)" ge '3.5.10-1~deb13u1'; \
+    dpkg --compare-versions "$(dpkg-query -W -f='${Version}' libssl3t64)" ge '3.5.10-1~deb13u1'; \
+    dpkg --compare-versions "$(dpkg-query -W -f='${Version}' openssl-provider-legacy)" ge '3.5.10-1~deb13u1'; \
     rm -rf /var/lib/apt/lists/*
 RUN test "$APP_UID" -gt 0 && test "$APP_GID" -gt 0 \
     && groupadd -g "$APP_GID" foxden \
