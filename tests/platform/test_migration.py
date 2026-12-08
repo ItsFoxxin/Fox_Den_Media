@@ -1930,3 +1930,102 @@ def test_cli_host_inventory_browser_semantics_and_allow_partial(tmp_path: Path, 
                                       "--expected-mode", "media", "--output", str(tmp_path / "x.json"),
                                       "--with-browser"])
     assert migration.main() == 2 and "Music deployment mode" in capsys.readouterr().err
+
+
+# ---- Issue #117 (WP-B04-4 L1): legacy restore applies ownership before special mode bits ---------
+
+import stat as _stat  # noqa: E402
+
+SPECIAL_FILE_MODES = {"setuid.bin": 0o4755, "setgid.bin": 0o2755, "setuid-setgid.bin": 0o6750, "plain.bin": 0o640}
+SPECIAL_ROLE_DIR = "gluetun-config"  # a role directory; its setgid bit is recorded as the role mode
+needs_root = pytest.mark.skipif(os.geteuid() != 0, reason="PRIVILEGED: real chown needs root; run in a disposable root identity")
+
+
+def special_bit_archive(tmp_path: Path, owner: tuple[int, int] | None = None) -> tuple[Path, dict[str, int]]:
+    values = complete_values(tmp_path)
+    base = Path(values["GLUETUN_CONFIG_PATH"])
+    for name, mode in SPECIAL_FILE_MODES.items():
+        (base / name).write_bytes(b"synthetic-" + name.encode())
+        if owner is not None:
+            os.chown(base / name, *owner)
+        (base / name).chmod(mode)
+    archive = create_backup(values, tmp_path / "backups", mode="full-managed", execute=True, writers_stopped=True)
+    assert archive is not None and verify_backup(archive)
+    return archive, SPECIAL_FILE_MODES
+
+
+def assert_special_modes(destination: Path, modes: dict[str, int]) -> None:
+    for name, mode in modes.items():
+        actual = _stat.S_IMODE((destination / SPECIAL_ROLE_DIR / name).stat().st_mode)
+        assert actual == mode, f"{name}: recorded {mode:o}, restored {actual:o}"
+
+
+def test_archive_records_special_bits_in_manifest(tmp_path: Path) -> None:
+    archive, modes = special_bit_archive(tmp_path)
+    manifest = json.loads(archive.with_suffix(archive.suffix + ".manifest.json").read_text(encoding="utf-8"))
+    recorded = {Path(i["path"]).name: i["mode"] for i in manifest["files"] if i["role"] == SPECIAL_ROLE_DIR}
+    assert {k: recorded[k] for k in modes} == modes
+
+
+def test_restore_without_ownership_preserves_special_bits(tmp_path: Path) -> None:
+    archive, modes = special_bit_archive(tmp_path)
+    report = restore_rehearsal(archive, tmp_path / "restore", execute=True)
+    assert report and report["result"] == "pass" and report["ownership_applied"] is False
+    assert_special_modes(tmp_path / "restore", modes)
+
+
+def simulate_kernel_chown(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """SIMULATED (not privileged): emulate Linux chown(2), which clears setuid/setgid on regular files."""
+    import migration
+    calls: list[str] = []
+
+    def fake_chown(path, uid, gid, *a, **k):
+        calls.append(str(path))
+        details = os.stat(path)
+        if _stat.S_ISREG(details.st_mode):
+            os.chmod(path, _stat.S_IMODE(details.st_mode) & ~0o6000)
+
+    monkeypatch.setattr(migration.os, "chown", fake_chown)
+    monkeypatch.setattr(migration.os, "geteuid", lambda: 0)
+    return calls
+
+
+def test_simulated_ownership_change_keeps_special_bits(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    archive, modes = special_bit_archive(tmp_path)
+    calls = simulate_kernel_chown(monkeypatch)
+    report = restore_rehearsal(archive, tmp_path / "restore", execute=True, apply_ownership=True)
+    assert report and report["result"] == "pass" and report["ownership_applied"] is True and calls
+    assert_special_modes(tmp_path / "restore", modes)
+
+
+def test_simulated_restore_fails_closed_when_special_bits_are_lost(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """If the filesystem still drops a recorded bit after the final chmod, restore must not report success."""
+    import migration
+    archive, _ = special_bit_archive(tmp_path)
+    simulate_kernel_chown(monkeypatch)
+    real_chmod = os.chmod
+    monkeypatch.setattr(migration.os, "chmod", lambda p, m, *a, **k: real_chmod(p, m & ~0o6000, *a, **k))
+    with pytest.raises(ConfigError, match="special permission bits"):
+        restore_rehearsal(archive, tmp_path / "restore", execute=True, apply_ownership=True)
+
+
+@needs_root
+def test_privileged_real_chown_preserves_special_bits(tmp_path: Path) -> None:
+    """PRIVILEGED: real chown to a different non-root owner on a real filesystem (requires root)."""
+    for path in (tmp_path,):
+        path.chmod(0o755)
+    archive, modes = special_bit_archive(tmp_path, owner=(65534, 65533))
+    report = restore_rehearsal(archive, tmp_path / "restore", execute=True, apply_ownership=True)
+    assert report and report["result"] == "pass" and report["ownership_applied"] is True
+    assert_special_modes(tmp_path / "restore", modes)
+    for name in modes:
+        details = (tmp_path / "restore" / SPECIAL_ROLE_DIR / name).stat()
+        assert (details.st_uid, details.st_gid) == (65534, 65533)
+
+
+def test_apply_ownership_still_refused_for_non_root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import migration
+    archive, _ = special_bit_archive(tmp_path)
+    monkeypatch.setattr(migration.os, "geteuid", lambda: 1000)
+    with pytest.raises(ConfigError, match="requires root"):
+        restore_rehearsal(archive, tmp_path / "restore", execute=True, apply_ownership=True)
