@@ -142,15 +142,37 @@ class Overlap:
         return {"first": self.first, "second": self.second, "relation": self.relation}
 
 
+MISSING, EMPTY, DECLARED = "missing", "empty", "declared"
+
+
+def declaration_state(production: Mapping[str, Any] | None) -> str:
+    """Interface contract for production-path declarations.
+
+    ``missing`` (None / not supplied) and ``empty`` (supplied but declares nothing) both mean the
+    caller has not told us what to protect; neither can establish verified isolation. Only a
+    non-empty mapping is ``declared``. Anything that is not a mapping is refused.
+    """
+    if production is None:
+        return MISSING
+    if not isinstance(production, Mapping):
+        raise IsolationError("Production declarations must be a mapping of label to path.")
+    return DECLARED if production else EMPTY
+
+
 @dataclass(frozen=True)
 class OverlapResult:
     overlaps: tuple[Overlap, ...]
     production_paths_reused: bool
     subjects: frozenset[tuple[str, ...]] = frozenset()  # folded paths this result actually checked
-    production_input_supplied: bool = False
+    production_declaration: str = MISSING
+
+    @property
+    def production_input_supplied(self) -> bool:
+        return self.production_declaration == DECLARED
 
     @property
     def ok(self) -> bool:
+        """No overlap found. NOT a statement that isolation was verified; see production_input_supplied."""
         return not self.overlaps
 
 
@@ -174,7 +196,7 @@ def _relation(a: tuple[str, ...], b: tuple[str, ...]) -> str | None:
 
 
 def compute_overlaps(rehearsal: Mapping[str, str | os.PathLike[str]],
-                     production: Mapping[str, str | os.PathLike[str]],
+                     production: Mapping[str, str | os.PathLike[str]] | None,
                      exclusive: Mapping[str, str | os.PathLike[str]] | None = None) -> OverlapResult:
     """Cross-check every rehearsal path against every production path.
 
@@ -182,8 +204,9 @@ def compute_overlaps(rehearsal: Mapping[str, str | os.PathLike[str]],
     must additionally not overlap one another or any rehearsal path unless they are the *same
     label*. The filesystem root counts as an ancestor of everything and is therefore refused.
     """
+    declaration = declaration_state(production)
     reh = {k: _fold_parts(v) for k, v in rehearsal.items()}
-    prod = {k: _fold_parts(v) for k, v in production.items()}
+    prod = {k: _fold_parts(v) for k, v in (production or {}).items()}
     excl = {k: _fold_parts(v) for k, v in (exclusive or {}).items()}
     found: list[Overlap] = []
     reused = False
@@ -214,7 +237,7 @@ def compute_overlaps(rehearsal: Mapping[str, str | os.PathLike[str]],
             # equal a rehearsal role path or contain one.
             if rel in {"equal", "ancestor"}:
                 found.append(Overlap(f"path:{name}", f"rehearsal:{rname}", rel))
-    return OverlapResult(tuple(found), reused, frozenset(reh.values()) | frozenset(excl.values()), bool(prod))
+    return OverlapResult(tuple(found), reused, frozenset(reh.values()) | frozenset(excl.values()), declaration)
 
 
 def require_no_overlap(result: OverlapResult) -> None:
@@ -519,7 +542,8 @@ class ModelReport:
 
     def as_dict(self) -> dict[str, Any]:
         return {"schema": SCHEMA, "result": "pass" if self.ok else "fail",
-                "production_input_supplied": bool(self.summary.get("production_input_supplied")),
+                "production_declaration": self.summary.get("production_declaration", MISSING),
+                "production_input_supplied": self.summary.get("production_declaration") == DECLARED,
                 "violations": [v.as_dict() for v in self.violations], "summary": self.summary}
 
 
@@ -580,6 +604,7 @@ def verify_compose_model(model: Mapping[str, Any], *, expected_project: str,
     root_parts = _fold_parts(rehearsal_root)
     if not root_parts:
         raise IsolationError("Rehearsal root must not be the filesystem root.")
+    declaration = declaration_state(production_paths)
     prod_parts = {k: _fold_parts(v) for k, v in (production_paths or {}).items()}
     prod_ports = {int(p) for p in production_port_set}
     prod_names = {_norm_name(n) for n in production_project_names if n} | {PRODUCTION_PROJECT_NAME}
@@ -722,7 +747,7 @@ def verify_compose_model(model: Mapping[str, Any], *, expected_project: str,
                 add("external-secret", "-", f"Secret {key} is external.")
             elif definition.get("file"):
                 check_source("-", definition["file"], f"secret {key}")
-    report.summary = {"project": name, "production_input_supplied": bool(prod_parts), "services": summary_services,
+    report.summary = {"project": name, "production_declaration": declaration, "services": summary_services,
                       "networks": sorted((model.get("networks") or {}).keys()),
                       "volumes": sorted((model.get("volumes") or {}).keys())}
     return report
@@ -784,7 +809,11 @@ class TeardownPlan:
     compose_down_command: tuple[str, ...]
     resource_label_filter: str
     refusals: tuple[str, ...]
-    production_input_supplied: bool = False
+    production_declaration: str = MISSING
+
+    @property
+    def production_input_supplied(self) -> bool:
+        return self.production_declaration == DECLARED
 
     @property
     def ok(self) -> bool:
@@ -795,6 +824,7 @@ class TeardownPlan:
                 "project": self.project_name, "operation_id": self.operation_id,
                 "directories": list(self.directories), "compose_down_command": list(self.compose_down_command),
                 "resource_label_filter": self.resource_label_filter, "refusals": list(self.refusals),
+                "production_declaration": self.production_declaration,
                 "production_input_supplied": self.production_input_supplied}
 
 
@@ -808,6 +838,7 @@ def teardown_plan(root: str | os.PathLike[str], project_name: str, operation_id:
     validate_project_name(project_name)
     if not OPERATION_ID_RE.fullmatch(operation_id):
         raise IsolationError("Invalid operation id.")
+    declaration = declaration_state(production_paths)
     refusals: list[str] = []
     root_path = Path(os.fspath(root))
     directories: list[str] = []
@@ -849,7 +880,7 @@ def teardown_plan(root: str | os.PathLike[str], project_name: str, operation_id:
     return TeardownPlan(project_name, operation_id, tuple(directories),
                         ("docker", "compose", "-p", project_name, "down"),
                         f"label=com.docker.compose.project={project_name}", tuple(refusals),
-                        bool(production_paths))
+                        declaration)
 
 
 # --------------------------------------------------------------------------- evidence
@@ -857,8 +888,12 @@ def teardown_plan(root: str | os.PathLike[str], project_name: str, operation_id:
 def build_evidence(env: RehearsalEnv, overlap: OverlapResult, credentials: CredentialPlan,
                    model_report: ModelReport | None, *, operation_id: str) -> dict[str, Any]:
     """Uniform, secret-free isolation record. ``production_paths_reused`` is computed, never constant."""
+    # Verified isolation requires production declarations to be actually *declared* (non-empty) in
+    # both the overlap check and the Compose verification, not merely "no overlap found".
+    model_declaration = model_report.summary.get("production_declaration", MISSING) if model_report else MISSING
     verified = bool(env.production_env_supplied and overlap.ok and credentials.ok
-                    and model_report is not None and model_report.ok)
+                    and overlap.production_declaration == DECLARED
+                    and model_report is not None and model_report.ok and model_declaration == DECLARED)
     return {
         "schema": SCHEMA, "operation_id": operation_id, "project": env.project_name,
         "ports": dict(env.ports), "bind_ips": {k: env.values[k] for k in ("FOXDEN_BIND_IP", "QBIT_BIND_IP")},
@@ -869,6 +904,7 @@ def build_evidence(env: RehearsalEnv, overlap: OverlapResult, credentials: Crede
         "overlaps": [o.as_dict() for o in overlap.overlaps],
         "production_paths_reused": overlap.production_paths_reused,
         "production_env_supplied": env.production_env_supplied,
+        "production_declaration": {"overlap": overlap.production_declaration, "compose_model": model_declaration},
         "compose_model": None if model_report is None else model_report.as_dict(),
         "isolation_verified": verified, "operational_acceptance": "not-granted",
     }
@@ -897,7 +933,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             raise IsolationError("Inputs must be JSON objects.")
         report = verify_compose_model(
             model, expected_project=args.project_name, rehearsal_root=args.rehearsal_root,
-            production_paths=prod.get("paths") or {},
+            production_paths=prod.get("paths"),
             production_port_set=prod.get("ports") or DEFAULT_PRODUCTION_PORTS,
             production_project_names=prod.get("project_names") or ())
     except (IsolationError, OSError, ValueError) as exc:

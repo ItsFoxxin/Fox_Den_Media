@@ -342,7 +342,8 @@ def test_i14_production_paths_reused_is_computed(tmp_path):
     clean = ri.compute_overlaps({"dest": dest}, {"p": tmp_path / "prod"})
     dirty = ri.compute_overlaps({"dest": tmp_path / "prod" / "d"}, {"p": tmp_path / "prod"})
     creds = ri.classify_credentials(["portal-secret"])
-    model = ri.verify_compose_model(good_model(dest), expected_project=env.project_name, rehearsal_root=dest)
+    model = ri.verify_compose_model(good_model(dest), expected_project=env.project_name, rehearsal_root=dest,
+                                    production_paths={"p": tmp_path / "prod"})
     good = ri.build_evidence(env, clean, creds, model, operation_id="ab12cd34ef")
     assert good["production_paths_reused"] is False and good["isolation_verified"] is True
     bad = ri.build_evidence(env, dirty, creds, model, operation_id="ab12cd34ef")
@@ -526,3 +527,94 @@ def test_review_f6_dollar_and_control_characters_refused(tmp_path):
     for bad in ("$HOME", "a`b", "a\nb"):
         with pytest.raises(IsolationError):
             ri.build_rehearsal_env(PROD_ENV, tmp_path / bad, project_name="foxden-rehearsal-ab12cd34")
+
+
+# --- false-success correction: missing/empty production declarations never verify isolation ------
+def _evidence(tmp_path, *, overlap_prod, model_prod):
+    dest, env = make_env(tmp_path)
+    overlap = ri.compute_overlaps({"dest": dest}, overlap_prod)
+    model = ri.verify_compose_model(good_model(dest), expected_project=env.project_name, rehearsal_root=dest,
+                                    production_paths=model_prod)
+    creds = ri.classify_credentials(["portal-secret"])
+    return ri.build_evidence(env, overlap, creds, model, operation_id="ab12cd34ef"), overlap, model
+
+
+def test_declaration_state_contract():
+    assert ri.declaration_state(None) == "missing"
+    assert ri.declaration_state({}) == "empty"
+    assert ri.declaration_state({"p": "/x"}) == "declared"
+    for bad in ([], ["/x"], "/x", 0):
+        with pytest.raises(IsolationError):
+            ri.declaration_state(bad)
+    with pytest.raises(IsolationError):
+        ri.compute_overlaps({"d": "/tmp/a"}, {"p": ""})  # declared but unusable path is refused, not skipped
+
+
+@pytest.mark.parametrize("overlap_prod,model_prod,expected_overlap,expected_model", [
+    (None, None, "missing", "missing"),
+    ({}, {}, "empty", "empty"),
+    (None, "DECL", "missing", "declared"),
+    ("DECL", None, "declared", "missing"),
+    ({}, "DECL", "empty", "declared"),
+    ("DECL", {}, "declared", "empty"),
+])
+def test_missing_or_empty_declaration_never_verifies_isolation(tmp_path, overlap_prod, model_prod, expected_overlap, expected_model):
+    decl = {"p": tmp_path / "prod"}
+    ev, overlap, model = _evidence(tmp_path, overlap_prod=decl if overlap_prod == "DECL" else overlap_prod,
+                                   model_prod=decl if model_prod == "DECL" else model_prod)
+    assert overlap.ok and model.ok  # nothing found, which is exactly the old false-success path
+    assert ev["isolation_verified"] is False
+    assert ev["production_declaration"] == {"overlap": expected_overlap, "compose_model": expected_model}
+    assert ev["compose_model"]["production_declaration"] == expected_model
+
+
+def test_valid_declaration_on_both_checks_verifies(tmp_path):
+    decl = {"p": tmp_path / "prod"}
+    ev, overlap, model = _evidence(tmp_path, overlap_prod=decl, model_prod=decl)
+    assert ev["isolation_verified"] is True and overlap.production_input_supplied and model.as_dict()["production_input_supplied"]
+
+
+def test_declared_declaration_does_not_mask_real_findings(tmp_path):
+    decl = {"p": tmp_path / "prod"}
+    dest, env = make_env(tmp_path)
+    bad_overlap = ri.compute_overlaps({"dest": tmp_path / "prod" / "d"}, decl)
+    model = ri.verify_compose_model(good_model(dest), expected_project=env.project_name, rehearsal_root=dest, production_paths=decl)
+    creds = ri.classify_credentials(["portal-secret"])
+    assert ri.build_evidence(env, bad_overlap, creds, model, operation_id="ab12cd34ef")["isolation_verified"] is False
+    bad_model = ri.verify_compose_model(mutate(dest, lambda m: m["services"]["portal"].update(privileged=True)),
+                                        expected_project=env.project_name, rehearsal_root=dest, production_paths=decl)
+    good_overlap = ri.compute_overlaps({"dest": dest}, decl)
+    assert ri.build_evidence(env, good_overlap, creds, bad_model, operation_id="ab12cd34ef")["isolation_verified"] is False
+    assert ri.build_evidence(env, good_overlap, ri.classify_credentials(["mystery"]), model, operation_id="ab12cd34ef")["isolation_verified"] is False
+
+
+def test_env_writer_and_teardown_report_declaration_state(tmp_path):
+    dest, env = make_env(tmp_path)
+    out = tmp_path / "o.env"
+    creds = ri.classify_credentials(["portal-secret"])
+    for prod in (None, {}):
+        with pytest.raises(IsolationError):
+            ri.write_rehearsal_env(out, env, ri.compute_overlaps(env.role_paths, prod, {"env": out}), creds)
+    assert not out.exists()
+    root, project, op = make_root(tmp_path)
+    assert ri.teardown_plan(root, project, op).as_dict()["production_declaration"] == "missing"
+    assert ri.teardown_plan(root, project, op, {}).as_dict()["production_declaration"] == "empty"
+    assert ri.teardown_plan(root, project, op, {"p": tmp_path / "x"}).as_dict()["production_declaration"] == "declared"
+
+
+def test_cli_reports_declaration_state(tmp_path):
+    dest = tmp_path / "reh"
+    model = tmp_path / "m.json"
+    model.write_text(json.dumps(good_model(dest)))
+    base = [sys.executable, "-I", str(ROOT / "scripts" / "rehearsal_isolation.py"), "verify-model", "--model", str(model),
+            "--project-name", "foxden-rehearsal-ab12cd34", "--rehearsal-root", str(dest)]
+    states = {}
+    for label, payload in (("missing", None), ("empty", {"paths": {}}), ("declared", {"paths": {"p": str(tmp_path / "p")}})):
+        cmd = list(base)
+        if payload is not None:
+            pj = tmp_path / f"{label}.json"
+            pj.write_text(json.dumps(payload))
+            cmd += ["--production-json", str(pj)]
+        out = json.loads(subprocess.run(cmd, capture_output=True, text=True).stdout)
+        states[label] = out["production_declaration"]
+    assert states == {"missing": "missing", "empty": "empty", "declared": "declared"}
