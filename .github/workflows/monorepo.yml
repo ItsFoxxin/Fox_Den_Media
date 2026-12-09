@@ -205,6 +205,11 @@ jobs:
           FOXDEN_RESTIC_BINARY: /usr/bin/restic
           FOXDEN_REQUIRE_RESTIC: "1"
         run: mkdir -p reports && python -m pytest tests/platform/test_migration.py tests/platform/test_restic_recovery.py tests/platform/test_restic_recovery_security.py -q --junitxml=reports/migration.xml
+      - name: Restic metadata integration tests (genuine Restic, disposable synthetic data, unprivileged)
+        env:
+          FOXDEN_RESTIC_BINARY: /usr/bin/restic
+          FOXDEN_REQUIRE_RESTIC: "1"
+        run: python -m pytest tests/platform/test_restic_recovery_metadata.py -q -p no:cacheprovider -rs
       - name: Recovery metadata tests as root (privileged gate, disposable synthetic data only)
         env:
           FOXDEN_REQUIRE_PRIVILEGED: "1"
