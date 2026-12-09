@@ -219,8 +219,8 @@ def fake_restic(tmp_path: Path, owner: int) -> tuple[Path, Path]:
     box.mkdir()
     program = box / "restic"
     program.write_text(f"#!/bin/sh\ntouch {marker}\nexit 1\n")
-    os.chmod(box, 0o755)
-    os.chmod(program, 0o755)
+    chmod(box, 0o755)
+    chmod(program, 0o755)
     os.chown(program, owner, 0)
     return program, marker
 
