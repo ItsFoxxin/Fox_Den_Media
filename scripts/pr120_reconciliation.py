@@ -3,7 +3,7 @@
 
 Prints every identity to stdout so the job log is a complete record. Not a release gate.
 """
-import argparse, json, sys
+import argparse, json, re, sys
 from collections import defaultdict
 
 SEV = ("CRITICAL", "HIGH")
@@ -17,7 +17,8 @@ def rows(path):
         for v in res.get("Vulnerabilities") or []:
             if v.get("Severity") not in SEV:
                 continue
-            key = (v["VulnerabilityID"], v["PkgName"], res.get("Target", ""))
+            target = re.sub(r"^r-(baseline|candidate)-\S+", "IMAGE", res.get("Target", ""))  # image tag differs per side
+            key = (v["VulnerabilityID"], v["PkgName"], target)
             out[key] = (v["Severity"], v.get("InstalledVersion", ""), v.get("FixedVersion", "") or "")
     return out
 
