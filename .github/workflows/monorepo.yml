@@ -209,6 +209,10 @@ jobs:
         env:
           FOXDEN_REQUIRE_PRIVILEGED: "1"
         run: sudo --preserve-env=FOXDEN_REQUIRE_PRIVILEGED "$(command -v python)" -m pytest tests/platform/test_recovery_metadata.py -q -p no:cacheprovider -rs
+      - name: Recovery access probe tests as root (privileged gate, disposable synthetic data only)
+        env:
+          FOXDEN_REQUIRE_PRIVILEGED: "1"
+        run: sudo --preserve-env=FOXDEN_REQUIRE_PRIVILEGED "$(command -v python)" -m pytest tests/platform/test_recovery_access_probe.py -q -p no:cacheprovider -rs
       - name: Exercise CLI archive restore and rollback with synthetic state
         run: |
           mkdir -p "$RUNNER_TEMP/backups" reports
