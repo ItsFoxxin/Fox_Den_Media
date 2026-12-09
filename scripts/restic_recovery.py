@@ -426,6 +426,8 @@ def validate_binary(raw: Any) -> Path:
     if path.stat().st_mode & (stat.S_IWGRP | stat.S_IWOTH):
         raise ConfigError("The Restic executable must not be group- or world-writable.")
     trusted_parent(path, "The Restic executable")
+    if os.geteuid() == 0:  # before the binary is ever executed as root (version check, repository open)
+        _require_protected_path(path, "The Restic executable")
     return path
 
 
@@ -910,6 +912,8 @@ def backup(*, env_file: Path, mode: str, with_jellyfin: bool = False, with_brows
            compression: str = "auto", read_data: bool = False, execute: bool = False,
            quiescence_max_age: timedelta = timedelta(hours=2),
            source_root: Path | None = None) -> Path:
+    if os.geteuid() == 0:  # a root backup records privileged metadata: the code that runs must be protected
+        _require_code_trust()
     if compression not in ("auto", "off", "max"):
         raise ConfigError("Compression must be auto, off or max.")
     if not isinstance(capacity_reserve, int) or isinstance(capacity_reserve, bool) or capacity_reserve < 0:
@@ -1248,9 +1252,13 @@ def _require_protected_path(path: Path, label: str) -> None:
                               "root-owned or is group/world-writable); refusing to run privileged.")
 
 
-def _require_root_trust(binary: Path) -> None:
-    """Under root, the Restic binary and the code that runs must be protected from other users."""
-    _require_protected_path(binary, "The Restic executable")
+def _require_code_trust() -> None:
+    """Under root, the recovery code on disk must be protected from other users before anything runs.
+
+    This checks the files the interpreter loaded; it cannot undo code already loaded, and it does not
+    cover the Python interpreter or site-packages (documented residual risk). The Restic binary is
+    checked in ``validate_binary``, before its first execution.
+    """
     for module in (sys.modules[__name__], _safety_module, rmeta, _migration_module, _foxden_module):
         _require_protected_path(Path(module.__file__), f"The recovery code ({Path(module.__file__).name})")
 
@@ -1302,6 +1310,8 @@ def restore(*, env_file: Path | None, mode: str, with_jellyfin: bool = False, wi
     previous_umask = None
     try:
         privileged = _check_privilege_mode(privileged_restore, accept_unprivileged_restore)
+        if privileged:
+            _require_code_trust()
         if env_file is None and recovery_mapping is None:
             raise ConfigError("Provide --env (trusted deployment declaration) or --recovery-mapping.")
         values = load_env(env_file.resolve()) if env_file else {}
@@ -1320,8 +1330,6 @@ def restore(*, env_file: Path | None, mode: str, with_jellyfin: bool = False, wi
                       expected_repository_id=expected_repository_id, password_file=password_file,
                       evidence_dir=evidence_dir, backup_mode=False, lock=execute, mapping_file=recovery_mapping)
         evidence.secrets.extend(ctx.secrets)
-        if privileged:
-            _require_root_trust(ctx.restic.binary)
         evidence.update(privileged=privileged, ownership_applied=privileged,
                         restore_privilege={"mode": "privileged" if privileged else "declared-unprivileged"})
         restic = ctx.restic

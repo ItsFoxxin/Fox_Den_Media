@@ -394,11 +394,15 @@ def validate_inventory(files: dict[str, int], directories: set[str], manifest: d
 
 
 # ------------------------------------------------------------------ snapshot metadata (layer 1 helpers)
-_TIME_RE = re.compile(r"^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?Z$")
+_TIME_RE = re.compile(r"^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?(Z|[+-]\d{2}:\d{2})$")
 
 
 def snapshot_mtimes(output: bytes) -> dict[str, int]:
-    """Exact nanosecond modification times from ``restic ls --json --long`` (UTC, 'Z' only)."""
+    """Exact nanosecond UTC modification times from ``restic ls --json --long``.
+
+    Restic stores times in the backup host's local zone, so an explicit offset (``Z`` or ``+HH:MM`` /
+    ``-HH:MM``) is required and converted exactly; a time without one is refused.
+    """
     import calendar
     result: dict[str, int] = {}
     for line in output.splitlines():
@@ -410,10 +414,17 @@ def snapshot_mtimes(output: bytes) -> dict[str, int]:
             continue
         match = _TIME_RE.fullmatch(node.get("mtime")) if isinstance(node.get("mtime"), str) else None
         if match is None:
-            raise _bad("Snapshot inventory", "contains a node without an exact UTC modification time")
+            raise _bad("Snapshot inventory", "contains a node without an exact modification time and time zone offset")
         year, month, day, hour, minute, second = (int(x) for x in match.groups()[:6])
         fraction = (match.group(7) or "").ljust(9, "0")
-        seconds = calendar.timegm((year, month, day, hour, minute, second))
+        zone = match.group(8)
+        offset = 0
+        if zone != "Z":
+            hours, minutes = int(zone[1:3]), int(zone[4:6])
+            if hours > 23 or minutes > 59:
+                raise _bad("Snapshot inventory", "contains an invalid time zone offset")
+            offset = (hours * 3600 + minutes * 60) * (1 if zone[0] == "+" else -1)
+        seconds = calendar.timegm((year, month, day, hour, minute, second)) - offset
         result[node_path(node.get("path"))] = seconds * 1_000_000_000 + int(fraction)
     return result
 

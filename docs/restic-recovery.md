@@ -189,7 +189,7 @@ prove fidelity, so the tool records and verifies metadata itself (`scripts/recov
 | File type, size, regular files and directories only | yes | yes | yes |
 | Mode including setuid/setgid/sticky (files and directories) | yes | yes | yes |
 | Numeric uid/gid | yes | yes | privileged restore only |
-| Modification time, exact nanoseconds (files and directories) | yes | yes (`restic ls --json --long`) | yes (exact; no implicit tolerance) |
+| Modification time, exact nanoseconds (files and directories) | yes | yes (`restic ls --json --long`; any explicit UTC offset, since Restic stores the backup host's local zone) | yes (exact; no implicit tolerance) |
 | POSIX ACL access and default (raw `system.posix_acl_*`) | yes | yes | yes |
 | `user.*` extended attributes, including empty values | yes | yes | yes |
 | `trusted.*` / `security.*` | privileged backup only | privileged backup only | privileged restore only |
@@ -203,8 +203,10 @@ prove fidelity, so the tool records and verifies metadata itself (`scripts/recov
   timestamp, an unknown extended-attribute namespace, symlinks and special files, and a manifest over the size cap are
   refused before anything is written (never truncated). A non-root backup records that `trusted.*`/`security.*`
   could not be read; such a snapshot can reach at most `verified-with-declared-limits`.
-* **Privilege (O-1/O-2).** `--privileged-restore` requires euid 0 and root is refused without it. Under root the Restic
-  binary, this code and every parent directory must be root-owned and not group/world-writable, the destination must
+* **Privilege (O-1/O-2).** `--privileged-restore` requires euid 0 and root is refused without it. Under root (backup and
+  restore alike) the Restic binary is checked before it is ever executed and this code before anything runs: each
+  file and every parent directory must be root-owned and not group/world-writable (the interpreter and its
+  site-packages are not covered: residual risk), the destination must
   be a root-owned `0700` directory (checked before and after), and `umask 077` applies. An unprivileged restore needs
   `--accept-unprivileged-restore`, applies no ownership, is reported as `verified-with-declared-limits` with
   `ownership_applied: false` and a named `unsupported_metadata` list, and **can never satisfy NAS acceptance**.

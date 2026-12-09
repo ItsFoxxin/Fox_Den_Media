@@ -119,12 +119,40 @@ def test_unit_acl_text_with_names_or_malformed_entries_is_refused(text) -> None:
         rs.acl_text_to_xattr(text)
 
 
+@pytest.mark.parametrize("stamp, expected", [
+    ("2026-12-09T12:35:06.474302824+01:00", 1_796_816_106_474_302_824),   # Europe/Stockholm
+    ("2026-12-09T11:35:06.474302824Z", 1_796_816_106_474_302_824),         # the same instant in UTC
+    ("2026-12-09T17:05:06.474302824+05:30", 1_796_816_106_474_302_824),    # half-hour zone
+    ("2026-12-09T06:35:06.474302824-05:00", 1_796_816_106_474_302_824),    # west of Greenwich
+    ("2026-12-09T12:35:06+01:00", 1_796_816_106_000_000_000),             # no fraction
+    ("2026-01-01T00:30:00+01:00", 1_767_223_800_000_000_000),  # crosses the year boundary
+])
+def test_r1_snapshot_mtimes_accept_any_explicit_utc_offset(stamp, expected) -> None:
+    """Restic stores times in the backup host's local zone; every offset must convert exactly."""
+    line = json.dumps({"struct_type": "node", "path": "/a", "mtime": stamp})
+    assert rs.snapshot_mtimes(line.encode()) == {"/a": expected}
+
+
+@pytest.mark.parametrize("stamp", ["2026-12-09T12:35:06", "2026-12-09T12:35:06+0100", "2026-12-09T12:35:06+24:00",
+                                   "2026-12-09T12:35:06+01:60", "2026-12-09 12:35:06Z", ""])
+def test_r1_snapshot_mtimes_refuse_missing_or_invalid_offsets(stamp) -> None:
+    with pytest.raises(ConfigError):
+        rs.snapshot_mtimes(json.dumps({"struct_type": "node", "path": "/a", "mtime": stamp}).encode())
+
+
+def test_r1_layer_one_compares_the_same_instant_in_any_zone() -> None:
+    """The conversion must equal what capture() records for the same instant (integer nanoseconds)."""
+    zoned = rs.snapshot_mtimes(json.dumps({"struct_type": "node", "path": "/x",
+                                           "mtime": "2023-11-14T23:13:20.123456789+01:00"}).encode())
+    assert zoned["/x"] == STAMP
+
+
 def test_unit_snapshot_mtimes_are_exact_nanoseconds() -> None:
     line = json.dumps({"struct_type": "node", "path": "/a/b", "mtime": "2023-11-14T22:13:20.999999999Z"})
     short = json.dumps({"struct_type": "node", "path": "/a/c", "mtime": "2023-11-14T22:13:20Z"})
     assert rs.snapshot_mtimes((line + "\n" + short).encode()) == {
         "/a/b": 1_700_000_000_999_999_999, "/a/c": 1_700_000_000_000_000_000}
-    for bad in ("2023-11-14T22:13:20+01:00", "yesterday", None):
+    for bad in ("2023-11-14T22:13:20", "yesterday", None):
         with pytest.raises(ConfigError):
             rs.snapshot_mtimes(json.dumps({"struct_type": "node", "path": "/a", "mtime": bad}).encode())
 
@@ -183,6 +211,60 @@ def test_g9_unprotected_binary_or_code_path_is_refused_under_root(tmp_path) -> N
     os.chown(program, 1234, 0)
     with pytest.raises(ConfigError, match="not protected"):
         rr._require_protected_path(program, "program")
+
+
+def fake_restic(tmp_path: Path, owner: int) -> tuple[Path, Path]:
+    marker = tmp_path / "executed"
+    box = tmp_path / "fake"
+    box.mkdir()
+    program = box / "restic"
+    program.write_text(f"#!/bin/sh\ntouch {marker}\nexit 1\n")
+    os.chmod(box, 0o755)
+    os.chmod(program, 0o755)
+    os.chown(program, owner, 0)
+    return program, marker
+
+
+@needs_root
+@pytest.mark.parametrize("command", ["restore", "backup"])
+def test_r2_non_root_owned_restic_binary_is_refused_before_it_is_ever_executed(h_factory, tmp_path, command) -> None:
+    """PRIVILEGED: under root the binary check precedes `restic version` and the repository open."""
+    h = h_factory()
+    program, marker = fake_restic(tmp_path, 1234)
+    if command == "restore":
+        kwargs = h.restore_kwargs("0" * 64, tmp_path / "dest", restic_binary=str(program))
+        call = rr.restore
+    else:
+        kwargs = h.kwargs(restic_binary=str(program))
+        call = rr.backup
+    with pytest.raises(ConfigError, match="not protected"):
+        call(**kwargs)
+    assert not marker.exists(), "the unprotected binary was executed as root"
+
+
+@needs_root
+def test_r2_root_owned_protected_binary_still_reaches_execution(tmp_path) -> None:
+    program, marker = fake_restic(tmp_path, 0)
+    assert rr.validate_binary(str(program)) == program  # accepted; only then may it be run
+
+
+def test_r2_code_trust_runs_first_for_privileged_backup_and_restore(tmp_path, monkeypatch) -> None:
+    """SIMULATED: euid is patched to 0 and the trust check replaced by a sentinel; nothing is executed."""
+    monkeypatch.setattr(os, "geteuid", lambda: 0)
+
+    def sentinel() -> None:
+        raise ConfigError("sentinel: code trust checked first")
+
+    monkeypatch.setattr(rr, "_require_code_trust", sentinel)
+    common = dict(env_file=tmp_path / "missing.env", mode="full-managed", restic_binary="/nonexistent/restic",
+                  repository=tmp_path / "repo", expected_repository_id="0" * 64, password_file=tmp_path / "pw",
+                  evidence_dir=tmp_path / "evidence")
+    with pytest.raises(ConfigError, match="sentinel"):
+        rr.backup(**common, source_commit="0" * 40, images_file=tmp_path / "i", quiescence_file=tmp_path / "q",
+                  large_data_references=[])
+    with pytest.raises(ConfigError, match="sentinel"):
+        rr.restore(**common, snapshot_id="0" * 64, destination=tmp_path / "dest", privileged_restore=True)
+    assert not (tmp_path / "evidence").exists()
 
 
 # ============================================================ real Restic
@@ -311,6 +393,28 @@ def test_g5_real_tamper_before_verification_is_a_named_field_mismatch(h_factory,
     assert dest.exists()  # failed restoration evidence and data are preserved
     problems = json.dumps(evidence["failure"])
     assert field.split(":")[0] in problems or field in json.dumps(evidence["metadata_verification"])
+
+
+@real
+def test_r1_real_backup_and_restore_work_on_a_non_utc_host(h_factory, tmp_path) -> None:
+    """Genuine Restic run with TZ set to a non-UTC zone: its node times carry a +01:00/+02:00 offset."""
+    if not Path("/usr/share/zoneinfo/Europe/Stockholm").exists():
+        pytest.skip("not-exercised: no zoneinfo database")
+    h = h_factory()
+    wrapper = h.fake("tzrestic", 'export TZ=Europe/Stockholm')
+    listing = h.restic(h.repo, "ls", "--json", "--long", "latest", check=False)  # (no snapshot yet: ignored)
+    del listing
+    evidence = h.backup(restic_binary=str(wrapper))
+    snapshot_id = evidence["snapshot"]["id"]
+    # prove the premise: through the wrapper the stored times really carry a non-UTC offset
+    import subprocess
+    out = subprocess.run([str(wrapper), "-r", str(h.repo), "--no-cache", "ls", "--json", "--long", snapshot_id],
+                         env={"PATH": "/usr/bin:/bin", "RESTIC_PASSWORD_FILE": str(h.password_file),
+                              "HOME": str(tmp_path)}, capture_output=True, check=True).stdout.decode()
+    assert '+01:00"' in out or '+02:00"' in out
+    restored = h.restore(snapshot_id, tmp_path / "dest", restic_binary=str(wrapper))
+    assert restored["restore_status"] == "files-verified"
+    assert restored["metadata_fidelity"] in ("verified", "verified-with-declared-limits")
 
 
 @real
