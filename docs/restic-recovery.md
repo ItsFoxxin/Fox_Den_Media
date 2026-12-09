@@ -95,7 +95,8 @@ These are distinct and are reported separately in the evidence; none implies ano
 | Repository structural integrity | `restic check` (`integrity.level: structure`) | That every pack's data is readable |
 | Full pack-data verification | `restic check --read-data` (`--read-data`, `integrity.level: read-data`) | Application consistency |
 | Operator-declared application consistency | The quiescence, image and large-data declarations | Anything observed: recorded as `operator-declared`, `independently_observed: false` |
-| File restoration verification | `restoration_verified`: restored content, size, mode and directory structure equal the manifest; nothing extra is present | Application acceptance; ownership, ACLs and extended attributes (B-04) |
+| File restoration verification | `restoration_verified`: restored content, size, mode and directory structure equal the manifest; nothing extra is present | Application acceptance |
+| Metadata fidelity (manifest /2) | `metadata_fidelity`: snapshot metadata equals the recorded metadata (layer 1) and the restored tree's metadata equals it (layer 2); see [Metadata fidelity](#metadata-fidelity-b-04) | Effective access of the real services (separate probe), NAS share-level ACL layers, application acceptance |
 | Operational application acceptance | Owner action outside this tool; always `not-granted` here | |
 
 Ordinary `restic check` is **not** equivalent to `restic check --read-data`.
@@ -114,8 +115,12 @@ python -B scripts/restic_recovery.py backup --env PRIVATE_ENV --mode full-manage
 
 # Restore planning, then scoped restore into an EMPTY isolated destination
 python -B scripts/restic_recovery.py restore ...same repository flags... --snapshot-id FULL_64HEX \
-  --destination /ABS/EMPTY/ISOLATED [--roles media-config ...] [--execute]
+  --destination /ABS/EMPTY/ISOLATED [--roles media-config ...] [--execute] \
+  (--privileged-restore | --accept-unprivileged-restore)
 ```
+
+The privilege mode of a restore is always explicit. As root, `--privileged-restore` is required; as another user,
+`--accept-unprivileged-restore` is required. Anything else is refused (see Metadata fidelity).
 
 `images.json`: `{"schema":1,"images":{"<group>":"repo/name@sha256:<digest>"}}` for each applicable group
 (`portal`, `music`, `media`, `qbittorrent`, `gluetun`, `jellyfin`, `browser`). The tool does not query Docker.
@@ -173,6 +178,51 @@ identity, emptiness and isolation are re-validated immediately before Restic run
 the whole destination tree is compared with the manifest and nothing unexpected may exist. Nothing is moved,
 overwritten or started, and no Compose stack is launched. File restoration is **not** application acceptance.
 
+## Metadata fidelity (B-04)
+
+Restic stores mode, timestamps, numeric ownership, ACLs and extended attributes, but restores ownership and
+`trusted.*`/`security.*` attributes only as root, and exits 0 without them otherwise. Exit status therefore cannot
+prove fidelity, so the tool records and verifies metadata itself (`scripts/recovery_metadata.py`).
+
+| Attribute | Captured at backup (manifest `/2`) | Verified in the snapshot (layer 1) | Verified after restore (layer 2) |
+|---|---|---|---|
+| File type, size, regular files and directories only | yes | yes | yes |
+| Mode including setuid/setgid/sticky (files and directories) | yes | yes | yes |
+| Numeric uid/gid | yes | yes | privileged restore only |
+| Modification time, exact nanoseconds (files and directories) | yes | yes (`restic ls --json --long`) | yes (exact; no implicit tolerance) |
+| POSIX ACL access and default (raw `system.posix_acl_*`) | yes | yes | yes |
+| `user.*` extended attributes, including empty values | yes | yes | yes |
+| `trusted.*` / `security.*` | privileged backup only | privileged backup only | privileged restore only |
+| Hard-link groups | yes | not representable in the tar stream | yes |
+| Empty directories | yes | yes | yes |
+
+* **Manifest schema.** New backups write `foxden-restic-manifest/2`, which adds a canonical `metadata` record per
+  dataset (strictly validated and required to agree with the file records). `/1` snapshots still restore unchanged;
+  their `metadata_fidelity` is `not-recorded` and the restore prints a loud line saying so. Fidelity is never inferred.
+* **Backup refusals.** A hard-linked file with names outside the dataset (or under an excluded path), a pre-1970
+  timestamp, an unknown extended-attribute namespace, symlinks and special files, and a manifest over the size cap are
+  refused before anything is written (never truncated). A non-root backup records that `trusted.*`/`security.*`
+  could not be read; such a snapshot can reach at most `verified-with-declared-limits`.
+* **Privilege (O-1/O-2).** `--privileged-restore` requires euid 0 and root is refused without it. Under root the Restic
+  binary, this code and every parent directory must be root-owned and not group/world-writable, the destination must
+  be a root-owned `0700` directory (checked before and after), and `umask 077` applies. An unprivileged restore needs
+  `--accept-unprivileged-restore`, applies no ownership, is reported as `verified-with-declared-limits` with
+  `ownership_applied: false` and a named `unsupported_metadata` list, and **can never satisfy NAS acceptance**.
+  No daemon, sudoers entry or setuid bit is provided.
+* **Capability probe.** Before Restic writes anything, a temporary subdirectory of the destination is used to probe
+  chown, user/trusted xattrs (including empty values), ACLs, hard links, special bits, timestamp granularity,
+  case sensitivity and Unicode normalization; the probe is removed and the destination re-checked. A capability the
+  recorded metadata needs that is missing or was not exercised refuses the restore; names that collide under
+  casefold/NFC are refused unless the destination is proven case-sensitive and normalization-preserving.
+* **Dispositions.** `metadata_fidelity` is `verified`, `verified-with-declared-limits`, `mismatch`, `not-run` or
+  `not-recorded`. Any mismatch fails the restore (`restoration_verified: failed`, exit status 2), names only the
+  differing fields (never ACL or xattr values) and preserves the evidence and the destination. `operational_acceptance`
+  stays `not-granted`.
+* **Protected exclusions** are matched case- and Unicode-normalization-insensitively (`X.DB`, `BT_BACKUP/`).
+* **Not covered (UNVERIFIED until owner-run NAS tests):** UGOS/Samba/NFS share-level ACL layers and mappings, SELinux,
+  file capabilities, `chattr` attributes, sparse files, and filesystems that lack ACL or xattr support (simulated only in
+  tests), and Restic versions other than those the CI installs.
+
 ## Credential handling
 
 Restic runs with `shell=False`, an **empty inherited environment** (only `PATH`, `HOME`/`TMPDIR` in a private temp
@@ -213,8 +263,8 @@ ransomware-proof or offsite, and anyone with access to it can delete snapshots. 
 
 ## Limitations and deferred work
 
-NAS ACL/xattr/effective-access fidelity (B-04), comprehensive Compose rehearsal isolation (B-05), retention/pruning,
+NAS share-level ACL and effective-access fidelity (B-04 service probes), comprehensive Compose rehearsal isolation (B-05), retention/pruning,
 online database backup, filesystem snapshots, offsite sync, media repository provisioning, multi-host administration,
 monitoring and scheduling are **out of scope**. Special files (sockets, FIFOs, symlinks) inside a dataset are refused.
-Restoring numeric ownership needs root and is not verified. Genuine-Restic CI/unit tests prove the mechanism on
+Restoring numeric ownership needs root; see Metadata fidelity. Genuine-Restic CI/unit tests prove the mechanism on
 synthetic data only; they do not prove NAS behaviour, capacity, ownership or application recovery.

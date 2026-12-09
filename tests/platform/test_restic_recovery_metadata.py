@@ -1,0 +1,410 @@
+"""WP-B04-2: Restic metadata capture, verification and restoration (synthetic data only).
+
+Labels: tests marked ``needs_root`` are PRIVILEGED (run as euid 0 in a disposable identity) and are
+reported as skipped ("not-exercised") otherwise; tests that monkeypatch ``os.geteuid`` SIMULATE the
+privilege decision only and never claim to exercise privileged restoration. Genuine Restic is used
+wherever the test name says "real". No NAS, real backup or real credential is involved.
+"""
+from __future__ import annotations
+
+import copy
+import json
+import os
+import shutil
+import stat
+import sys
+import unicodedata
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "scripts"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import recovery_metadata as rmeta  # noqa: E402
+import restic_recovery as rr  # noqa: E402
+import restic_safety as rs  # noqa: E402
+from foxden import ConfigError  # noqa: E402
+from test_restic_recovery import Harness, real  # noqa: E402
+from test_restic_recovery_security import encode, parse, sample  # noqa: E402
+
+IS_ROOT = os.geteuid() == 0
+needs_root = pytest.mark.skipif(not IS_ROOT, reason="not-exercised: requires euid 0 (privileged restoration)")
+STAMP = 1_700_000_000_123_456_789
+ROLE = sorted(sample()["roles"])[0]
+
+
+# ============================================================ unit: manifest /2
+def sample_v2() -> dict:
+    manifest = sample()
+    manifest["schema"] = rs.MANIFEST_SCHEMA_V2
+    manifest["metadata"] = {}
+    for name, role in manifest["roles"].items():
+        entries = {"": entry("dir", 0o755), "d": entry("dir", 0o750)}
+        for rel, record in role["files"].items():
+            entries[rel] = entry("file", record["mode"], size=record["size"])
+        manifest["metadata"][name] = {"schema": rmeta.RECORD_SCHEMA, "privileged": False,
+                                      "unsupported": [rmeta.UNSUPPORTED_PRIVILEGED_XATTRS],
+                                      "entries": dict(sorted(entries.items()))}
+    return manifest
+
+
+def entry(kind: str, mode: int, size: int = 0) -> dict:
+    return {"type": kind, "mode": mode, "uid": 1000, "gid": 1000, "mtime_ns": STAMP, "size": size,
+            "link_group": None, "acl_access": None, "acl_default": None, "xattrs": {}, "priv_xattrs": {}}
+
+
+def parse_checked(manifest) -> dict:
+    """What restore does: parse, then (after the inventory comparison) validate the metadata record."""
+    parsed = parse(manifest)
+    if "metadata" in parsed:
+        rs.validate_metadata(parsed)
+    return parsed
+
+
+def test_unit_v2_manifest_parses_and_v1_still_parses() -> None:
+    assert parse_checked(sample_v2())["schema"] == rs.MANIFEST_SCHEMA_V2
+    assert "metadata" not in parse(sample())  # /1 snapshots stay restorable (fidelity "not-recorded")
+
+
+@pytest.mark.parametrize("mutate", [
+    lambda m: m.pop("metadata"),                                                  # /2 without a record
+    lambda m: m.update(schema="foxden-restic-manifest/3"),
+    lambda m: m["metadata"].pop(ROLE),                                        # missing dataset
+    lambda m: m["metadata"].update(extra=m["metadata"][ROLE]),                # extra dataset
+    lambda m: m["metadata"][ROLE]["entries"].pop("d/f"),                      # file record missing
+    lambda m: m["metadata"][ROLE]["entries"].update(stray=entry("file", 0o600, 1)),
+    lambda m: m["metadata"][ROLE]["entries"]["d/f"].update(type="dir"),
+    lambda m: m["metadata"][ROLE]["entries"]["d/f"].update(size=99),          # disagrees with the file record
+    lambda m: m["metadata"][ROLE]["entries"]["d/f"].update(mode=0o644),
+    lambda m: m["metadata"][ROLE]["entries"]["d"].update(type="file"),
+    lambda m: m["metadata"][ROLE]["entries"]["d/f"].update(acl_access="zz"),
+    lambda m: m["metadata"][ROLE]["entries"]["d/f"].update(link_group="d/f"),  # singleton hard-link group
+    lambda m: m["metadata"][ROLE].update(unsupported=["x" * 500]),
+    lambda m: m["metadata"][ROLE].update(unsupported=["x"] * 40),
+    lambda m: m["metadata"][ROLE].update(schema="other"),
+])
+def test_unit_invalid_v2_metadata_is_refused(mutate) -> None:
+    manifest = sample_v2()
+    mutate(manifest)
+    with pytest.raises(ConfigError):
+        parse_checked(manifest)
+
+
+def test_unit_v1_manifest_with_metadata_key_is_refused() -> None:
+    manifest = sample()
+    manifest["metadata"] = {}
+    with pytest.raises(ConfigError):
+        parse(manifest)
+
+
+# ============================================================ unit: helpers
+def test_unit_acl_text_round_trips_to_the_raw_xattr() -> None:
+    raw = rmeta._acl([(1, 6, 0xFFFFFFFF), (2, 5, 65534), (4, 4, 0xFFFFFFFF), (8, 4, 0), (0x10, 5, 0xFFFFFFFF),
+                      (0x20, 0, 0xFFFFFFFF)])
+    text = "user::rw-\nuser:65534:r-x\ngroup::r--\ngroup:0:r--\nmask::r-x\nother::---\n"
+    assert rs.acl_text_to_xattr(text) == raw.hex()
+
+
+@pytest.mark.parametrize("text", ["user:nobody:r--\n", "user::rwx-\n", "foo::r--\n", "user:1:2:r--\n",
+                                  "user:99999999999:r--\n", "user::r--\nuser:-1:r--\n"])
+def test_unit_acl_text_with_names_or_malformed_entries_is_refused(text) -> None:
+    with pytest.raises(ConfigError):
+        rs.acl_text_to_xattr(text)
+
+
+def test_unit_snapshot_mtimes_are_exact_nanoseconds() -> None:
+    line = json.dumps({"struct_type": "node", "path": "/a/b", "mtime": "2023-11-14T22:13:20.999999999Z"})
+    short = json.dumps({"struct_type": "node", "path": "/a/c", "mtime": "2023-11-14T22:13:20Z"})
+    assert rs.snapshot_mtimes((line + "\n" + short).encode()) == {
+        "/a/b": 1_700_000_000_999_999_999, "/a/c": 1_700_000_000_000_000_000}
+    for bad in ("2023-11-14T22:13:20+01:00", "yesterday", None):
+        with pytest.raises(ConfigError):
+            rs.snapshot_mtimes(json.dumps({"struct_type": "node", "path": "/a", "mtime": bad}).encode())
+
+
+@pytest.mark.parametrize("rel", ["state/X.DB", "BT_BACKUP/x", "bt_backup", "a/BT_Backup/b", "x.Sqlite3", "y.TORRENT",
+                                 unicodedata.normalize("NFD", "café.db"), "a/B.FastResume"])
+def test_c5_casefold_protected_names_are_refused_for_exclusion(rel, tmp_path) -> None:
+    assert rs.protected_by_name(rel)
+    with pytest.raises(ConfigError, match="protected"):
+        rs.check_exclusion("media-config", rel, tmp_path, set())
+
+
+def test_c5_ordinary_names_are_not_protected() -> None:
+    assert not any(rs.protected_by_name(x) for x in ("a/readme.txt", "BT_backups/x", "dbx", "a/db"))
+
+
+@pytest.mark.parametrize("euid, privileged, accepted, ok", [
+    (0, False, False, False),   # G8: root without the explicit flag
+    (0, True, False, True),
+    (0, True, True, False),
+    (0, False, True, False),
+    (1000, False, False, False),  # O-2: undeclared limited restoration
+    (1000, False, True, True),
+    (1000, True, False, False),
+])
+def test_g8_privilege_mode_matrix_is_explicit(monkeypatch, euid, privileged, accepted, ok) -> None:
+    """SIMULATED: only the decision function is exercised, with a patched euid."""
+    monkeypatch.setattr(os, "geteuid", lambda: euid)
+    if ok:
+        assert rr._check_privilege_mode(privileged, accepted) == (euid == 0)
+    else:
+        with pytest.raises(ConfigError):
+            rr._check_privilege_mode(privileged, accepted)
+
+
+@needs_root
+def test_g9_unprotected_binary_or_code_path_is_refused_under_root(tmp_path) -> None:
+    """PRIVILEGED: the ownership checks use real root-owned objects."""
+    box = tmp_path / "bin"
+    box.mkdir()
+    program = box / "restic"
+    program.write_text("#!/bin/sh\n")
+    os.chown(box, 0, 0)
+    os.chown(program, 0, 0)
+    os.chmod(box, 0o755)
+    os.chmod(program, 0o755)
+    rr._require_protected_path(program, "program")  # protected: accepted
+    os.chmod(program, 0o775)
+    with pytest.raises(ConfigError, match="not protected"):
+        rr._require_protected_path(program, "program")
+    os.chmod(program, 0o755)
+    os.chmod(box, 0o777)
+    with pytest.raises(ConfigError, match="not protected"):
+        rr._require_protected_path(program, "program")
+    os.chmod(box, 0o755)
+    os.chown(program, 1234, 0)
+    with pytest.raises(ConfigError, match="not protected"):
+        rr._require_protected_path(program, "program")
+
+
+# ============================================================ real Restic
+def rich_tree(h: Harness) -> Path:
+    """Metadata-rich synthetic content inside the media-config dataset."""
+    base = h.data / "media-config"
+    (base / "special").mkdir()
+    (base / "empty").mkdir()
+    (base / "nested" / "deeper").mkdir(parents=True)
+    plain = base / "special" / "plain.txt"
+    plain.write_text("plain")
+    os.link(plain, base / "nested" / "link.txt")
+    xfile = base / "special" / "xattr.bin"
+    xfile.write_bytes(b"x")
+    try:
+        os.setxattr(xfile, "user.note", b"hello\n\xff")
+        os.setxattr(xfile, "user.empty", b"")
+        os.setxattr(base / "nested", rmeta.ACL_DEFAULT, rmeta.PROBE_ACL)
+        os.setxattr(plain, rmeta.ACL_ACCESS, rmeta.PROBE_ACL)
+    except OSError:
+        pytest.skip("not-exercised: scratch filesystem lacks xattr/ACL support")
+    for path in (plain, xfile, base / "nested", base / "empty"):
+        os.utime(path, ns=(STAMP, STAMP + 7))
+    os.chmod(base / "special", 0o2770)
+    os.chmod(base / "empty", 0o1777)
+    sbit = base / "special" / "sbit"
+    sbit.write_text("s")
+    os.chmod(sbit, 0o4755)
+    if IS_ROOT:
+        os.chown(xfile, 1234, 5678)
+        os.chown(base / "nested", 1234, 5678)
+        os.chmod(sbit, 0o4755)
+    # Directory mtimes last (creating entries changed them).
+    for directory in (base / "special", base / "nested", base / "nested" / "deeper", base / "empty", base):
+        os.utime(directory, ns=(STAMP + 1, STAMP + 3))
+    return base
+
+
+def backup_rich(h: Harness) -> tuple[dict, str]:
+    rich_tree(h)
+    evidence = h.backup()
+    return evidence, evidence["snapshot"]["id"]
+
+
+def manifest_of(h: Harness, snapshot_id: str) -> dict:
+    tag = next(t for t in next(s for s in h.snapshots() if s["id"] == snapshot_id)["tags"]
+               if t.startswith("foxden-manifest:"))
+    raw = h.restic(h.repo, "dump", snapshot_id, tag.split(":", 1)[1]).stdout
+    return json.loads(raw)
+
+
+@real
+def test_real_backup_records_v2_metadata_and_verifies_layer_one(h_factory) -> None:
+    h = h_factory()
+    evidence, snapshot_id = backup_rich(h)
+    manifest = manifest_of(h, snapshot_id)
+    assert manifest["schema"] == rs.MANIFEST_SCHEMA_V2
+    record = manifest["metadata"]["media-config"]["entries"]
+    assert record["special/sbit"]["mode"] == 0o4755 and record["special"]["mode"] == 0o2770
+    assert record["empty"]["mode"] == 0o1777 and record["empty"]["type"] == "dir"
+    assert record["special/plain.txt"]["link_group"] == record["nested/link.txt"]["link_group"] == "nested/link.txt"
+    assert record["special/xattr.bin"]["xattrs"]["user.empty"] == ""
+    assert record["nested"]["acl_default"] and record["special/plain.txt"]["acl_access"]
+    assert evidence["metadata_capture"]["privileged_capture"] is IS_ROOT
+    assert evidence["metadata_verification"]["entries_checked"] > 0
+    assert "SECRET" not in json.dumps(evidence)
+
+
+@real
+def test_g1_g2_real_round_trip_has_zero_metadata_mismatches(h_factory, tmp_path, capsys) -> None:
+    h = h_factory()
+    _, snapshot_id = backup_rich(h)
+    restored = h.restore(snapshot_id, tmp_path / "dest")
+    assert restored["restore_status"] == "files-verified"
+    assert restored["privileged"] is IS_ROOT and restored["ownership_applied"] is IS_ROOT
+    if IS_ROOT:  # G1 (PRIVILEGED): ownership, trusted.* and everything else compared
+        assert restored["metadata_fidelity"] == "verified" and restored["unsupported_metadata"] == []
+        assert (tmp_path / "dest").stat().st_uid == 0 and stat.S_IMODE((tmp_path / "dest").stat().st_mode) == 0o700
+    else:  # G2: own data, declared unprivileged restoration
+        assert restored["metadata_fidelity"] == "verified-with-declared-limits"
+        assert any("ownership" in item or "trusted" in item for item in restored["unsupported_metadata"])
+    assert restored["dispositions"]["operational_acceptance"]["status"] == "not-granted"
+    assert "Metadata fidelity:" in capsys.readouterr().out
+
+
+TAMPERS = {
+    "dir_mode": (lambda d: os.chmod(d / "special", 0o755), "mode"),
+    "default_acl": (lambda d: os.removexattr(d / "nested", rmeta.ACL_DEFAULT), "acl_default"),
+    "user_xattr": (lambda d: os.setxattr(d / "special" / "xattr.bin", "user.note", b"other"), "xattr:user.note"),
+    "empty_xattr_removed": (lambda d: os.removexattr(d / "special" / "xattr.bin", "user.empty"), "xattr:user.empty"),
+    "file_mtime": (lambda d: os.utime(d / "special" / "plain.txt", ns=(STAMP, STAMP)), "mtime_ns"),
+    "dir_mtime": (lambda d: os.utime(d / "nested" / "deeper", ns=(STAMP, STAMP)), "mtime_ns"),
+    "hardlink_broken": (None, "link_group"),
+}
+
+
+@real
+@pytest.mark.parametrize("name", sorted(TAMPERS))
+def test_g5_real_tamper_before_verification_is_a_named_field_mismatch(h_factory, tmp_path, monkeypatch, name) -> None:
+    h = h_factory()
+    _, snapshot_id = backup_rich(h)
+    dest = tmp_path / "dest"
+    mutate, field = TAMPERS[name]
+    base = dest / str(h.data / "media-config").lstrip("/")
+
+    def tamper() -> None:
+        if name == "hardlink_broken":
+            data = (base / "nested" / "link.txt").read_bytes()
+            stamp = (base / "nested" / "link.txt").stat().st_mtime_ns
+            mode = stat.S_IMODE((base / "nested" / "link.txt").stat().st_mode)
+            os.unlink(base / "nested" / "link.txt")
+            (base / "nested" / "link.txt").write_bytes(data)
+            os.chmod(base / "nested" / "link.txt", mode)
+            os.utime(base / "nested" / "link.txt", ns=(stamp, stamp))
+        else:
+            mutate(base)
+
+    original = rr._checkpoint
+    monkeypatch.setattr(rr, "_checkpoint", lambda point: tamper() if point == "after-restore" else original(point))
+    with pytest.raises(rr.MetadataMismatch, match="differs"):
+        rr.restore(**h.restore_kwargs(snapshot_id, dest))
+    evidence = h.last_evidence()
+    assert evidence["metadata_fidelity"] == "mismatch" and evidence["outcome"] == "failed"
+    assert evidence["dispositions"]["restoration_verified"]["status"] == "failed"
+    assert evidence["dispositions"]["operational_acceptance"]["status"] == "not-granted"
+    assert dest.exists()  # failed restoration evidence and data are preserved
+    problems = json.dumps(evidence["failure"])
+    assert field.split(":")[0] in problems or field in json.dumps(evidence["metadata_verification"])
+
+
+@real
+def test_g7_real_v1_snapshot_restores_as_not_recorded(h_factory, tmp_path, monkeypatch, capsys) -> None:
+    h = h_factory()
+    original = rr._build_manifest
+
+    def legacy(ctx, evidence):
+        manifest = original(ctx, evidence)
+        del manifest["metadata"]
+        manifest["schema"] = rs.MANIFEST_SCHEMA
+        return manifest
+
+    monkeypatch.setattr(rr, "_build_manifest", legacy)
+    snapshot_id = h.backup()["snapshot"]["id"]
+    restored = h.restore(snapshot_id, tmp_path / "dest")
+    assert restored["metadata_fidelity"] == "not-recorded" and restored["restore_status"] == "files-verified"
+    assert "METADATA FIDELITY NOT RECORDED" in capsys.readouterr().out
+
+
+@real
+@needs_root
+def test_g10_real_destination_stays_root_0700_and_existing_loose_destination_is_refused(h_factory, tmp_path) -> None:
+    h = h_factory()
+    _, snapshot_id = backup_rich(h)
+    loose = tmp_path / "loose"
+    loose.mkdir(mode=0o755)
+    os.chmod(loose, 0o755)
+    with pytest.raises(ConfigError, match="0700"):
+        rr.restore(**h.restore_kwargs(snapshot_id, loose))
+    assert list(loose.iterdir()) == []  # nothing was restored into it
+    dest = tmp_path / "dest"
+    h.restore(snapshot_id, dest)
+    details = os.lstat(dest)
+    assert details.st_uid == 0 and stat.S_IMODE(details.st_mode) == 0o700
+
+
+@real
+def test_g11_real_oversize_manifest_is_refused_at_backup_not_truncated(h_factory, monkeypatch) -> None:
+    h = h_factory()
+    monkeypatch.setattr(rr, "MAX_MANIFEST_BYTES", 1024)
+    with pytest.raises(ConfigError, match="size cap"):
+        h.backup()
+    assert h.snapshots() == []  # nothing reached the repository
+
+
+@real
+def test_g_real_unreadable_privilege_flags_are_required_by_restore(h_factory, tmp_path, monkeypatch) -> None:
+    h = h_factory()
+    snapshot_id = h.backup()["snapshot"]["id"]
+    with pytest.raises(ConfigError, match="privileged|--accept-unprivileged-restore"):
+        rr.restore(**h.restore_kwargs(snapshot_id, tmp_path / "d", privileged_restore=False,
+                                      accept_unprivileged_restore=False))
+    assert not (tmp_path / "d").exists()
+
+
+@real
+def test_c6_real_colliding_names_are_refused_on_a_case_insensitive_destination(h_factory, tmp_path, monkeypatch) -> None:
+    h = h_factory()
+    (h.data / "media-config" / "Name.txt").write_text("a")
+    (h.data / "media-config" / "name.txt").write_text("b")
+    snapshot_id = h.backup()["snapshot"]["id"]
+    real_probe = rmeta.probe_capabilities
+
+    def insensitive(directory, **kwargs):
+        result = real_probe(directory, **kwargs)
+        result["capabilities"]["case_sensitive"] = rmeta.UNSUPPORTED
+        return result
+
+    monkeypatch.setattr(rmeta, "probe_capabilities", insensitive)  # SIMULATED destination behaviour
+    dest = tmp_path / "dest"
+    with pytest.raises(ConfigError, match="collide"):
+        rr.restore(**h.restore_kwargs(snapshot_id, dest))
+    assert list(dest.iterdir()) == []  # refused before Restic wrote anything
+    monkeypatch.setattr(rmeta, "probe_capabilities", real_probe)
+    assert h.restore(snapshot_id, tmp_path / "dest2")["restore_status"] == "files-verified"
+
+
+@real
+def test_c3_real_missing_destination_capability_refuses_before_restore(h_factory, tmp_path, monkeypatch) -> None:
+    h = h_factory()
+    backup_rich(h)
+    snapshot_id = h.snapshots()[-1]["id"]
+    real_probe = rmeta.probe_capabilities
+
+    def no_xattr(directory, **kwargs):
+        result = real_probe(directory, **kwargs)
+        result["capabilities"]["user_xattr"] = rmeta.UNSUPPORTED  # SIMULATED
+        return result
+
+    monkeypatch.setattr(rmeta, "probe_capabilities", no_xattr)
+    dest = tmp_path / "dest"
+    with pytest.raises(ConfigError, match="user_xattr"):
+        rr.restore(**h.restore_kwargs(snapshot_id, dest))
+    assert list(dest.iterdir()) == []
+    evidence = h.last_evidence()
+    assert evidence["outcome"] == "failed" and evidence["metadata_fidelity"] != "verified"
+
+
+@pytest.fixture
+def h_factory(tmp_path):
+    return lambda **kwargs: Harness(tmp_path, **kwargs)
