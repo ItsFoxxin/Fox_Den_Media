@@ -131,9 +131,11 @@ refuses (before writing any archive, checksum or manifest) when a source file ha
 match the manifest. The restore report now carries an additive `metadata_fidelity` block (archive format, commands and
 historical archives are unchanged and need no new field). `content_verified` is separate from metadata, and `complete` is always
 `false` for legacy archives. Each class has a disposition: `verified` (re-read after restore: content, file mode, file mtime, and
-file uid/gid when `--apply-ownership` was used), `mismatch`, `recorded-not-applied` (ownership without `--apply-ownership`; role-root
-directory metadata), or `not-recorded` (ACLs, extended attributes, file capabilities, nested and empty directories, hard-link
-identity, atime/ctime, special files). `not-recorded` is never upgraded to verified from successful content restoration. A content
+file uid/gid when `--apply-ownership` was used, and the role-root directory mode and ownership), `mismatch`, `recorded-not-applied`
+(ownership without `--apply-ownership`; role-root directory mtime), `not-applicable` (nothing to check) or `not-recorded` (nothing
+recorded to compare, for example ownership requested but no uid/gid in the manifest, and ACLs, extended attributes, file capabilities, nested and empty directories, hard-link
+identity, atime/ctime, special files). `not-recorded` is never upgraded to verified from successful content restoration. `verified` is used only when at least
+one item was actually re-read and compared. A content
 failure keeps the block in the preserved report. Full metadata fidelity is the separate B-04 recovery-metadata work.
 
 **Known limitation.**

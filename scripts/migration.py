@@ -1081,40 +1081,59 @@ def _metadata_fidelity(manifest: dict[str, Any], destination: Path, apply_owners
                        content_failures: list[str]) -> dict[str, Any]:
     """Report which metadata classes were verified for a legacy restore. Content (size/SHA-256) verification is
     kept separate: it never implies metadata fidelity, and classes the legacy format does not record stay
-    ``not-recorded`` (never inferred). Dispositions: verified, mismatch, recorded-not-applied, not-recorded."""
-    counts = {"mode": [0, 0], "mtime": [0, 0], "ownership": [0, 0]}  # [checked, mismatches]
-    recorded_ownership = False
-    for item in manifest["files"]:
-        target = destination / item["role"] / item["path"]
+    ``not-recorded`` (never inferred). Dispositions: verified (re-read and compared, at least one item checked),
+    mismatch, recorded-not-applied, not-recorded (nothing recorded to compare) and not-applicable (nothing to check)."""
+    tally: dict[str, list[int]] = {}  # name -> [checked, mismatches]
+
+    def check(name: str, ok: bool | None) -> None:
+        counts = tally.setdefault(name, [0, 0])
+        if ok is not None:
+            counts[0] += 1
+            counts[1] += not ok
+
+    def compare(prefix: str, record: dict[str, Any], target: Path, *, mtime: bool) -> None:
         try:
             details = target.lstat()
         except OSError:
-            counts["mode"][1] += 1
-            counts["mtime"][1] += 1
-            continue
-        counts["mode"][0] += 1
-        counts["mode"][1] += stat.S_IMODE(details.st_mode) != int(item["mode"])
-        counts["mtime"][0] += 1
-        counts["mtime"][1] += details.st_mtime_ns != int(item["mtime_ns"])
-        if item.get("uid") is not None and item.get("gid") is not None:
-            recorded_ownership = True
-            if apply_ownership:
-                counts["ownership"][0] += 1
-                counts["ownership"][1] += (details.st_uid, details.st_gid) != (int(item["uid"]), int(item["gid"]))
+            check(prefix + "mode", False)
+            check(prefix + "ownership", False if apply_ownership and record.get("uid") is not None else None)
+            if mtime:
+                check(prefix + "mtime", False)
+            return
+        check(prefix + "mode", stat.S_IMODE(details.st_mode) == int(record["mode"]))
+        if mtime:
+            check(prefix + "mtime", details.st_mtime_ns == int(record["mtime_ns"]))
+        has_ids = record.get("uid") is not None and record.get("gid") is not None
+        check(prefix + "ownership", ((details.st_uid, details.st_gid) == (int(record["uid"]), int(record["gid"]))
+                                     if apply_ownership and has_ids else None))
+        if has_ids:
+            tally.setdefault("recorded-ids", [0, 0])[0] += 1
 
-    def entry(name: str, applied: bool = True) -> dict[str, Any]:
-        checked, mismatches = counts[name]
+    for item in manifest["files"]:
+        compare("file-", item, destination / item["role"] / item["path"], mtime=True)
+    for role in manifest["roles"]:
+        compare("role-root-", role, destination / role["role"], mtime=False)
+
+    def entry(name: str, *, applied: bool = True, empty: str = "not-applicable") -> dict[str, Any]:
+        checked, mismatches = tally.get(name, [0, 0])
         if not applied:
-            return {"disposition": "recorded-not-applied" if recorded_ownership else "not-recorded",
-                    "checked": 0, "mismatches": 0}
-        return {"disposition": "mismatch" if mismatches else "verified", "checked": checked, "mismatches": mismatches}
+            disposition = "recorded-not-applied" if tally.get("recorded-ids", [0])[0] else "not-recorded"
+        elif checked == 0:
+            disposition = empty  # never `verified` when nothing was actually compared
+        else:
+            disposition = "mismatch" if mismatches else "verified"
+        return {"disposition": disposition, "checked": checked, "mismatches": mismatches}
 
-    classes = {"content": {"disposition": "mismatch" if content_failures else "verified",
+    ownership_empty = "not-recorded"  # ownership requested but the manifest recorded no uid/gid to compare
+    classes = {"content": {"disposition": "mismatch" if content_failures else (
+                               "verified" if manifest["files"] else "not-applicable"),
                            "checked": len(manifest["files"]), "mismatches": len(content_failures)},
-               "file-mode": entry("mode"), "file-mtime": entry("mtime"),
-               "file-ownership": entry("ownership", applied=apply_ownership),
-               "directory-metadata": {"disposition": "recorded-not-applied", "checked": 0, "mismatches": 0,
-                                      "note": "only the role root directories' mode and ownership are recorded"}}
+               "file-mode": entry("file-mode"), "file-mtime": entry("file-mtime"),
+               "file-ownership": entry("file-ownership", applied=apply_ownership, empty=ownership_empty),
+               "role-root-directory-mode": entry("role-root-mode"),
+               "role-root-directory-ownership": entry("role-root-ownership", applied=apply_ownership,
+                                                      empty=ownership_empty),
+               "role-root-directory-mtime": {"disposition": "recorded-not-applied", "checked": 0, "mismatches": 0}}
     classes.update({name: {"disposition": "not-recorded", "checked": 0, "mismatches": 0}
                     for name in METADATA_NOT_RECORDED})
     return {"schema": 1, "content_verified": not content_failures, "complete": False, "classes": classes,

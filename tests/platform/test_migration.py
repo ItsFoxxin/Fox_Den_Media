@@ -2160,7 +2160,10 @@ def test_restore_report_separates_content_from_metadata_fidelity(tmp_path: Path,
     assert classes["file-mode"]["disposition"] == "verified" and classes["file-mtime"]["disposition"] == "verified"
     assert classes["file-mode"]["checked"] > 0
     assert classes["file-ownership"]["disposition"] == "recorded-not-applied"
-    assert classes["directory-metadata"]["disposition"] == "recorded-not-applied"
+    assert "directory-metadata" not in classes  # replaced by explicit role-root classes (applied and re-read)
+    assert classes["role-root-directory-mode"]["disposition"] == "verified" and classes["role-root-directory-mode"]["checked"] > 0
+    assert classes["role-root-directory-ownership"]["disposition"] == "recorded-not-applied"
+    assert classes["role-root-directory-mtime"]["disposition"] == "recorded-not-applied"
     assert all(classes[name]["disposition"] == "not-recorded" for name in NOT_RECORDED)
     assert "does not establish metadata fidelity" in fidelity["statement"]
     assert "NOT recorded or verified" in capsys.readouterr().out
@@ -2236,3 +2239,35 @@ def test_privileged_ownership_is_verified_against_the_restored_files(tmp_path: P
     assert report is not None
     ownership = report["metadata_fidelity"]["classes"]["file-ownership"]
     assert ownership["disposition"] == "verified" and ownership["checked"] > 0 and ownership["mismatches"] == 0
+
+
+def test_fidelity_never_reports_verified_when_nothing_was_checked(tmp_path: Path) -> None:
+    """Review findings 1 and 2: checked == 0 can never be `verified`; role-root mode is applied and re-read."""
+    import migration
+    # No uid/gid recorded anywhere, ownership requested: not-recorded, not a vacuous `verified`.
+    manifest = {"files": [{"role": "r", "path": "a", "mode": 0o640, "mtime_ns": 1, "size": 1, "sha256": "0" * 64}],
+                "roles": [{"role": "r", "mode": 0o700}]}
+    (tmp_path / "r").mkdir(mode=0o700)
+    (tmp_path / "r" / "a").write_bytes(b"x")
+    (tmp_path / "r" / "a").chmod(0o640)
+    os.utime(tmp_path / "r" / "a", ns=(1, 1))
+    classes = migration._metadata_fidelity(manifest, tmp_path, True, [])["classes"]
+    assert classes["file-ownership"] == {"disposition": "not-recorded", "checked": 0, "mismatches": 0}
+    assert classes["role-root-directory-ownership"]["disposition"] == "not-recorded"
+    assert classes["file-mode"]["disposition"] == "verified" and classes["file-mode"]["checked"] == 1
+    # Without --apply-ownership and no recorded ids: not-recorded rather than recorded-not-applied.
+    assert migration._metadata_fidelity(manifest, tmp_path, False, [])["classes"]["file-ownership"]["disposition"] == "not-recorded"
+    # No files at all: nothing to compare.
+    empty = migration._metadata_fidelity({"files": [], "roles": []}, tmp_path, True, [])["classes"]
+    for name in ("content", "file-mode", "file-mtime", "role-root-directory-mode"):
+        assert empty[name]["disposition"] == "not-applicable" and empty[name]["checked"] == 0, name
+    assert empty["file-ownership"]["disposition"] == "not-recorded"
+
+
+def test_role_root_mode_drift_is_reported(tmp_path: Path) -> None:
+    import migration
+    manifest = {"files": [], "roles": [{"role": "r", "mode": 0o700}]}
+    (tmp_path / "r").mkdir(mode=0o755)
+    (tmp_path / "r").chmod(0o755)
+    mode = migration._metadata_fidelity(manifest, tmp_path, False, [])["classes"]["role-root-directory-mode"]
+    assert mode["disposition"] == "mismatch" and mode["mismatches"] == 1
