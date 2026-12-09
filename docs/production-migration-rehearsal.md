@@ -122,8 +122,9 @@ before anything is written, and no symlink may appear in the destination path.
 
 Restored external-network credentials (`wireguard-private-key`, `oidc-client-secret`) are overwritten with
 clearly synthetic, unusable values inside the rehearsal root, and a check refuses output if a production
-external credential is still present there (the report records `credential_leak_check`; it says `not-run`
-when the production secrets directory is unavailable, which is not a pass). Internal secrets are kept and
+external credential is still present there. The production secrets directory (`FOXDEN_SECRETS_DIR` in `--env`)
+must exist for `--execute`: a leak check that cannot run is never a pass, so `--execute` is refused before
+anything is written (a dry run only warns). The report records `credential_leak_check: passed`. Internal secrets are kept and
 listed by name. **A secrets directory entry whose name is not on the classified list is refused**
 (fail closed; the restored state is kept for inspection, but without the production external credential).
 This also applies to older archives that hold other file names in the secrets role. The environment file is

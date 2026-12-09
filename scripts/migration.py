@@ -1309,10 +1309,18 @@ def prepare_rehearsal(archive: Path, destination: Path, values: dict[str, str], 
         if not declaration:
             print("WARNING: the production environment declares no role paths; isolation cannot be "
                   "verified and --execute will be refused.", file=sys.stderr)
+        elif not values.get("FOXDEN_SECRETS_DIR") or not Path(values["FOXDEN_SECRETS_DIR"]).is_dir():
+            print("WARNING: the production secrets directory (FOXDEN_SECRETS_DIR) is not declared or not "
+                  "available; the credential leak check cannot run and --execute will be refused.", file=sys.stderr)
         return None
     if not declaration:
         raise ConfigError("Refusing to prepare a rehearsal: the production environment declares no role "
                           "paths, so isolation from production cannot be established.")
+    production_secrets = values.get("FOXDEN_SECRETS_DIR")
+    if not production_secrets or not Path(production_secrets).is_dir():
+        # The credential leak check cannot run, and a check that did not run is never a pass.
+        raise ConfigError("Refusing to prepare a rehearsal: the production secrets directory (FOXDEN_SECRETS_DIR) "
+                          "is not declared or not available, so the production-credential leak check cannot run.")
     restore_report = _restore(archive.resolve(), destination)
     if restore_report["result"] != "pass":
         raise ConfigError("Rehearsal restore verification failed.")
@@ -1348,12 +1356,8 @@ def prepare_rehearsal(archive: Path, destination: Path, values: dict[str, str], 
         # production external credential in the preserved rehearsal root.
         replaced = _replace_external_credentials(destination, credentials)
         isolation.require_classified(credentials)
-        production_secrets = values.get("FOXDEN_SECRETS_DIR")
-        if production_secrets and Path(production_secrets).is_dir():
-            isolation.require_no_leaked_credentials(production_secrets, destination)
-            leak_check = "passed"
-        else:
-            leak_check = "not-run: production secrets directory not available"
+        isolation.require_no_leaked_credentials(production_secrets, destination)
+        leak_check = "passed"
         exclusive = {"environment-output": output_env.expanduser().resolve()}
         if report_path:
             exclusive["report"] = report_path.expanduser().resolve()

@@ -250,14 +250,33 @@ def test_cli_prepare_accepts_and_validates_project_name(tmp_path):
     assert json.loads((tmp_path / "report.json").read_text())["compose_project"] == "foxden-rehearsal-clitest"
 
 
-def test_leak_check_reported_as_not_run_without_production_secrets_directory(tmp_path):
+def test_leak_check_that_cannot_run_blocks_execute_before_any_write(tmp_path, capsys):
     values = production(tmp_path)
     archive = backup(tmp_path, values)
-    declared_only = {k: v for k, v in values.items() if k != "FOXDEN_SECRETS_DIR"}
-    report, _, _, _ = rehearse(tmp_path, declared_only, archive)
-    assert report["credential_leak_check"].startswith("not-run")
-    ok, _, _, _ = rehearse(tmp_path, values, archive, name="stack-b")
+    undeclared = {k: v for k, v in values.items() if k != "FOXDEN_SECRETS_DIR"}
+    missing_dir = dict(values, FOXDEN_SECRETS_DIR=str(tmp_path / "gone"))
+    for label, prod in (("undeclared", undeclared), ("missing-directory", missing_dir)):
+        env = tmp_path / "private" / f"{label}.env"
+        assert prepare_rehearsal(archive, tmp_path / f"dry-{label}", prod, env, execute=False) is None  # dry run only warns
+        assert "leak check cannot run" in capsys.readouterr().err
+        with pytest.raises(ConfigError, match="leak check cannot run"):
+            prepare_rehearsal(archive, tmp_path / f"stack-{label}", prod, env, execute=True)
+        assert not (tmp_path / f"stack-{label}").exists() and not env.exists()  # nothing written
+    ok, _, _, _ = rehearse(tmp_path, values, archive, name="stack-ok")
     assert ok["credential_leak_check"] == "passed"
+
+
+def test_cli_execute_refused_without_production_secrets_directory(tmp_path):
+    values = production(tmp_path)
+    archive = backup(tmp_path, values)
+    env_file = tmp_path / "production.env"
+    env_file.write_text("\n".join(f"{k}={json.dumps(v)}" for k, v in values.items() if k != "FOXDEN_SECRETS_DIR") + "\n", encoding="utf-8")
+    cmd = [sys.executable, "-B", str(ROOT / "scripts" / "migration.py"), "prepare-rehearsal", str(archive), "--env", str(env_file),
+           "--destination", str(tmp_path / "stack"), "--output-env", str(tmp_path / "private" / "r.env")]
+    dry = subprocess.run(cmd, capture_output=True, text=True)
+    assert dry.returncode == 0 and "leak check cannot run" in dry.stderr
+    done = subprocess.run(cmd + ["--execute"], capture_output=True, text=True)
+    assert done.returncode == 2 and not (tmp_path / "stack").exists()
 
 
 def test_report_path_is_part_of_the_overlap_check(tmp_path):
@@ -291,10 +310,3 @@ def test_ci_cli_exercise_uses_a_classified_secret_name():
     workflow = (ROOT / ".github" / "workflows" / "monorepo.yml").read_text(encoding="utf-8")
     assert "source/secrets/portal-secret" in workflow
     assert "for role in portal staging downloads media gluetun browser; do" in workflow  # secrets role no longer gets state.bin
-
-
-def test_leak_check_not_run_when_declared_production_secrets_directory_is_missing(tmp_path):
-    values = production(tmp_path)
-    archive = backup(tmp_path, values)
-    report, _, _, _ = rehearse(tmp_path, dict(values, FOXDEN_SECRETS_DIR=str(tmp_path / "gone")), archive)
-    assert report["credential_leak_check"].startswith("not-run")  # a vacuous scan is never reported as a pass
