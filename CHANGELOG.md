@@ -8,7 +8,7 @@
 
 ### Validation and rollback
 
-- Hosted CI builds the real images and runs the advisory Trivy scan on the exact head; the owner-supplied artifact comparison of the previous head showed exactly six HIGH findings removed per image (four PAM, one zstd, one zlib), no newly reported vulnerability or package identities, and remaining counts of Portal 2 critical / 78 high and Music and Media 19 critical / 530 high, none with a fixed version. No finding is accepted, excepted or disposed of by this change.
+- Hosted CI builds the real images and runs the advisory Trivy scan on the exact head. A same-database reconciliation of the dev baseline against this change (Trivy 0.76.2, one vulnerability DB updated 2026-12-09T13:20Z, both images scanned back to back) shows exactly six HIGH findings removed per image (four PAM, one zstd, one zlib), no critical or high finding added, and the remaining counts of Portal 2 critical / 80 high and Music and Media 19 critical / 541 high. Ten of the remaining HIGH rows per image (glibc CVE-2026-136270 on libc6 and libc-bin, util-linux CVE-2026-53613 on eight packages) have Debian fixes and are present identically in the baseline; they were newly reported by the database refresh, are not introduced by this change and are tracked under Issue #76. No finding is accepted, excepted or disposed of by this change.
 - Roll back through a separately reviewed source revision to the previous Dockerfiles; no data, NAS state or production service changes.
 
 ## 0.10.2 - 2026-12-08
