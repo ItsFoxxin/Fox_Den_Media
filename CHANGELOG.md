@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.10.3 - 2026-12-09
+
+### Fixed
+
+- Fixes #76: Upgrade `libpam0g`, `libpam-modules`, `libpam-modules-bin`, `libpam-runtime`, `libzstd1` and `zlib1g` in the Portal, Media and Music Bookworm images to the Debian-fixed versions (PAM 1.5.2-6+deb12u3, libzstd 1.5.4+dfsg2-5+deb12u1, zlib 1:1.2.13.dfsg-1+deb12u1), failing the build on stale mirrors. This removes the six Debian-fixable HIGH Trivy rows per image; Issue #76 remains open as the vulnerability-disposition gate.
+
+### Validation and rollback
+
+- Hosted CI builds the real images and runs the advisory Trivy scan on the exact head; the owner-supplied artifact comparison of the previous head showed exactly six HIGH findings removed per image (four PAM, one zstd, one zlib), no newly reported vulnerability or package identities, and remaining counts of Portal 2 critical / 78 high and Music and Media 19 critical / 530 high, none with a fixed version. No finding is accepted, excepted or disposed of by this change.
+- Roll back through a separately reviewed source revision to the previous Dockerfiles; no data, NAS state or production service changes.
+
 ## 0.10.2 - 2026-12-08
 
 ### Fixed
