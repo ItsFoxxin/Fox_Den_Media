@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.10.4 - 2026-12-09
+
+### Fixed
+
+- Fixes #119: A passing legacy restore only proved file size and SHA-256, and its report gave no indication that the legacy archive does not record ACLs, extended attributes, file capabilities, nested or empty directory metadata, hard-link identity or special files. The restore report now carries an additive `metadata_fidelity` block that keeps content verification separate from metadata, re-reads and compares file mode, mtime, role-root directory mode and (with `--apply-ownership`) uid/gid, and reports every unrecorded class as `not-recorded`; `verified` is used only when at least one item was compared and `complete` is always false for legacy archives. Archive formats, commands, `result` semantics and historical archive readability are unchanged, and the 0.10.1 ownership/mode and 0.10.2 hard-link behavior are preserved.
+
+### Validation and rollback
+
+- Regression tests are labelled: a PRIVILEGED root test verifies real uid/gid in the report; mode-drift and hash-failure cases are SIMULATED; the real ACL/xattr test runs only where `setfacl`/`setfattr` exist and is otherwise skipped with a label. Historical pre-coverage and schema-1 archives are asserted to restore with the block and no new manifest field. No NAS, real backup or restore is involved.
+- Roll back through a separately reviewed source revision; no runtime image, NAS state or production service changes.
+
+## 0.10.3 - 2026-12-09
+
+### Fixed
+
+- Fixes #76: Upgrade `libpam0g`, `libpam-modules`, `libpam-modules-bin`, `libpam-runtime`, `libzstd1` and `zlib1g` in the Portal, Media and Music Bookworm images to the Debian-fixed versions (PAM 1.5.2-6+deb12u3, libzstd 1.5.4+dfsg2-5+deb12u1, zlib 1:1.2.13.dfsg-1+deb12u1), failing the build on stale mirrors. This removes the six Debian-fixable HIGH Trivy rows per image; Issue #76 remains open as the vulnerability-disposition gate.
+
+### Validation and rollback
+
+- Hosted CI builds the real images and runs the advisory Trivy scan on the exact head. A same-database reconciliation of the dev baseline against this change (Trivy 0.76.2, one vulnerability DB updated 2026-12-09T13:20Z, both images scanned back to back) shows exactly six HIGH findings removed per image (four PAM, one zstd, one zlib), no critical or high finding added, and the remaining counts of Portal 2 critical / 80 high and Music and Media 19 critical / 541 high. Ten of the remaining HIGH rows per image (glibc CVE-2026-136270 on libc6 and libc-bin, util-linux CVE-2026-53613 on eight packages) have Debian fixes and are present identically in the baseline; they were newly reported by the database refresh, are not introduced by this change and are tracked under Issue #76. No finding is accepted, excepted or disposed of by this change.
+- Roll back through a separately reviewed source revision to the previous Dockerfiles; no data, NAS state or production service changes.
+
 ## 0.10.2 - 2026-12-08
 
 ### Fixed
