@@ -891,6 +891,7 @@ def resolve_source_identity(root: Path = REPO_ROOT, *, supplied_commit: str | No
 def _source_manifest(sources: dict[str, Path], identity: dict[str, Any],
                      coverage: dict[str, Any] | None = None) -> dict[str, Any]:
     files, roles = [], []
+    linked: dict[tuple[int, int], list[str]] = {}
     for role, source in sorted(sources.items()):
         count, size = 0, 0
         for candidate in sorted(source.rglob("*")):
@@ -899,6 +900,9 @@ def _source_manifest(sources: dict[str, Path], identity: dict[str, Any],
             if not candidate.is_file():
                 continue
             details = candidate.stat()
+            if details.st_nlink > 1:
+                linked.setdefault((details.st_dev, details.st_ino), []).append(
+                    f"{role}/{candidate.relative_to(source).as_posix()}")
             files.append({"role": role, "path": candidate.relative_to(source).as_posix(),
                           "size": details.st_size, "sha256": _sha256(candidate),
                           "mode": stat.S_IMODE(details.st_mode), "uid": getattr(details, "st_uid", None),
@@ -910,6 +914,14 @@ def _source_manifest(sources: dict[str, Path], identity: dict[str, Any],
                       "uid": getattr(source_details, "st_uid", None),
                       "gid": getattr(source_details, "st_gid", None),
                       "mtime_ns": source_details.st_mtime_ns})
+    if linked:
+        # The legacy archive format records no link relationships, so a hard link could only be restored as an
+        # independent copy that silently breaks the relationship. Refuse before any archive is written.
+        sample = "; ".join(" = ".join(names[:3]) for names in list(linked.values())[:3])
+        raise ConfigError(f"Backup source contains {len(linked)} hard-linked file group(s) "
+                          f"({sample}). The legacy archive format cannot preserve hard-link relationships, "
+                          "so no archive was created. Resolve the links explicitly (for example replace each "
+                          "extra link with an independent copy after review) and repeat.")
     return {"schema": 2, "platform_version": identity["version"], "source_commit": identity["commit"],
             "source_identity": {"origin": identity["origin"], "commit_verified": identity["commit_verified"],
                                 "ambiguity": identity["ambiguity"]},
@@ -1015,7 +1027,10 @@ def verify_backup(archive: Path) -> bool:
                 member = bundle.getmember(name)
             except KeyError as exc:
                 raise ConfigError(f"Backup is incomplete: {name}") from exc
-            if not member.isfile() or member.issym() or member.islnk():
+            if member.islnk():
+                raise ConfigError(f"Backup contains a hard-link member that the legacy restore cannot "
+                                  f"reproduce faithfully: {name}")
+            if not member.isfile() or member.issym():
                 raise ConfigError(f"Backup contains an unsupported member: {name}")
             stream = bundle.extractfile(member)
             digest, size = hashlib.sha256(), 0
@@ -1026,7 +1041,10 @@ def verify_backup(archive: Path) -> bool:
                 raise ConfigError(f"Backup file verification failed: {name}")
         for member in bundle.getmembers():
             path = Path(member.name)
-            if path.is_absolute() or ".." in path.parts or member.issym() or member.islnk():
+            if member.islnk():
+                raise ConfigError(f"Backup contains a hard-link member that the legacy restore cannot "
+                                  f"reproduce faithfully: {member.name}")
+            if path.is_absolute() or ".." in path.parts or member.issym():
                 raise ConfigError("Backup contains an unsafe member.")
             if member.isfile() and member.name not in expected_members:
                 raise ConfigError(f"Backup contains an unmanifested file: {member.name}")
