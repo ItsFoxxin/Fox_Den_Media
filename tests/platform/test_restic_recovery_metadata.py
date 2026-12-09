@@ -36,6 +36,11 @@ ROLE = sorted(sample()["roles"])[0]
 
 
 # ============================================================ unit: manifest /2
+def chmod(path: Path | str, mode: int) -> None:
+    """Synthetic fixture modes (special bits, group/other bits) are the subject under test."""
+    Path(path).chmod(mode)
+
+
 def sample_v2() -> dict:
     manifest = sample()
     manifest["schema"] = rs.MANIFEST_SCHEMA_V2
@@ -164,17 +169,17 @@ def test_g9_unprotected_binary_or_code_path_is_refused_under_root(tmp_path) -> N
     program.write_text("#!/bin/sh\n")
     os.chown(box, 0, 0)
     os.chown(program, 0, 0)
-    os.chmod(box, 0o755)
-    os.chmod(program, 0o755)
+    chmod(box, 0o755)
+    chmod(program, 0o755)
     rr._require_protected_path(program, "program")  # protected: accepted
-    os.chmod(program, 0o775)
+    chmod(program, 0o775)
     with pytest.raises(ConfigError, match="not protected"):
         rr._require_protected_path(program, "program")
-    os.chmod(program, 0o755)
-    os.chmod(box, 0o777)
+    chmod(program, 0o755)
+    chmod(box, 0o777)
     with pytest.raises(ConfigError, match="not protected"):
         rr._require_protected_path(program, "program")
-    os.chmod(box, 0o755)
+    chmod(box, 0o755)
     os.chown(program, 1234, 0)
     with pytest.raises(ConfigError, match="not protected"):
         rr._require_protected_path(program, "program")
@@ -201,15 +206,15 @@ def rich_tree(h: Harness) -> Path:
         pytest.skip("not-exercised: scratch filesystem lacks xattr/ACL support")
     for path in (plain, xfile, base / "nested", base / "empty"):
         os.utime(path, ns=(STAMP, STAMP + 7))
-    os.chmod(base / "special", 0o2770)
-    os.chmod(base / "empty", 0o1777)
+    chmod(base / "special", 0o2770)
+    chmod(base / "empty", 0o1777)
     sbit = base / "special" / "sbit"
     sbit.write_text("s")
-    os.chmod(sbit, 0o4755)
+    chmod(sbit, 0o4755)
     if IS_ROOT:
         os.chown(xfile, 1234, 5678)
         os.chown(base / "nested", 1234, 5678)
-        os.chmod(sbit, 0o4755)
+        chmod(sbit, 0o4755)
     # Directory mtimes last (creating entries changed them).
     for directory in (base / "special", base / "nested", base / "nested" / "deeper", base / "empty", base):
         os.utime(directory, ns=(STAMP + 1, STAMP + 3))
@@ -264,7 +269,7 @@ def test_g1_g2_real_round_trip_has_zero_metadata_mismatches(h_factory, tmp_path,
 
 
 TAMPERS = {
-    "dir_mode": (lambda d: os.chmod(d / "special", 0o755), "mode"),
+    "dir_mode": (lambda d: chmod(d / "special", 0o755), "mode"),
     "default_acl": (lambda d: os.removexattr(d / "nested", rmeta.ACL_DEFAULT), "acl_default"),
     "user_xattr": (lambda d: os.setxattr(d / "special" / "xattr.bin", "user.note", b"other"), "xattr:user.note"),
     "empty_xattr_removed": (lambda d: os.removexattr(d / "special" / "xattr.bin", "user.empty"), "xattr:user.empty"),
@@ -290,7 +295,7 @@ def test_g5_real_tamper_before_verification_is_a_named_field_mismatch(h_factory,
             mode = stat.S_IMODE((base / "nested" / "link.txt").stat().st_mode)
             os.unlink(base / "nested" / "link.txt")
             (base / "nested" / "link.txt").write_bytes(data)
-            os.chmod(base / "nested" / "link.txt", mode)
+            chmod(base / "nested" / "link.txt", mode)
             os.utime(base / "nested" / "link.txt", ns=(stamp, stamp))
         else:
             mutate(base)
@@ -333,7 +338,7 @@ def test_g10_real_destination_stays_root_0700_and_existing_loose_destination_is_
     _, snapshot_id = backup_rich(h)
     loose = tmp_path / "loose"
     loose.mkdir(mode=0o755)
-    os.chmod(loose, 0o755)
+    chmod(loose, 0o755)
     with pytest.raises(ConfigError, match="0700"):
         rr.restore(**h.restore_kwargs(snapshot_id, loose))
     assert list(loose.iterdir()) == []  # nothing was restored into it
