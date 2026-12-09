@@ -15,10 +15,13 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path, PurePosixPath
 from typing import Any
 
+import recovery_metadata as rmeta
 from foxden import ConfigError
 from migration import COMMIT_RE, VERSION_RE, UNKNOWN, coverage_classification, large_data_roles_for
 
-MANIFEST_SCHEMA = "foxden-restic-manifest/1"
+MANIFEST_SCHEMA = "foxden-restic-manifest/1"          # legacy: no metadata record (fidelity "not-recorded")
+MANIFEST_SCHEMA_V2 = "foxden-restic-manifest/2"       # adds the canonical per-dataset metadata record
+SUPPORTED_MANIFEST_SCHEMAS = (MANIFEST_SCHEMA, MANIFEST_SCHEMA_V2)
 MANIFEST_NAME = "foxden-recovery-manifest.json"
 MAX_MANIFEST_BYTES = 64 * 1024 * 1024
 MAX_ENTRIES = 2_000_000
@@ -177,9 +180,10 @@ def parse_manifest(raw: bytes, *, mode: str, with_jellyfin: bool, with_browser: 
     top = {"schema", "operation_id", "repository_id", "created_at", "source", "deployment", "coverage",
            "roles", "deployment_files", "exclusions", "large_data_references", "images",
            "writer_quiescence_sha256"}
-    manifest = _exact(manifest, top, "Manifest")
-    if manifest["schema"] != MANIFEST_SCHEMA:
+    schema = manifest.get("schema") if isinstance(manifest, dict) else None
+    if schema not in SUPPORTED_MANIFEST_SCHEMAS:
         raise _bad("Manifest", "has an unsupported schema")
+    manifest = _exact(manifest, top | ({"metadata"} if schema == MANIFEST_SCHEMA_V2 else set()), "Manifest")
     if not isinstance(manifest["operation_id"], str) or not HEX32.fullmatch(manifest["operation_id"]):
         raise _bad("Manifest", "has an invalid operation identity")
     if manifest["repository_id"] != repository_id:
@@ -275,7 +279,39 @@ def parse_manifest(raw: bytes, *, mode: str, with_jellyfin: bool, with_browser: 
     if not isinstance(references, dict) or set(references) != expected_large or not all(
             isinstance(v, str) and REFERENCE_RE.fullmatch(v) for v in references.values()):
         raise _bad("Manifest", "has invalid large-data recovery references")
+    # Agreement between the metadata record and the file records (validate_metadata) is checked by the
+    # caller after the inventory comparison, so inventory disagreements keep their specific refusals.
     return manifest
+
+
+def validate_metadata(manifest: dict[str, Any]) -> None:
+    """The /2 metadata record is untrusted data: strict schema, and exact agreement with the file records.
+
+    Required for every /2 manifest before it is used (restore calls it right after the inventory
+    comparison; backup calls it on the manifest it just built).
+    """
+    metadata = manifest["metadata"]
+    if not isinstance(metadata, dict) or set(metadata) != set(manifest["roles"]):
+        raise _bad("Manifest metadata", "does not cover exactly the recorded datasets")
+    for name, record in metadata.items():
+        label = f"Dataset {name} metadata"
+        try:
+            rmeta.validate_record(record)
+        except rmeta.MetadataError as exc:
+            raise _bad(label, f"is invalid ({exc})") from None
+        if len(record["unsupported"]) > 16 or any(len(item) > 200 for item in record["unsupported"]):
+            raise _bad(label, "has an unbounded limitation list")
+        role = manifest["roles"][name]
+        entries = record["entries"]
+        if set(entries) != {"", *role["directories"], *role["files"]}:
+            raise _bad(label, "does not match the recorded files and directories")
+        for rel, item in entries.items():
+            file_record = role["files"].get(rel)
+            if file_record is None:
+                if item["type"] != "dir":
+                    raise _bad(label, "records a file where a directory is expected")
+            elif item["type"] != "file" or item["size"] != file_record["size"] or item["mode"] != file_record["mode"]:
+                raise _bad(label, "disagrees with the file record (type, size or mode)")
 
 
 def bind_roles(manifest: dict[str, Any], trusted: dict[str, str],
@@ -357,10 +393,76 @@ def validate_inventory(files: dict[str, int], directories: set[str], manifest: d
         raise _bad("Snapshot inventory", "contains unexpected directories")
 
 
+# ------------------------------------------------------------------ snapshot metadata (layer 1 helpers)
+_TIME_RE = re.compile(r"^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?(Z|[+-]\d{2}:\d{2})$")
+
+
+def snapshot_mtimes(output: bytes) -> dict[str, int]:
+    """Exact nanosecond UTC modification times from ``restic ls --json --long``.
+
+    Restic stores times in the backup host's local zone, so an explicit offset (``Z`` or ``+HH:MM`` /
+    ``-HH:MM``) is required and converted exactly; a time without one is refused.
+    """
+    import calendar
+    result: dict[str, int] = {}
+    for line in output.splitlines():
+        try:
+            node = json.loads(line)
+        except ValueError as exc:
+            raise _bad("Snapshot inventory", "contains an unreadable record") from exc
+        if not isinstance(node, dict) or node.get("struct_type") != "node" and node.get("message_type") != "node":
+            continue
+        match = _TIME_RE.fullmatch(node.get("mtime")) if isinstance(node.get("mtime"), str) else None
+        if match is None:
+            raise _bad("Snapshot inventory", "contains a node without an exact modification time and time zone offset")
+        year, month, day, hour, minute, second = (int(x) for x in match.groups()[:6])
+        fraction = (match.group(7) or "").ljust(9, "0")
+        zone = match.group(8)
+        offset = 0
+        if zone != "Z":
+            hours, minutes = int(zone[1:3]), int(zone[4:6])
+            if hours > 23 or minutes > 59:
+                raise _bad("Snapshot inventory", "contains an invalid time zone offset")
+            offset = (hours * 3600 + minutes * 60) * (1 if zone[0] == "+" else -1)
+        seconds = calendar.timegm((year, month, day, hour, minute, second)) - offset
+        result[node_path(node.get("path"))] = seconds * 1_000_000_000 + int(fraction)
+    return result
+
+
+_ACL_TAGS = {"user": 0x02, "group": 0x08}
+_ACL_OBJ = {"user": 0x01, "group": 0x04, "mask": 0x10, "other": 0x20}
+
+
+def acl_text_to_xattr(text: str) -> str:
+    """Restic's tar ACL text (numeric ids) as canonical hex of the raw ``system.posix_acl_*`` value.
+
+    Names instead of numeric ids, repeated or unknown tags, and malformed lines are refused rather
+    than guessed (fail closed).
+    """
+    entries: list[tuple[int, int, int]] = []
+    for line in text.split("\n"):
+        if not line:
+            continue
+        parts = line.split(":")
+        if len(parts) != 3 or not re.fullmatch(r"[r-][w-][x-]", parts[2]):
+            raise _bad("Snapshot ACL", "has a malformed entry")
+        kind, qualifier, perms = parts
+        bits = (4 if perms[0] == "r" else 0) | (2 if perms[1] == "w" else 0) | (1 if perms[2] == "x" else 0)
+        if qualifier == "":
+            if kind not in _ACL_OBJ:
+                raise _bad("Snapshot ACL", "has an unknown tag")
+            entries.append((_ACL_OBJ[kind], bits, 0xFFFFFFFF))
+        elif kind in _ACL_TAGS and re.fullmatch(r"[0-9]{1,10}", qualifier) and int(qualifier) < 2 ** 32 - 1:
+            entries.append((_ACL_TAGS[kind], bits, int(qualifier)))
+        else:
+            raise _bad("Snapshot ACL", "has a non-numeric or unsupported qualifier")
+    return rmeta._acl(entries).hex()
+
+
 # ------------------------------------------------------------------ exclusion protection
 def protected_by_name(rel: str) -> bool:
-    parts = rel.split("/")
-    return bool(PROTECTED_COMPONENTS & set(parts)) or rel.endswith(PROTECTED_SUFFIXES)
+    """Case- and normalization-insensitive: case-folding targets treat BT_BACKUP and BT_backup as one name."""
+    return rmeta.is_protected(rel, PROTECTED_COMPONENTS, PROTECTED_SUFFIXES)
 
 
 def check_exclusion(role: str, rel: str, source: Path, no_exclusion_roles: set[str]) -> None:
