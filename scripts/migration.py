@@ -1073,6 +1073,75 @@ def _require_special_bits(path: Path, recorded: int, apply_ownership: bool) -> N
                           f"(recorded {recorded & 0o7777:04o}, restored {actual:04o}) on a restored path.")
 
 
+METADATA_NOT_RECORDED = ("acl", "xattr", "file-capabilities", "subdirectories-and-empty-directories",
+                         "hard-link-identity", "atime-ctime", "special-files")
+
+
+def _metadata_fidelity(manifest: dict[str, Any], destination: Path, apply_ownership: bool,
+                       content_failures: list[str]) -> dict[str, Any]:
+    """Report which metadata classes were verified for a legacy restore. Content (size/SHA-256) verification is
+    kept separate: it never implies metadata fidelity, and classes the legacy format does not record stay
+    ``not-recorded`` (never inferred). Dispositions: verified (re-read and compared, at least one item checked),
+    mismatch, recorded-not-applied, not-recorded (nothing recorded to compare) and not-applicable (nothing to check)."""
+    tally: dict[str, list[int]] = {}  # name -> [checked, mismatches]
+
+    def check(name: str, ok: bool | None) -> None:
+        counts = tally.setdefault(name, [0, 0])
+        if ok is not None:
+            counts[0] += 1
+            counts[1] += not ok
+
+    def compare(prefix: str, record: dict[str, Any], target: Path, *, mtime: bool) -> None:
+        try:
+            details = target.lstat()
+        except OSError:
+            check(prefix + "mode", False)
+            check(prefix + "ownership", False if apply_ownership and record.get("uid") is not None else None)
+            if mtime:
+                check(prefix + "mtime", False)
+            return
+        check(prefix + "mode", stat.S_IMODE(details.st_mode) == int(record["mode"]))
+        if mtime:
+            check(prefix + "mtime", details.st_mtime_ns == int(record["mtime_ns"]))
+        has_ids = record.get("uid") is not None and record.get("gid") is not None
+        check(prefix + "ownership", ((details.st_uid, details.st_gid) == (int(record["uid"]), int(record["gid"]))
+                                     if apply_ownership and has_ids else None))
+        if has_ids:
+            tally.setdefault("recorded-ids", [0, 0])[0] += 1
+
+    for item in manifest["files"]:
+        compare("file-", item, destination / item["role"] / item["path"], mtime=True)
+    for role in manifest["roles"]:
+        compare("role-root-", role, destination / role["role"], mtime=False)
+
+    def entry(name: str, *, applied: bool = True, empty: str = "not-applicable") -> dict[str, Any]:
+        checked, mismatches = tally.get(name, [0, 0])
+        if not applied:
+            disposition = "recorded-not-applied" if tally.get("recorded-ids", [0])[0] else "not-recorded"
+        elif checked == 0:
+            disposition = empty  # never `verified` when nothing was actually compared
+        else:
+            disposition = "mismatch" if mismatches else "verified"
+        return {"disposition": disposition, "checked": checked, "mismatches": mismatches}
+
+    ownership_empty = "not-recorded"  # ownership requested but the manifest recorded no uid/gid to compare
+    classes = {"content": {"disposition": "mismatch" if content_failures else (
+                               "verified" if manifest["files"] else "not-applicable"),
+                           "checked": len(manifest["files"]), "mismatches": len(content_failures)},
+               "file-mode": entry("file-mode"), "file-mtime": entry("file-mtime"),
+               "file-ownership": entry("file-ownership", applied=apply_ownership, empty=ownership_empty),
+               "role-root-directory-mode": entry("role-root-mode"),
+               "role-root-directory-ownership": entry("role-root-ownership", applied=apply_ownership,
+                                                      empty=ownership_empty),
+               "role-root-directory-mtime": {"disposition": "recorded-not-applied", "checked": 0, "mismatches": 0}}
+    classes.update({name: {"disposition": "not-recorded", "checked": 0, "mismatches": 0}
+                    for name in METADATA_NOT_RECORDED})
+    return {"schema": 1, "content_verified": not content_failures, "complete": False, "classes": classes,
+            "statement": "Content (size and SHA-256) verification does not establish metadata fidelity. The legacy "
+                         "archive does not record ACLs, extended attributes, file capabilities, empty or nested "
+                         "directory metadata, hard-link identity or special files; those are NOT verified."}
+
+
 def _restore(archive: Path, destination: Path, *, apply_ownership: bool = False) -> dict[str, Any]:
     if apply_ownership and (not hasattr(os, "geteuid") or os.geteuid() != 0):
         raise ConfigError("Applying recorded numeric ownership requires root on a POSIX rehearsal host.")
@@ -1110,6 +1179,7 @@ def _restore(archive: Path, destination: Path, *, apply_ownership: bool = False)
             "files_verified": len(manifest["files"]) - len(failures), "failures": failures,
             "result": "pass" if not failures else "fail",
             "ownership_applied": apply_ownership,
+            "metadata_fidelity": _metadata_fidelity(manifest, destination, apply_ownership, failures),
             "backup_coverage": archive_coverage(manifest),
             "backup_source": {"platform_version": manifest.get("platform_version", UNKNOWN),
                               "source_commit": manifest.get("source_commit", UNKNOWN),
@@ -1135,6 +1205,8 @@ def restore_rehearsal(archive: Path, destination: Path, *, execute: bool,
     if report["result"] != "pass":
         raise ConfigError("Restore verification failed.")
     print("Restore rehearsal completed and verified. This does not authorize a production cutover.")
+    print("  verified: file content, and the recorded mode and mtime (metadata_fidelity in the report); "
+          "ACLs, extended attributes, directory metadata and hard-link identity are NOT recorded or verified.")
     return report
 
 

@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.10.4 - 2026-12-09
+
+### Fixed
+
+- Fixes #119: A passing legacy restore only proved file size and SHA-256, and its report gave no indication that the legacy archive does not record ACLs, extended attributes, file capabilities, nested or empty directory metadata, hard-link identity or special files. The restore report now carries an additive `metadata_fidelity` block that keeps content verification separate from metadata, re-reads and compares file mode, mtime, role-root directory mode and (with `--apply-ownership`) uid/gid, and reports every unrecorded class as `not-recorded`; `verified` is used only when at least one item was compared and `complete` is always false for legacy archives. Archive formats, commands, `result` semantics and historical archive readability are unchanged, and the 0.10.1 ownership/mode and 0.10.2 hard-link behavior are preserved.
+
+### Validation and rollback
+
+- Regression tests are labelled: a PRIVILEGED root test verifies real uid/gid in the report; mode-drift and hash-failure cases are SIMULATED; the real ACL/xattr test runs only where `setfacl`/`setfattr` exist and is otherwise skipped with a label. Historical pre-coverage and schema-1 archives are asserted to restore with the block and no new manifest field. No NAS, real backup or restore is involved.
+- Roll back through a separately reviewed source revision; no runtime image, NAS state or production service changes.
+
 ## 0.10.3 - 2026-12-09
 
 ### Fixed
