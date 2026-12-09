@@ -342,9 +342,11 @@ def test_g1_g2_real_round_trip_has_zero_metadata_mismatches(h_factory, tmp_path,
     assert restored["privileged"] is IS_ROOT and restored["ownership_applied"] is IS_ROOT
     if IS_ROOT:  # G1 (PRIVILEGED): ownership, trusted.* and everything else compared
         assert restored["metadata_fidelity"] == "verified" and restored["unsupported_metadata"] == []
+        assert restored["metadata_acceptance"] == "full-metadata-verification"
         assert (tmp_path / "dest").stat().st_uid == 0 and stat.S_IMODE((tmp_path / "dest").stat().st_mode) == 0o700
     else:  # G2: own data, declared unprivileged restoration
         assert restored["metadata_fidelity"] == "verified-with-declared-limits"
+        assert restored["metadata_acceptance"] == "limited-not-full-acceptance"
         assert any("ownership" in item or "trusted" in item for item in restored["unsupported_metadata"])
     assert restored["dispositions"]["operational_acceptance"]["status"] == "not-granted"
     assert "Metadata fidelity:" in capsys.readouterr().out
@@ -512,6 +514,94 @@ def test_c3_real_missing_destination_capability_refuses_before_restore(h_factory
     assert list(dest.iterdir()) == []
     evidence = h.last_evidence()
     assert evidence["outcome"] == "failed" and evidence["metadata_fidelity"] != "verified"
+
+
+# ============================================================ Workstream D: limits and waivers
+class FakeCtx:
+    mode, with_jellyfin, with_browser = "core", False, False
+    repo_info = {"id": "x"}
+    groups: set = set()
+
+
+def _built(raw_manifest: dict) -> bytes:
+    import json
+    return (json.dumps(raw_manifest, indent=2, sort_keys=True) + "\n").encode()
+
+
+def test_d_manifest_cap_boundary_is_exact_and_diagnosed(monkeypatch) -> None:
+    raw = _built(sample_v2())
+    monkeypatch.setattr(rr, "parse_manifest", lambda *a, **k: None)  # isolate the size rule
+    monkeypatch.setattr(rr, "MAX_MANIFEST_BYTES", len(raw))
+    rr._check_manifest_limits(FakeCtx(), sample_v2(), raw)  # exactly at the cap: accepted
+    monkeypatch.setattr(rr, "MAX_MANIFEST_BYTES", len(raw) - 1)
+    with pytest.raises(ConfigError, match=r"size cap.*refusing instead of truncating.*entries per dataset"):
+        rr._check_manifest_limits(FakeCtx(), sample_v2(), raw)
+
+
+def test_d_manifest_that_restore_would_refuse_is_refused_before_any_snapshot(monkeypatch) -> None:
+    manifest = sample_v2()
+    raw = _built(manifest)
+    def refuse(*a, **k):
+        raise ConfigError("Manifest has too many entries")
+    monkeypatch.setattr(rr, "parse_manifest", refuse)
+    with pytest.raises(ConfigError, match="would not be accepted by restore.*before any snapshot"):
+        rr._check_manifest_limits(FakeCtx(), manifest, raw)
+
+
+def test_d_restic_safety_cap_is_still_64_mib() -> None:
+    assert rs.MAX_MANIFEST_BYTES == 64 * 1024 * 1024 and rr.MAX_MANIFEST_BYTES == rs.MAX_MANIFEST_BYTES
+
+
+@pytest.mark.parametrize("fidelity,privileged,expected", [
+    ("verified", True, "full-metadata-verification"),
+    ("verified", False, "not-established"),
+    ("verified-with-declared-limits", True, "limited-not-full-acceptance"),
+    ("verified-with-declared-limits", False, "limited-not-full-acceptance"),
+    ("mismatch", True, "failed"), ("mismatch", False, "failed"),
+    ("not-recorded", True, "not-established"), ("not-run", False, "not-established"),
+])
+def test_d_acceptance_class_never_upgrades_a_limited_result(fidelity, privileged, expected) -> None:
+    assert rr._metadata_acceptance(fidelity, privileged) == expected
+
+
+def _record(**changes) -> dict:
+    base = entry("file", 0o644, size=3)
+    base.update(changes)
+    return {"schema": rmeta.RECORD_SCHEMA, "privileged": False, "unsupported": [rmeta.UNSUPPORTED_PRIVILEGED_XATTRS],
+            "entries": {"": entry("dir", 0o755), "f": base}}
+
+
+UNPRIV = rmeta.Policy(privileged=False, accept_unprivileged=True,
+                      declared_limits=frozenset([rmeta.UNSUPPORTED_PRIVILEGED_XATTRS]))
+
+
+@pytest.mark.parametrize("change,field", [
+    ({"mode": 0o600}, "mode"), ({"size": 4}, "size"), ({"mtime_ns": STAMP + 1}, "mtime_ns"),
+    ({"xattrs": {"user.a": "00"}}, "xattr:user.a"), ({"type": "dir"}, "type"),
+])
+def test_d_declared_limits_cannot_conceal_a_real_mismatch(change, field) -> None:
+    result = rmeta.compare(_record(), _record(**change), UNPRIV)
+    assert result.disposition == "mismatch"
+    assert any(field in m.field for m in result.mismatches)
+
+
+def test_d_declared_limit_that_the_record_does_not_declare_is_a_mismatch() -> None:
+    expected = _record()
+    expected["unsupported"] = ["acl_default"]
+    result = rmeta.compare(expected, _record(), rmeta.Policy(privileged=False, accept_unprivileged=True))
+    assert result.disposition == "mismatch"
+
+
+def test_d_limited_unprivileged_result_is_never_plain_verified() -> None:
+    result = rmeta.compare(_record(), _record(), UNPRIV)
+    assert result.disposition == "verified-with-declared-limits"
+    assert rr._metadata_acceptance(result.disposition, False) == "limited-not-full-acceptance"
+
+
+def test_d_missing_entry_is_a_mismatch_even_with_declared_limits() -> None:
+    actual = _record()
+    del actual["entries"]["f"]
+    assert rmeta.compare(_record(), actual, UNPRIV).disposition == "mismatch"
 
 
 @pytest.fixture

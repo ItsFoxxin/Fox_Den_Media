@@ -1105,15 +1105,35 @@ def _verify_sources_unchanged(ctx: Context, manifest: dict[str, Any]) -> None:
         _file_matches(Path(item["path"]), item, "A deployment definition file")
 
 
+def _check_manifest_limits(ctx: Context, manifest: dict[str, Any], raw: bytes) -> None:
+    """Refuse, before any snapshot exists, a manifest that restore would later refuse to read.
+
+    Required metadata is never truncated: the manifest is run through the same strict parser that
+    restore uses, so a snapshot that could not be restored is never created.
+    """
+    counts = {name: len(record.get("entries", ())) if isinstance(record, dict) else 0
+              for name, record in manifest.get("roles", {}).items()}
+    detail = (f"manifest {len(raw)} bytes (cap {MAX_MANIFEST_BYTES}), entries per dataset "
+              + ", ".join(f"{name}={count}" for name, count in sorted(counts.items())))
+    if len(raw) > MAX_MANIFEST_BYTES:
+        raise ConfigError("The recovery manifest with metadata exceeds the size cap; refusing instead of "
+                          f"truncating (nothing was written to the repository). {detail}. Split the "
+                          "dataset, exclude regenerable trees, or back up fewer files per snapshot.")
+    try:
+        parse_manifest(raw, mode=ctx.mode, with_jellyfin=ctx.with_jellyfin, with_browser=ctx.with_browser,
+                       repository_id=ctx.repo_info["id"], group_names=ctx.groups)
+    except ConfigError as exc:
+        raise ConfigError(f"The recovery manifest would not be accepted by restore ({exc}); refusing before "
+                          f"any snapshot is created. {detail}.") from None
+
+
 def _backup_execute(ctx: Context, evidence: Evidence, *, read_data: bool, compression: str) -> None:
     restic = ctx.restic
     manifest = _build_manifest(ctx, evidence)
     if "metadata" in manifest:
         validate_metadata(manifest)  # the walk and the metadata capture must describe the same entries
     manifest_bytes = (json.dumps(manifest, indent=2, sort_keys=True) + "\n").encode()
-    if len(manifest_bytes) > MAX_MANIFEST_BYTES:
-        raise ConfigError("The recovery manifest with metadata exceeds the size cap; refusing instead of "
-                          "truncating (nothing was written to the repository).")
+    _check_manifest_limits(ctx, manifest, manifest_bytes)
     manifest_dir = ctx.workdir / "manifest"
     manifest_dir.mkdir(mode=0o700)
     manifest_path = manifest_dir / MANIFEST_NAME
@@ -1267,6 +1287,17 @@ def _check_privileged_destination(dest: Path) -> None:
     details = os.lstat(dest)
     if details.st_uid != 0 or stat.S_IMODE(details.st_mode) != 0o700 or stat.S_ISLNK(details.st_mode):
         raise ConfigError("A privileged restore destination must be a root-owned directory with mode 0700.")
+
+
+def _metadata_acceptance(fidelity: str, privileged: bool) -> str:
+    """Only a privileged, fully verified restore is full metadata acceptance; limits never qualify."""
+    if fidelity == "verified" and privileged:
+        return "full-metadata-verification"
+    if fidelity == "verified-with-declared-limits":
+        return "limited-not-full-acceptance"
+    if fidelity == "mismatch":
+        return "failed"
+    return "not-established"
 
 
 def _verify_restored_metadata(dest: Path, selected: list[tuple[str, dict[str, Any]]], manifest: dict[str, Any],
@@ -1471,10 +1502,14 @@ def restore(*, env_file: Path | None, mode: str, with_jellyfin: bool = False, wi
         if privileged:
             _check_privileged_destination(dest)
         fidelity = "not-recorded"
+        evidence.update(metadata_acceptance=_metadata_acceptance(fidelity, privileged))
         if recorded:
             layer2 = _verify_restored_metadata(dest, selected, manifest, privileged, accept_unprivileged_restore)
             fidelity = layer2["metadata_fidelity"]
-            evidence.update(metadata_fidelity=fidelity, unsupported_metadata=layer2["unsupported_metadata"],
+            if fidelity == "verified" and not privileged:
+                fidelity = "verified-with-declared-limits"  # unprivileged can never be a full verification
+            evidence.update(metadata_acceptance=_metadata_acceptance(fidelity, privileged),
+                            metadata_fidelity=fidelity, unsupported_metadata=layer2["unsupported_metadata"],
                             metadata_verification={**evidence.data.get("metadata_verification", {}),
                                                    "layer2": layer2["datasets"]})
             if fidelity == "mismatch":

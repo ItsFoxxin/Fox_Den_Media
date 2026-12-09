@@ -220,6 +220,21 @@ prove fidelity, so the tool records and verifies metadata itself (`scripts/recov
   `not-recorded`. Any mismatch fails the restore (`restoration_verified: failed`, exit status 2), names only the
   differing fields (never ACL or xattr values) and preserves the evidence and the destination. `operational_acceptance`
   stays `not-granted`.
+* **Declared limits are labels, not waivers.** A declared limit (for example unprivileged ownership or
+  `trusted.*`/`security.*`) only lets the restore finish as limited; it never waives an integrity failure, a content,
+  mode, size, timestamp, user-xattr or structure mismatch, a missing entry, a capability the data needs, or any
+  required evidence. A limit that the recorded manifest did not declare is a mismatch. The evidence field
+  `metadata_acceptance` is `full-metadata-verification` only for a privileged restore with zero mismatches and no
+  limits; `limited-not-full-acceptance` for anything with declared limits (always for an unprivileged restore);
+  `failed` for a mismatch; `not-established` otherwise. A limited result is never `verified` and never operational
+  acceptance.
+* **Manifest size and practical limits.** The manifest cap stays 64 MiB (entry cap 2,000,000, deployment files 256).
+  Because `/2` carries per-entry metadata, a dataset with several hundred thousand entries approaches the cap. The
+  backup runs the built manifest through the same strict parser restore uses and refuses, before any snapshot exists,
+  a manifest that is over the cap or would not be accepted by restore. Required metadata is never truncated. The
+  refusal names the manifest size, the cap and the entry count per dataset; remedies are splitting the dataset,
+  excluding regenerable trees, or backing up fewer files per snapshot. A dry run does not build the manifest, so the
+  size is only known at `--execute`, which still writes nothing on refusal.
 * **Protected exclusions** are matched case- and Unicode-normalization-insensitively (`X.DB`, `BT_BACKUP/`).
 * **Not covered (UNVERIFIED until owner-run NAS tests):** UGOS/Samba/NFS share-level ACL layers and mappings, SELinux,
   file capabilities, `chattr` attributes, sparse files, and filesystems that lack ACL or xattr support (simulated only in
