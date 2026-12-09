@@ -311,6 +311,9 @@ def test_historical_archive_stays_readable_and_unchanged(tmp_path: Path) -> None
     assert report["result"] == "pass"
     assert report["backup_source"] == {"platform_version": "0.9.1", "source_commit": "unknown", "identity": None}
     assert report["backup_coverage"]["status"] == "not-recorded"
+    # L3: a pre-coverage archive needs no new manifest field and still never reports complete metadata fidelity.
+    assert report["metadata_fidelity"]["complete"] is False
+    assert report["metadata_fidelity"]["classes"]["xattr"]["disposition"] == "not-recorded"
     assert report["restore_utility_version"] == (REPO_ROOT / "VERSION").read_text(encoding="utf-8").strip()
     assert [path.read_bytes() for path in sorted(legacy.parent.iterdir())] == before
 
@@ -1509,6 +1512,7 @@ def test_historical_pre_b02_archive_is_still_not_recorded(tmp_path: Path, capsys
     assert "coverage NOT recorded" in out
     report = restore_rehearsal(legacy, tmp_path / "restored", execute=True)
     assert report["backup_coverage"]["status"] == "not-recorded"
+    assert report["metadata_fidelity"]["complete"] is False and report["metadata_fidelity"]["content_verified"] is True
     with pytest.raises(ConfigError, match="did not record browser"):
         prepare_rehearsal(legacy, tmp_path / "rehearsal", {}, tmp_path / "r.env", execute=False,
                           require_browser=True)
@@ -2126,3 +2130,109 @@ def test_verify_and_restore_refuse_hard_link_members_without_writing(tmp_path: P
         restore_rehearsal(archive, destination, execute=True)
     assert not destination.exists() or not any(destination.iterdir())
     assert archive.exists()  # the failed archive is preserved as evidence, never deleted or repaired
+
+
+# ---- Issue #119 (WP-B04-4 L3): legacy restore reports metadata fidelity, never inferred from content ----
+
+NOT_RECORDED = {"acl", "xattr", "file-capabilities", "subdirectories-and-empty-directories", "hard-link-identity",
+                "atime-ctime", "special-files"}
+
+
+def fidelity_archive(tmp_path: Path) -> tuple[Path, dict[str, str]]:
+    values = complete_values(tmp_path)
+    base = Path(values["GLUETUN_CONFIG_PATH"])
+    (base / "nested").mkdir()
+    (base / "nested" / "empty-dir").mkdir()
+    (base / "nested" / "kept.bin").write_bytes(b"synthetic-nested")
+    archive = create_backup(values, tmp_path / "backups", mode="full-managed", execute=True, writers_stopped=True)
+    assert archive is not None
+    return archive, values
+
+
+def test_restore_report_separates_content_from_metadata_fidelity(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    archive, _ = fidelity_archive(tmp_path)
+    report = restore_rehearsal(archive, tmp_path / "restore", execute=True)
+    assert report and report["result"] == "pass"
+    fidelity = report["metadata_fidelity"]
+    classes = fidelity["classes"]
+    assert fidelity["content_verified"] is True and fidelity["complete"] is False
+    assert classes["content"]["disposition"] == "verified"
+    assert classes["file-mode"]["disposition"] == "verified" and classes["file-mtime"]["disposition"] == "verified"
+    assert classes["file-mode"]["checked"] > 0
+    assert classes["file-ownership"]["disposition"] == "recorded-not-applied"
+    assert classes["directory-metadata"]["disposition"] == "recorded-not-applied"
+    assert all(classes[name]["disposition"] == "not-recorded" for name in NOT_RECORDED)
+    assert "does not establish metadata fidelity" in fidelity["statement"]
+    assert "NOT recorded or verified" in capsys.readouterr().out
+    # The empty directory was never recorded and is therefore not restored: reported, not silently claimed.
+    assert not (tmp_path / "restore" / "gluetun-config" / "nested" / "empty-dir").exists()
+
+
+def test_report_never_claims_complete_fidelity_even_with_perfect_content(tmp_path: Path) -> None:
+    archive, _ = fidelity_archive(tmp_path)
+    report = restore_rehearsal(archive, tmp_path / "restore", execute=True)
+    assert report is not None
+    classes = report["metadata_fidelity"]["classes"]
+    assert report["metadata_fidelity"]["complete"] is False
+    assert not any(c["disposition"] == "verified" for n, c in classes.items() if n in NOT_RECORDED)
+
+
+def test_mode_drift_after_restore_is_reported_as_mismatch_not_verified(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """SIMULATED: the filesystem silently ignores chmod for one restored file."""
+    import migration
+    archive, _ = fidelity_archive(tmp_path)
+    real_chmod = os.chmod
+
+    def drifting_chmod(path, mode, *a, **k):
+        real_chmod(path, 0o600 if str(path).endswith("kept.bin") else mode, *a, **k)
+
+    monkeypatch.setattr(migration.os, "chmod", drifting_chmod)
+    report = restore_rehearsal(archive, tmp_path / "restore", execute=True)
+    assert report is not None and report["result"] == "pass"  # content is intact
+    mode = report["metadata_fidelity"]["classes"]["file-mode"]
+    assert mode["disposition"] == "mismatch" and mode["mismatches"] >= 1
+    assert report["metadata_fidelity"]["content_verified"] is True
+
+
+def test_content_failure_keeps_the_fidelity_block_in_the_preserved_report(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import migration
+    archive, _ = fidelity_archive(tmp_path)
+    real_sha = migration._sha256
+    monkeypatch.setattr(migration, "_sha256",
+                        lambda p: "0" * 64 if str(p).endswith("kept.bin") else real_sha(p))
+    evidence = tmp_path / "failed-report.json"
+    with pytest.raises(ConfigError, match="Restore verification failed"):
+        restore_rehearsal(archive, tmp_path / "restore", execute=True, report_path=evidence)
+    saved = json.loads(evidence.read_text(encoding="utf-8"))
+    assert saved["result"] == "fail" and saved["metadata_fidelity"]["content_verified"] is False
+    assert saved["metadata_fidelity"]["classes"]["content"]["disposition"] == "mismatch"
+    assert saved["metadata_fidelity"]["complete"] is False
+
+
+@pytest.mark.skipif(not all(__import__("shutil").which(t) for t in ("setfacl", "setfattr")),
+                    reason="SKIPPED: setfacl/setfattr unavailable; ACL/xattr source not exercised")
+def test_real_acl_and_xattr_on_the_source_are_reported_not_recorded(tmp_path: Path) -> None:
+    values = complete_values(tmp_path)
+    target = Path(values["GLUETUN_CONFIG_PATH"]) / "state.bin"
+    probe = subprocess.run(["setfattr", "-n", "user.fixture", "-v", "1", str(target)], capture_output=True)
+    if probe.returncode != 0:
+        pytest.skip("SKIPPED: filesystem does not support user xattrs")
+    subprocess.run(["setfacl", "-m", "u:65534:r", str(target)], capture_output=True)
+    archive = create_backup(values, tmp_path / "backups", mode="full-managed", execute=True, writers_stopped=True)
+    report = restore_rehearsal(archive, tmp_path / "restore", execute=True)
+    assert report is not None
+    restored = tmp_path / "restore" / "gluetun-config" / "state.bin"
+    assert subprocess.run(["getfattr", "-n", "user.fixture", str(restored)], capture_output=True).returncode != 0
+    classes = report["metadata_fidelity"]["classes"]
+    assert classes["xattr"]["disposition"] == "not-recorded" and classes["acl"]["disposition"] == "not-recorded"
+
+
+@needs_root
+def test_privileged_ownership_is_verified_against_the_restored_files(tmp_path: Path) -> None:
+    """PRIVILEGED: real chown to a non-root owner, then the report re-reads uid/gid (root only)."""
+    tmp_path.chmod(0o755)
+    archive, _ = special_bit_archive(tmp_path, owner=(65534, 65533))
+    report = restore_rehearsal(archive, tmp_path / "restore", execute=True, apply_ownership=True)
+    assert report is not None
+    ownership = report["metadata_fidelity"]["classes"]["file-ownership"]
+    assert ownership["disposition"] == "verified" and ownership["checked"] > 0 and ownership["mismatches"] == 0

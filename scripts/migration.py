@@ -1073,6 +1073,56 @@ def _require_special_bits(path: Path, recorded: int, apply_ownership: bool) -> N
                           f"(recorded {recorded & 0o7777:04o}, restored {actual:04o}) on a restored path.")
 
 
+METADATA_NOT_RECORDED = ("acl", "xattr", "file-capabilities", "subdirectories-and-empty-directories",
+                         "hard-link-identity", "atime-ctime", "special-files")
+
+
+def _metadata_fidelity(manifest: dict[str, Any], destination: Path, apply_ownership: bool,
+                       content_failures: list[str]) -> dict[str, Any]:
+    """Report which metadata classes were verified for a legacy restore. Content (size/SHA-256) verification is
+    kept separate: it never implies metadata fidelity, and classes the legacy format does not record stay
+    ``not-recorded`` (never inferred). Dispositions: verified, mismatch, recorded-not-applied, not-recorded."""
+    counts = {"mode": [0, 0], "mtime": [0, 0], "ownership": [0, 0]}  # [checked, mismatches]
+    recorded_ownership = False
+    for item in manifest["files"]:
+        target = destination / item["role"] / item["path"]
+        try:
+            details = target.lstat()
+        except OSError:
+            counts["mode"][1] += 1
+            counts["mtime"][1] += 1
+            continue
+        counts["mode"][0] += 1
+        counts["mode"][1] += stat.S_IMODE(details.st_mode) != int(item["mode"])
+        counts["mtime"][0] += 1
+        counts["mtime"][1] += details.st_mtime_ns != int(item["mtime_ns"])
+        if item.get("uid") is not None and item.get("gid") is not None:
+            recorded_ownership = True
+            if apply_ownership:
+                counts["ownership"][0] += 1
+                counts["ownership"][1] += (details.st_uid, details.st_gid) != (int(item["uid"]), int(item["gid"]))
+
+    def entry(name: str, applied: bool = True) -> dict[str, Any]:
+        checked, mismatches = counts[name]
+        if not applied:
+            return {"disposition": "recorded-not-applied" if recorded_ownership else "not-recorded",
+                    "checked": 0, "mismatches": 0}
+        return {"disposition": "mismatch" if mismatches else "verified", "checked": checked, "mismatches": mismatches}
+
+    classes = {"content": {"disposition": "mismatch" if content_failures else "verified",
+                           "checked": len(manifest["files"]), "mismatches": len(content_failures)},
+               "file-mode": entry("mode"), "file-mtime": entry("mtime"),
+               "file-ownership": entry("ownership", applied=apply_ownership),
+               "directory-metadata": {"disposition": "recorded-not-applied", "checked": 0, "mismatches": 0,
+                                      "note": "only the role root directories' mode and ownership are recorded"}}
+    classes.update({name: {"disposition": "not-recorded", "checked": 0, "mismatches": 0}
+                    for name in METADATA_NOT_RECORDED})
+    return {"schema": 1, "content_verified": not content_failures, "complete": False, "classes": classes,
+            "statement": "Content (size and SHA-256) verification does not establish metadata fidelity. The legacy "
+                         "archive does not record ACLs, extended attributes, file capabilities, empty or nested "
+                         "directory metadata, hard-link identity or special files; those are NOT verified."}
+
+
 def _restore(archive: Path, destination: Path, *, apply_ownership: bool = False) -> dict[str, Any]:
     if apply_ownership and (not hasattr(os, "geteuid") or os.geteuid() != 0):
         raise ConfigError("Applying recorded numeric ownership requires root on a POSIX rehearsal host.")
@@ -1110,6 +1160,7 @@ def _restore(archive: Path, destination: Path, *, apply_ownership: bool = False)
             "files_verified": len(manifest["files"]) - len(failures), "failures": failures,
             "result": "pass" if not failures else "fail",
             "ownership_applied": apply_ownership,
+            "metadata_fidelity": _metadata_fidelity(manifest, destination, apply_ownership, failures),
             "backup_coverage": archive_coverage(manifest),
             "backup_source": {"platform_version": manifest.get("platform_version", UNKNOWN),
                               "source_commit": manifest.get("source_commit", UNKNOWN),
@@ -1135,6 +1186,8 @@ def restore_rehearsal(archive: Path, destination: Path, *, execute: bool,
     if report["result"] != "pass":
         raise ConfigError("Restore verification failed.")
     print("Restore rehearsal completed and verified. This does not authorize a production cutover.")
+    print("  verified: file content, and the recorded mode and mtime (metadata_fidelity in the report); "
+          "ACLs, extended attributes, directory metadata and hard-link identity are NOT recorded or verified.")
     return report
 
 

@@ -127,6 +127,15 @@ refuses (before writing any archive, checksum or manifest) when a source file ha
 `verify`/`restore` refuse any archive containing a hard-link member without writing to the destination. Resolve links explicitly
 (replace each extra link with an independent copy after review) and repeat the backup.
 
+**Metadata fidelity reporting (legacy archives).** A passing legacy restore (`result: pass`) means only that file size and SHA-256
+match the manifest. The restore report now carries an additive `metadata_fidelity` block (archive format, commands and
+historical archives are unchanged and need no new field). `content_verified` is separate from metadata, and `complete` is always
+`false` for legacy archives. Each class has a disposition: `verified` (re-read after restore: content, file mode, file mtime, and
+file uid/gid when `--apply-ownership` was used), `mismatch`, `recorded-not-applied` (ownership without `--apply-ownership`; role-root
+directory metadata), or `not-recorded` (ACLs, extended attributes, file capabilities, nested and empty directories, hard-link
+identity, atime/ctime, special files). `not-recorded` is never upgraded to verified from successful content restoration. A content
+failure keeps the block in the preserved report. Full metadata fidelity is the separate B-04 recovery-metadata work.
+
 **Known limitation.**
 
 Coverage is validated, then the files are read moments later. A path swapped in between (a
