@@ -538,12 +538,35 @@ class ModelReport:
 
     @property
     def ok(self) -> bool:
+        """No violations found. Use ``verified`` to decide whether isolation evidence is complete."""
         return not self.violations
 
+    @property
+    def declaration(self) -> str:
+        return self.summary.get("production_declaration", MISSING)
+
+    @property
+    def verified(self) -> bool:
+        return self.ok and self.declaration == DECLARED
+
+    @property
+    def exit_status(self) -> int:
+        """0 verified, 1 violations found, 3 no violations but required evidence incomplete."""
+        return 1 if not self.ok else (0 if self.verified else 3)
+
+    def diagnostics(self) -> list[dict[str, str]]:
+        if self.declaration == DECLARED:
+            return []
+        return [{"code": f"production-declaration-{self.declaration}",
+                 "detail": "Production path declarations are required to verify isolation; "
+                           "supply a non-empty 'paths' mapping via --production-json."}]
+
     def as_dict(self) -> dict[str, Any]:
-        return {"schema": SCHEMA, "result": "pass" if self.ok else "fail",
-                "production_declaration": self.summary.get("production_declaration", MISSING),
-                "production_input_supplied": self.summary.get("production_declaration") == DECLARED,
+        result = "fail" if not self.ok else ("pass" if self.verified else "incomplete")
+        return {"schema": SCHEMA, "result": result, "exit_status": self.exit_status,
+                "production_declaration": self.declaration,
+                "production_input_supplied": self.declaration == DECLARED,
+                "diagnostics": self.diagnostics(),
                 "violations": [v.as_dict() for v in self.violations], "summary": self.summary}
 
 
@@ -912,9 +935,15 @@ def build_evidence(env: RehearsalEnv, overlap: OverlapResult, credentials: Crede
 
 # --------------------------------------------------------------------------- CLI
 
-def _load_json(path: str) -> Any:
-    data = sys.stdin.read() if path == "-" else Path(path).read_text(encoding="utf-8")
-    return json.loads(data)
+def _load_json(path: str, label: str) -> Any:
+    """Load JSON input; errors never echo file paths or content."""
+    try:
+        data = sys.stdin.read() if path == "-" else Path(path).read_text(encoding="utf-8")
+        return json.loads(data)
+    except (OSError, UnicodeDecodeError):
+        raise IsolationError(f"Cannot read the {label} input.") from None
+    except ValueError:
+        raise IsolationError(f"The {label} input is not valid JSON.") from None
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -927,20 +956,33 @@ def main(argv: Sequence[str] | None = None) -> int:
     verify.add_argument("--production-json", help="JSON: {paths:{}, ports:[], project_names:[]}")
     args = parser.parse_args(argv)
     try:
-        model = _load_json(args.model)
-        prod = _load_json(args.production_json) if args.production_json else {}
+        model = _load_json(args.model, "model")
+        prod = _load_json(args.production_json, "production declaration") if args.production_json else {}
         if not isinstance(model, dict) or not isinstance(prod, dict):
             raise IsolationError("Inputs must be JSON objects.")
+        unknown = set(prod) - {"paths", "ports", "project_names"}
+        if unknown:
+            raise IsolationError("Unknown production declaration key(s): " + ", ".join(sorted(map(str, unknown))))
+        ports = prod.get("ports", sorted(DEFAULT_PRODUCTION_PORTS))
+        names = prod.get("project_names", [])
+        if (not isinstance(ports, list) or not ports or not all(isinstance(p, int) and not isinstance(p, bool) for p in ports)
+                or not isinstance(names, list) or not all(isinstance(n, str) for n in names)):
+            raise IsolationError("'ports' must be a non-empty list of integers and 'project_names' a list of strings.")
         report = verify_compose_model(
             model, expected_project=args.project_name, rehearsal_root=args.rehearsal_root,
-            production_paths=prod.get("paths"),
-            production_port_set=prod.get("ports") or DEFAULT_PRODUCTION_PORTS,
-            production_project_names=prod.get("project_names") or ())
-    except (IsolationError, OSError, ValueError) as exc:
-        print(json.dumps({"schema": SCHEMA, "result": "error", "error": str(exc)}), file=sys.stderr)
-        return 2
+            production_paths=prod.get("paths"), production_port_set=ports, production_project_names=names)
+    except (IsolationError, ValueError) as exc:
+        return _cli_error(str(exc))
     print(json.dumps(report.as_dict(), indent=2, sort_keys=True))
-    return 0 if report.ok else 1
+    if report.diagnostics():
+        print("rehearsal-isolation: " + report.diagnostics()[0]["detail"], file=sys.stderr)
+    return report.exit_status
+
+
+def _cli_error(message: str) -> int:
+    print(json.dumps({"schema": SCHEMA, "result": "error", "exit_status": 2, "error": message}, sort_keys=True))
+    print("rehearsal-isolation: " + message, file=sys.stderr)
+    return 2
 
 
 if __name__ == "__main__":

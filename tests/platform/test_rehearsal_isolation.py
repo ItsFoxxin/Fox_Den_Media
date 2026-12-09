@@ -435,6 +435,9 @@ def test_model_cli_exit_codes(tmp_path):
     model_path.write_text(json.dumps(good_model(dest)))
     cmd = [sys.executable, "-I", str(ROOT / "scripts" / "rehearsal_isolation.py"), "verify-model",
            "--model", str(model_path), "--project-name", "foxden-rehearsal-ab12cd34", "--rehearsal-root", str(dest)]
+    prod_path = tmp_path / "prod.json"
+    prod_path.write_text(json.dumps({"paths": {"p": str(tmp_path / "prod")}}))
+    cmd += ["--production-json", str(prod_path)]
     ok = subprocess.run(cmd, capture_output=True, text=True)
     assert ok.returncode == 0 and json.loads(ok.stdout)["result"] == "pass"
     bad = copy.deepcopy(good_model(dest))
@@ -618,3 +621,78 @@ def test_cli_reports_declaration_state(tmp_path):
         out = json.loads(subprocess.run(cmd, capture_output=True, text=True).stdout)
         states[label] = out["production_declaration"]
     assert states == {"missing": "missing", "empty": "empty", "declared": "declared"}
+
+
+# --- verify-model CLI: required declarations, exit status consistency ----------------------------
+def run_cli(tmp_path, model, production=None, *, raw_production=None, extra=()):
+    dest = tmp_path / "reh"
+    mp = tmp_path / "model.json"
+    mp.write_text(json.dumps(model) if not isinstance(model, str) else model)
+    cmd = [sys.executable, "-I", str(ROOT / "scripts" / "rehearsal_isolation.py"), "verify-model", "--model", str(mp),
+           "--project-name", "foxden-rehearsal-ab12cd34", "--rehearsal-root", str(dest), *extra]
+    if production is not None or raw_production is not None:
+        pp = tmp_path / "prod.json"
+        pp.write_text(raw_production if raw_production is not None else json.dumps(production))
+        cmd += ["--production-json", str(pp)]
+    proc = subprocess.run(cmd, capture_output=True, text=True)
+    return proc, json.loads(proc.stdout)
+
+
+def test_cli_missing_declaration_is_explicit_and_not_success(tmp_path):
+    proc, out = run_cli(tmp_path, good_model(tmp_path / "reh"))
+    assert proc.returncode == 3 == out["exit_status"] and out["result"] == "incomplete"
+    assert out["diagnostics"][0]["code"] == "production-declaration-missing" and out["violations"] == []
+    assert "production-declaration-missing" not in proc.stderr and "--production-json" in proc.stderr
+
+
+@pytest.mark.parametrize("payload,state", [({}, "missing"), ({"paths": {}}, "empty"), ({"paths": None}, "missing"),
+                                           ({"ports": [8080]}, "missing"), ({"paths": {}, "ports": [8080]}, "empty")])
+def test_cli_absent_or_empty_declaration_exit_3(tmp_path, payload, state):
+    proc, out = run_cli(tmp_path, good_model(tmp_path / "reh"), payload)
+    assert proc.returncode == 3 == out["exit_status"] and out["result"] == "incomplete"
+    assert out["production_declaration"] == state and out["diagnostics"][0]["code"] == f"production-declaration-{state}"
+
+
+def test_cli_valid_declaration_passes_with_matching_status(tmp_path):
+    decl = {"paths": {"p": str(tmp_path / "prod")}, "ports": [8080, 8081], "project_names": ["foxden-media"]}
+    proc, out = run_cli(tmp_path, good_model(tmp_path / "reh"), decl)
+    assert proc.returncode == 0 == out["exit_status"] and out["result"] == "pass"
+    assert out["production_declaration"] == "declared" and out["diagnostics"] == [] and proc.stderr == ""
+
+
+@pytest.mark.parametrize("raw", ["not json", "[]", '{"paths": []}', '{"paths": "/x"}', '{"paths": {"p": ""}}',
+                                 '{"paths": {"p": "relative"}}', '{"paths": {"p": "/x"}, "ports": []}',
+                                 '{"paths": {"p": "/x"}, "ports": ["80"]}', '{"paths": {"p": "/x"}, "ports": [true]}',
+                                 '{"paths": {"p": "/x"}, "project_names": "foxden-media"}', '{"paths": {"p": "/x"}, "bogus": 1}'])
+def test_cli_invalid_declaration_exit_2_without_echoing_input(tmp_path, raw):
+    proc, out = run_cli(tmp_path, good_model(tmp_path / "reh"), raw_production=raw)
+    assert proc.returncode == 2 == out["exit_status"] and out["result"] == "error"
+    assert str(tmp_path) not in proc.stdout + proc.stderr and "relative" not in proc.stdout.replace("relative to", "")
+
+
+def test_cli_unreadable_inputs_exit_2_without_paths(tmp_path):
+    proc, out = run_cli(tmp_path, "{broken")
+    assert proc.returncode == 2 and str(tmp_path) not in proc.stdout + proc.stderr
+    cmd = [sys.executable, "-I", str(ROOT / "scripts" / "rehearsal_isolation.py"), "verify-model", "--model", str(tmp_path / "nope.json"),
+           "--project-name", "foxden-rehearsal-ab12cd34", "--rehearsal-root", str(tmp_path / "reh")]
+    gone = subprocess.run(cmd, capture_output=True, text=True)
+    assert gone.returncode == 2 and "nope.json" not in gone.stdout + gone.stderr
+
+
+def test_cli_violations_exit_1_even_when_declared_or_undeclared(tmp_path):
+    bad = mutate(tmp_path / "reh", lambda m: m["services"]["portal"].update(network_mode="container:other"))
+    for decl in (None, {"paths": {"p": str(tmp_path / "prod")}}):
+        proc, out = run_cli(tmp_path, bad, decl)
+        assert proc.returncode == 1 == out["exit_status"] and out["result"] == "fail"
+        assert out["violations"][0]["code"] == "network_mode-foreign-namespace"
+    vol = mutate(tmp_path / "reh", lambda m: m["volumes"].update(v={"name": "foxden-rehearsal-ab12cd34_v", "driver_opts": {"o": "bind"}}))
+    assert run_cli(tmp_path, vol, {"paths": {"p": str(tmp_path / "prod")}})[0].returncode == 1
+    wg = mutate(tmp_path / "reh", lambda m: m["services"]["portal"].update(environment=["WIREGUARD_ADDRESSES=10.0.0.2/32"]))
+    assert run_cli(tmp_path, wg, {"paths": {"p": str(tmp_path / "prod")}})[0].returncode == 1
+
+
+def test_model_report_status_matches_result():
+    dest = Path("/tmp/reh-x")
+    for prod, status, result in ((None, 3, "incomplete"), ({}, 3, "incomplete"), ({"p": "/tmp/p"}, 0, "pass")):
+        rep = ri.verify_compose_model(good_model(dest), expected_project="foxden-rehearsal-ab12cd34", rehearsal_root=dest, production_paths=prod)
+        assert (rep.exit_status, rep.as_dict()["result"], rep.as_dict()["exit_status"]) == (status, result, status)
