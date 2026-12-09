@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.10.2 - 2026-12-08
+
+### Fixed
+
+- Fixes #118: A legacy backup of a source containing hard-linked files failed only after the archive, checksum and manifest had been written (the late verification rejected the tar link member with a generic error), leaving an apparently complete but unverified archive set, and the archive format records no link relationships that a restore could reproduce. Backup now refuses before anything is written when any file has more than one hard link (including links whose other name is outside the backup set), naming the affected groups; verification and restore refuse any hard-link member with a specific error and never write to the destination. Independent files with identical content are unaffected. No hard-link metadata is invented and the archive format is unchanged.
+
+### Validation and rollback
+
+- Regression tests use real filesystem hard links (`os.link`, no privilege required) and synthetic archives, including forged archives containing link members, ordinary identical-content files and the historical schema tests. The PRIVILEGED (root) ownership test from 0.10.1 is unchanged and still passes; no simulated test is presented as privileged. No NAS, real backup or restore is involved.
+- Roll back through a separately reviewed source revision; no runtime image, NAS state or production service changes.
+
 ## 0.10.1 - 2026-12-08
 
 ### Fixed
