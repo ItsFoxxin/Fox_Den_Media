@@ -177,8 +177,10 @@ class OverlapResult:
 
 
 def _fold_parts(path: str | os.PathLike[str]) -> tuple[str, ...]:
+    if not isinstance(path, (str, os.PathLike)):
+        raise IsolationError("Path values must be strings.")
     text = os.fspath(path)
-    if not text or "\x00" in text or not os.path.isabs(text):
+    if not isinstance(text, str) or not text or "\x00" in text or not os.path.isabs(text):
         raise IsolationError("Paths used for isolation checks must be absolute and non-empty.")
     resolved = os.path.realpath(text)  # follows symlinks for existing components
     folded = unicodedata.normalize("NFC", resolved).casefold()
@@ -965,9 +967,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             raise IsolationError("Unknown production declaration key(s): " + ", ".join(sorted(map(str, unknown))))
         ports = prod.get("ports", sorted(DEFAULT_PRODUCTION_PORTS))
         names = prod.get("project_names", [])
-        if (not isinstance(ports, list) or not ports or not all(isinstance(p, int) and not isinstance(p, bool) for p in ports)
+        if (not isinstance(ports, list) or not ports or not all(isinstance(p, int) and not isinstance(p, bool) and 1 <= p <= 65535 for p in ports)
                 or not isinstance(names, list) or not all(isinstance(n, str) for n in names)):
-            raise IsolationError("'ports' must be a non-empty list of integers and 'project_names' a list of strings.")
+            raise IsolationError("'ports' must be a non-empty list of integers from 1 to 65535 and 'project_names' a list of strings.")
         report = verify_compose_model(
             model, expected_project=args.project_name, rehearsal_root=args.rehearsal_root,
             production_paths=prod.get("paths"), production_port_set=ports, production_project_names=names)

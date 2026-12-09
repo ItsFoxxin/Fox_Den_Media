@@ -662,6 +662,10 @@ def test_cli_valid_declaration_passes_with_matching_status(tmp_path):
 
 @pytest.mark.parametrize("raw", ["not json", "[]", '{"paths": []}', '{"paths": "/x"}', '{"paths": {"p": ""}}',
                                  '{"paths": {"p": "relative"}}', '{"paths": {"p": "/x"}, "ports": []}',
+                                 '{"paths": {"p": 5}}', '{"paths": {"p": null}}', '{"paths": {"p": ["/x"]}}',
+                                 '{"paths": {"p": {"a": "/x"}}}', '{"paths": {"p": true}}', '{"paths": {"p": "/x"}, "ports": [0]}',
+                                 '{"paths": {"p": "/x"}, "ports": [65536]}', '{"paths": {"p": "/x"}, "ports": [-1]}',
+                                 '{"paths": {"p": "/x"}, "project_names": [1]}',
                                  '{"paths": {"p": "/x"}, "ports": ["80"]}', '{"paths": {"p": "/x"}, "ports": [true]}',
                                  '{"paths": {"p": "/x"}, "project_names": "foxden-media"}', '{"paths": {"p": "/x"}, "bogus": 1}'])
 def test_cli_invalid_declaration_exit_2_without_echoing_input(tmp_path, raw):
@@ -696,3 +700,19 @@ def test_model_report_status_matches_result():
     for prod, status, result in ((None, 3, "incomplete"), ({}, 3, "incomplete"), ({"p": "/tmp/p"}, 0, "pass")):
         rep = ri.verify_compose_model(good_model(dest), expected_project="foxden-rehearsal-ab12cd34", rehearsal_root=dest, production_paths=prod)
         assert (rep.exit_status, rep.as_dict()["result"], rep.as_dict()["exit_status"]) == (status, result, status)
+
+
+def test_library_rejects_non_string_paths_with_isolation_error(tmp_path):
+    for bad in (5, None, ["/x"], b"/x", {"a": 1}):
+        with pytest.raises(IsolationError):
+            ri.compute_overlaps({"d": tmp_path}, {"p": bad})
+        with pytest.raises(IsolationError):
+            ri.verify_compose_model(good_model(tmp_path), expected_project="foxden-rehearsal-ab12cd34",
+                                    rehearsal_root=tmp_path, production_paths={"p": bad})
+
+
+def test_cli_invalid_path_value_has_no_traceback_and_no_echo(tmp_path):
+    proc, out = run_cli(tmp_path, good_model(tmp_path / "reh"), raw_production='{"paths": {"p": 123456789}}')
+    assert proc.returncode == 2 == out["exit_status"] and "Traceback" not in proc.stderr and "123456789" not in proc.stdout + proc.stderr
+    proc, out = run_cli(tmp_path, good_model(tmp_path / "reh"), {"paths": {"p": str(tmp_path / "p")}, "ports": [8080, 65535, 1]})
+    assert proc.returncode == 0  # boundary ports are valid
