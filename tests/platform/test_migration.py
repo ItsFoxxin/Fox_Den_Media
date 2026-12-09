@@ -2029,3 +2029,100 @@ def test_apply_ownership_still_refused_for_non_root(tmp_path: Path, monkeypatch:
     monkeypatch.setattr(migration.os, "geteuid", lambda: 1000)
     with pytest.raises(ConfigError, match="requires root"):
         restore_rehearsal(archive, tmp_path / "restore", execute=True, apply_ownership=True)
+
+
+# ---- Issue #118 (WP-B04-4 L2): legacy hard-link relationships are refused, never silently broken ----
+# Real-filesystem tests: os.link on the pytest tmp filesystem (no privilege needed). Archives are synthetic.
+
+
+def hardlink_values(tmp_path: Path) -> tuple[dict[str, str], Path]:
+    values = complete_values(tmp_path)
+    base = Path(values["GLUETUN_CONFIG_PATH"])
+    (base / "original.bin").write_bytes(b"shared-inode-content")
+    return values, base
+
+
+def test_backup_refuses_hard_linked_source_before_writing_anything(tmp_path: Path) -> None:
+    values, base = hardlink_values(tmp_path)
+    os.link(base / "original.bin", base / "alias.bin")
+    destination = tmp_path / "backups"
+    with pytest.raises(ConfigError, match="hard-linked file group") as caught:
+        create_backup(values, destination, mode="full-managed", execute=True, writers_stopped=True)
+    assert "gluetun-config/alias.bin" in str(caught.value) and "gluetun-config/original.bin" in str(caught.value)
+    assert not destination.exists()  # no archive, checksum or manifest was left behind
+    assert (base / "alias.bin").stat().st_ino == (base / "original.bin").stat().st_ino  # source untouched
+
+
+def test_backup_refuses_hard_links_across_roles(tmp_path: Path) -> None:
+    values, base = hardlink_values(tmp_path)
+    os.link(base / "original.bin", Path(values["PORTAL_CONFIG_PATH"]) / "cross-role.bin")
+    with pytest.raises(ConfigError, match="hard-linked file group"):
+        create_backup(values, tmp_path / "backups", mode="full-managed", execute=True, writers_stopped=True)
+    assert not (tmp_path / "backups").exists()
+
+
+def test_backup_refuses_a_link_whose_other_name_is_outside_the_backup_set(tmp_path: Path) -> None:
+    values, base = hardlink_values(tmp_path)
+    os.link(base / "original.bin", tmp_path / "outside-the-backup.bin")
+    with pytest.raises(ConfigError, match="hard-linked file group"):
+        create_backup(values, tmp_path / "backups", mode="full-managed", execute=True, writers_stopped=True)
+
+
+def test_dry_run_is_unchanged_for_hard_linked_source(tmp_path: Path) -> None:
+    values, base = hardlink_values(tmp_path)
+    os.link(base / "original.bin", base / "alias.bin")
+    assert create_backup(values, tmp_path / "backups", mode="full-managed", execute=False, writers_stopped=False) is None
+
+
+def test_independent_files_with_identical_content_still_round_trip_as_independent_files(tmp_path: Path) -> None:
+    values, base = hardlink_values(tmp_path)
+    (base / "twin.bin").write_bytes(b"shared-inode-content")  # same bytes, different inode: not a hard link
+    archive = create_backup(values, tmp_path / "backups", mode="full-managed", execute=True, writers_stopped=True)
+    assert archive is not None
+    report = restore_rehearsal(archive, tmp_path / "restore", execute=True)
+    assert report and report["result"] == "pass"
+    one, two = (tmp_path / "restore" / "gluetun-config" / n for n in ("original.bin", "twin.bin"))
+    assert one.read_bytes() == two.read_bytes() and one.stat().st_ino != two.stat().st_ino
+    assert one.stat().st_nlink == 1 and two.stat().st_nlink == 1
+
+
+def forge_hardlink_archive(archive: Path, victim: str, target: str | None, tmp_path: Path) -> None:
+    """Rewrite *archive* so *victim* (or an extra member when target is None and victim is new) is a hard-link
+    member, then refresh the checksum. The embedded and external manifests are untouched (a crafted or damaged
+    archive that content matching alone would not catch)."""
+    rewritten = tmp_path / "forged.tar.gz"
+    with tarfile.open(archive, "r:gz") as source, tarfile.open(rewritten, "w:gz", format=tarfile.PAX_FORMAT) as out:
+        for member in source.getmembers():
+            if member.name == victim and target is not None:
+                link = tarfile.TarInfo(victim)
+                link.type, link.linkname, link.mode = tarfile.LNKTYPE, target, member.mode
+                out.addfile(link)
+            else:
+                out.addfile(member, source.extractfile(member) if member.isfile() else None)
+        if target is None:
+            extra = tarfile.TarInfo(victim)
+            extra.type, extra.linkname = tarfile.LNKTYPE, "gluetun-config/state.bin"
+            out.addfile(extra)
+    rewritten.replace(archive)
+    archive.with_suffix(archive.suffix + ".sha256").write_text(f"{_hash(archive)}  {archive.name}\n", encoding="ascii")
+
+
+def _hash(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+@pytest.mark.parametrize("victim,target", [("gluetun-config/twin.bin", "gluetun-config/original.bin"),
+                                           ("gluetun-config/extra-link.bin", None)])
+def test_verify_and_restore_refuse_hard_link_members_without_writing(tmp_path: Path, victim: str, target: str | None) -> None:
+    values, base = hardlink_values(tmp_path)
+    (base / "twin.bin").write_bytes(b"shared-inode-content")
+    archive = create_backup(values, tmp_path / "backups", mode="full-managed", execute=True, writers_stopped=True)
+    assert archive is not None
+    forge_hardlink_archive(archive, victim, target, tmp_path)
+    with pytest.raises(ConfigError, match="hard-link member"):
+        verify_backup(archive)
+    destination = tmp_path / "restore"
+    with pytest.raises(ConfigError, match="hard-link member"):
+        restore_rehearsal(archive, destination, execute=True)
+    assert not destination.exists() or not any(destination.iterdir())
+    assert archive.exists()  # the failed archive is preserved as evidence, never deleted or repaired

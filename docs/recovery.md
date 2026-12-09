@@ -122,6 +122,11 @@ still verify and restore unchanged, but verify and the restore report state
 also never re-checks a recorded decision against a live deployment. Archives that did not record browser coverage
 cannot satisfy `prepare-rehearsal --require-browser`. This does not cover metadata fidelity (B-04), rehearsal isolation (B-05), or NAS permissions/contents.
 
+**Hard links.** The legacy archive format records no hard-link relationships, so it cannot restore them. `backup --execute`
+refuses (before writing any archive, checksum or manifest) when a source file has more than one hard link, and
+`verify`/`restore` refuse any archive containing a hard-link member without writing to the destination. Resolve links explicitly
+(replace each extra link with an independent copy after review) and repeat the backup.
+
 **Known limitation.**
 
 Coverage is validated, then the files are read moments later. A path swapped in between (a
