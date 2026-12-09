@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.11.0 - 2026-12-09
+
+### Added
+
+- Native Restic recovery (#113, B-04) now records and verifies file metadata. New backups write manifest `foxden-restic-manifest/2` with a canonical per-dataset metadata record (type, mode, uid/gid, exact nanosecond mtime, hard-link groups, directories including empty ones, POSIX ACLs and user/trusted/security extended attributes); the snapshot headers and the restored tree are compared against it and every difference is a named-field mismatch that fails the restore. Historical `/1` manifests still restore unchanged and report `metadata_fidelity: not-recorded`.
+- Restore takes an explicit privilege contract: `--privileged-restore` (root, root-owned `0700` destination, root-trusted Restic binary and code checked before execution) or `--accept-unprivileged-restore` (no ownership applied; result is limited and never full acceptance). The destination capability probe runs before Restic writes, and names that collide under casefold/Unicode normalization are refused.
+- Restore evidence records `metadata_fidelity` and `metadata_acceptance`. Declared limits are labels, not waivers: they cannot conceal integrity failures, real mismatches, missing required capabilities or required evidence, and a limited result is never `verified` or operational acceptance.
+
+### Changed
+
+- The 64 MiB manifest cap is unchanged but is now enforced before any snapshot exists: backup runs the built manifest through the restore parser and refuses an oversize or unrestorable manifest with size, cap and per-dataset entry diagnostics; nothing is truncated.
+- Protected-name exclusion matching is case- and Unicode-normalization-insensitive. Layer-1 snapshot times accept any explicit UTC offset.
+
+### Validation and rollback
+
+- Genuine-Restic (distro 0.16.4) tests run in CI as an unprivileged user, and the metadata module runs as root with the privileged gate. NOT EXERCISED: Restic 0.20.0 and other versions, filesystems without ACL/xattr/case-sensitivity support (simulated only), UGOS/Samba/NFS share ACL layers, and any NAS. No operational acceptance is granted; B-04 acceptance stays open.
+- Roll back through a separately reviewed source revision; existing `/2` snapshots would then be unreadable by the older restore, `/1` snapshots are unaffected. No runtime image, NAS state or production service changes.
+
 ## 0.10.4 - 2026-12-09
 
 ### Fixed
