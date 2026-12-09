@@ -276,3 +276,76 @@ def test_failed_privilege_drop_fails_closed(tree, monkeypatch):
     result = run(root, values, locations)
     assert result["disposition"] == "unverified"
     assert all(r["status"] != rap.MATCH for r in statuses(result, expected="deny"))
+
+
+@needs_root
+def test_supplementary_groups_of_the_parent_are_not_inherited(tree):
+    """A secret readable only through a group the parent holds must stay unreadable to the child."""
+    root, values, locations = tree
+    path = root / locations["portal-secret"]
+    os.chown(path, IDS["FOXDEN"], 30000)
+    path.chmod(0o640)
+    previous = os.getgroups()
+    os.setgroups([0, 30000])
+    try:
+        result = run(root, values, locations)
+    finally:
+        os.setgroups(previous)
+    assert result["disposition"] == "verified", [r for r in result["results"] if r["status"] != "match"]
+    assert statuses(result, name="portal-secret", identity="MEDIA", status=rap.MATCH)
+
+
+@needs_root
+def test_reversible_privilege_drop_is_unverified(tree, monkeypatch):
+    root, values, locations = tree
+    real = os.setresuid
+
+    def pretend_regain(ruid, euid, suid):
+        if (ruid, euid, suid) == (0, 0, 0):
+            return None  # the attempt to regain root "succeeds"
+        return real(ruid, euid, suid)
+
+    monkeypatch.setattr(os, "setresuid", pretend_regain)
+    result = run(root, values, locations)
+    assert result["disposition"] == "unverified"
+    assert not any(r["status"] == rap.MATCH and r["check"] in ("read-file", "rwx-dir") for r in result["results"])
+    assert any("reversible" in r.get("detail", "") or "ProbeError" in r.get("detail", "") for r in result["results"])
+
+
+@needs_root
+def test_child_that_closes_pipe_but_does_not_exit_is_killed(tree, monkeypatch):
+    root, values, locations = tree
+
+    def linger(identity, jobs, keep, out_fd):
+        os.write(out_fd, b'{"ok": true, "results": []}')
+        os.close(out_fd)
+        time.sleep(60)
+        os._exit(0)
+
+    monkeypatch.setattr(rap, "_child", linger)
+    started = time.monotonic()
+    result = run(root, values, locations, timeout=0.5)
+    assert time.monotonic() - started < 30
+    assert result["disposition"] != "verified"
+    with pytest.raises(ChildProcessError):
+        os.waitpid(-1, os.WNOHANG)
+
+
+@needs_root
+def test_nul_bytes_and_bad_root_are_unverified_not_exceptions(tree):
+    root, values, locations = tree
+    locations["music-csrf"] = "secrets/mu\0sic"
+    result = run(root, values, locations)
+    assert all(r["status"] == rap.UNVERIFIED for r in statuses(result, name="music-csrf"))
+    missing = run(root / "does-not-exist", values, locations)
+    assert missing["disposition"] == "unverified" and missing["counts"]["match"] == 0
+    assert "restored root" in missing["results"][0]["detail"]
+
+
+def test_every_directory_role_is_a_read_write_compose_mount():
+    """rwx-dir applies R|W|X to all DIRECTORY_ROLES: pin that none of them is a read-only mount."""
+    lines = (ROOT / "deploy" / "compose.yaml").read_text().splitlines()
+    for key in hp.DIRECTORY_ROLES:
+        mounts = [line for line in lines if "${" + key in line and ("target:" in line or "source:" in line)]
+        assert mounts, f"{key} is not mounted in compose.yaml"
+        assert not any("read_only: true" in line for line in mounts), key

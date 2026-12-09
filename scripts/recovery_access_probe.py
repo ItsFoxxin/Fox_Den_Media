@@ -12,6 +12,9 @@ only the *leaf inode's* permission (mode, owner, ACL) is exercised. Host
 ancestor directories and the restored root's own mode are NOT part of this
 contract, and the probe says so in its result ("limits").
 
+Directory rows use R|W|X for every DIRECTORY_ROLES path because each is a read-write bind in
+deploy/compose.yaml (a test pins this); read-only mounts are the excluded shared library paths.
+
 Safety: no writes, creates or renames anywhere; no command execution; the drop
 is irreversible and re-checked in the child; a hung or failing child fails closed.
 Dispositions: verified | mismatch | over-permissive | unverified | not-exercised.
@@ -115,6 +118,8 @@ def build_contract(locations: Mapping[str, str]) -> dict[str, Any]:
 # ---------------------------------------------------------------- target opening (as root)
 def _open_target(root_fd: int, rel: str) -> tuple[int, os.stat_result]:
     """Open `rel` below the root without following symlinks; returns an O_PATH fd and its lstat."""
+    if not isinstance(rel, str) or "\0" in rel:
+        raise ProbeError("contract path is not a clean string")
     parts = Path(rel).parts
     if not parts or Path(rel).is_absolute() or ".." in parts or "." in parts:
         raise ProbeError("contract path must be relative and contain no dot components")
@@ -182,6 +187,21 @@ def _child(identity: Identity, jobs: list[tuple[int, str, int]], keep: set[int],
         os._exit(code)
 
 
+def _reap(pid: int, deadline: float) -> int:
+    """Wait for the child without an unbounded block: grace until the deadline (min 1s), then SIGKILL."""
+    limit = max(deadline, time.monotonic() + 1.0)
+    while time.monotonic() < limit:
+        done, status = os.waitpid(pid, os.WNOHANG)
+        if done:
+            return status
+        time.sleep(0.01)
+    try:
+        os.kill(pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    return os.waitpid(pid, 0)[1] | 0x100  # killed: never a clean exit status
+
+
 def _run_identity(identity: Identity, jobs: list[tuple[int, str, int]], keep: set[int],
                   timeout: float) -> dict[str, Any]:
     read_fd, write_fd = os.pipe()
@@ -219,7 +239,7 @@ def _run_identity(identity: Identity, jobs: list[tuple[int, str, int]], keep: se
                 os.kill(pid, signal.SIGKILL)
             except ProcessLookupError:
                 pass
-        _, status = os.waitpid(pid, 0)
+        status = _reap(pid, deadline)
     if timed_out:
         return {"ok": False, "error": "child timeout or oversized result"}
     try:
@@ -262,7 +282,12 @@ def probe(restored_root: Path | str, contract: Mapping[str, Any], *, identities:
         for index, row in enumerate(rows_in):
             result_rows[index] = _row(row, UNVERIFIED, "not-exercised", "requires euid 0, setresuid and /proc")
         return _summarize(result_rows, privileged, collisions, unverified)
-    root_fd = os.open(str(restored_root), os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    try:
+        root_fd = os.open(str(restored_root), os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    except (OSError, ValueError) as exc:
+        for index, row in enumerate(rows_in):
+            result_rows[index] = _row(row, UNVERIFIED, "unverified", f"restored root not usable: {type(exc).__name__}")
+        return _summarize(result_rows, privileged, collisions, unverified)
     opened: list[int] = []
     jobs: dict[str, list[tuple[int, str, int]]] = {}
     try:
@@ -284,7 +309,7 @@ def probe(restored_root: Path | str, contract: Mapping[str, Any], *, identities:
                 continue
             try:
                 fd, info = _open_target(root_fd, row["path"])
-            except (ProbeError, OSError) as exc:
+            except (ProbeError, OSError, ValueError) as exc:
                 result_rows[index] = _row(row, UNVERIFIED, "unverified", f"target not usable: {type(exc).__name__}")
                 continue
             opened.append(fd)
