@@ -257,11 +257,11 @@ python -B scripts/migration.py verify APPROVED_BACKUP_ARCHIVE
 
 # After A1/A3: restore into a separately approved EMPTY isolated root only
 python -B scripts/migration.py restore-rehearsal APPROVED_BACKUP_ARCHIVE \
-  --destination EMPTY_ISOLATED_RESTORE --report PRIVATE_REPORT/restore.json --execute
+  --destination EMPTY_ISOLATED_RESTORE --production-env APPROVED_PRIVATE_ENV --report PRIVATE_REPORT/restore.json --execute
 
 # After A3: rollback always into another EMPTY isolated root
 python -B scripts/migration.py rollback-rehearsal APPROVED_BACKUP_ARCHIVE \
-  --destination EMPTY_ISOLATED_ROLLBACK --report PRIVATE_REPORT/rollback.json --execute
+  --destination EMPTY_ISOLATED_ROLLBACK --production-env APPROVED_PRIVATE_ENV --report PRIVATE_REPORT/rollback.json --execute
 
 # After completed, reviewed runtime evidence and A4
 python -B scripts/migration.py readiness --env APPROVED_PRIVATE_ENV \
