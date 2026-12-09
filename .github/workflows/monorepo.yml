@@ -217,9 +217,11 @@ jobs:
           done
           printf 'synthetic-sqlite-fixture' > "$RUNNER_TEMP/source/music/foxden-music.db"
           printf 'synthetic-resume-fixture' > "$RUNNER_TEMP/source/qbit/BT_backup/example.fastresume"
-          for role in secrets portal staging downloads media gluetun browser; do
+          for role in portal staging downloads media gluetun browser; do
             printf 'synthetic-%s-fixture' "$role" > "$RUNNER_TEMP/source/$role/state.bin"
           done
+          # prepare-rehearsal refuses unclassified secret names, so the secrets role uses a classified one.
+          printf 'synthetic-secrets-fixture' > "$RUNNER_TEMP/source/secrets/portal-secret"
           {
             printf 'FOXDEN_SECRETS_DIR=%s\n' "$RUNNER_TEMP/source/secrets"
             printf 'PORTAL_CONFIG_PATH=%s\n' "$RUNNER_TEMP/source/portal"

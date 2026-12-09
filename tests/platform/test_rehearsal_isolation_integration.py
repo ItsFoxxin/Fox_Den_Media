@@ -128,6 +128,11 @@ def test_g2_unclassified_secret_refused_and_env_not_written(tmp_path):
         prepare_rehearsal(archive, tmp_path / "stack", values, env, execute=True)
     assert not env.exists() and not (tmp_path / "stack" / ".foxden-rehearsal").exists()
     assert (tmp_path / "stack" / "foxden-secrets").is_dir()  # failed evidence preserved for inspection
+    # ...but the preserved root never holds the production external credential (replaced before the refusal)
+    assert (tmp_path / "stack" / "foxden-secrets" / "wireguard-private-key").read_bytes().startswith(b"REHEARSAL-SYNTHETIC-UNUSABLE-")
+    for path in (tmp_path / "stack").rglob("*"):
+        if path.is_file():
+            assert WG_KEY.strip() not in path.read_bytes(), path
 
 
 def test_g2_leak_check_refuses_embedded_production_key(tmp_path, monkeypatch):
@@ -243,3 +248,53 @@ def test_cli_prepare_accepts_and_validates_project_name(tmp_path):
     good = subprocess.run(base + ["--project-name", "foxden-rehearsal-clitest"], capture_output=True, text=True)
     assert good.returncode == 0, good.stderr
     assert json.loads((tmp_path / "report.json").read_text())["compose_project"] == "foxden-rehearsal-clitest"
+
+
+def test_leak_check_reported_as_not_run_without_production_secrets_directory(tmp_path):
+    values = production(tmp_path)
+    archive = backup(tmp_path, values)
+    declared_only = {k: v for k, v in values.items() if k != "FOXDEN_SECRETS_DIR"}
+    report, _, _, _ = rehearse(tmp_path, declared_only, archive)
+    assert report["credential_leak_check"].startswith("not-run")
+    ok, _, _, _ = rehearse(tmp_path, values, archive, name="stack-b")
+    assert ok["credential_leak_check"] == "passed"
+
+
+def test_report_path_is_part_of_the_overlap_check(tmp_path):
+    values = production(tmp_path)
+    archive = backup(tmp_path, values)
+    for bad_report in (tmp_path / "live" / "portal-config" / "report.json", tmp_path / "private" / "r.env"):
+        with pytest.raises(ConfigError, match="overlap"):
+            prepare_rehearsal(archive, tmp_path / "stack", values, tmp_path / "private" / "r.env", execute=True,
+                              report_path=bad_report)
+        assert not (tmp_path / "stack").exists()
+    prepare_rehearsal(archive, tmp_path / "stack", values, tmp_path / "private" / "r.env", execute=True,
+                      report_path=tmp_path / "reports" / "ok.json")
+
+
+def test_cli_refuses_report_inside_production_before_any_write(tmp_path):
+    values = production(tmp_path)
+    archive = backup(tmp_path, values)
+    env_file = tmp_path / "production.env"
+    env_file.write_text("\n".join(f"{k}={json.dumps(v)}" for k, v in values.items()) + "\n", encoding="utf-8")
+    cmd = [sys.executable, "-B", str(ROOT / "scripts" / "migration.py"), "prepare-rehearsal", str(archive),
+           "--env", str(env_file), "--destination", str(tmp_path / "stack"), "--output-env", str(tmp_path / "private" / "r.env"),
+           "--report", str(tmp_path / "live" / "portal-config" / "r.json"), "--execute"]
+    done = subprocess.run(cmd, capture_output=True, text=True)
+    assert done.returncode == 2 and "overlap" in done.stderr and not (tmp_path / "stack").exists()
+    helped = subprocess.run([sys.executable, "-B", str(ROOT / "scripts" / "migration.py"), "prepare-rehearsal", "--help"],
+                            capture_output=True, text=True)
+    assert "PRODUCTION environment file" in helped.stdout and "--project-name" in helped.stdout
+
+
+def test_ci_cli_exercise_uses_a_classified_secret_name():
+    workflow = (ROOT / ".github" / "workflows" / "monorepo.yml").read_text(encoding="utf-8")
+    assert "source/secrets/portal-secret" in workflow
+    assert "for role in portal staging downloads media gluetun browser; do" in workflow  # secrets role no longer gets state.bin
+
+
+def test_leak_check_not_run_when_declared_production_secrets_directory_is_missing(tmp_path):
+    values = production(tmp_path)
+    archive = backup(tmp_path, values)
+    report, _, _, _ = rehearse(tmp_path, dict(values, FOXDEN_SECRETS_DIR=str(tmp_path / "gone")), archive)
+    assert report["credential_leak_check"].startswith("not-run")  # a vacuous scan is never reported as a pass

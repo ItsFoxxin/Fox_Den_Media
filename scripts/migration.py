@@ -1264,7 +1264,8 @@ def _replace_external_credentials(destination: Path, plan: Any) -> list[str]:
 
 def prepare_rehearsal(archive: Path, destination: Path, values: dict[str, str], output_env: Path,
                       *, execute: bool, require_browser: bool = False,
-                      project_name: str | None = None, operation_id: str | None = None) -> dict[str, Any] | None:
+                      project_name: str | None = None, operation_id: str | None = None,
+                      report_path: Path | None = None) -> dict[str, Any] | None:
     """Restore copied state and write a deliberately non-production environment.
 
     ``values`` is the *production* environment. The rehearsal environment is built from an explicit
@@ -1296,7 +1297,8 @@ def prepare_rehearsal(archive: Path, destination: Path, values: dict[str, str], 
             isolation.require_no_overlap(isolation.compute_overlaps(
                 {"destination": destination}, declaration,
                 {"archive-directory": archive.resolve().parent,
-                 "environment-output": output_env.expanduser().resolve()}))
+                 "environment-output": output_env.expanduser().resolve(),
+                 **({"report": report_path.expanduser().resolve()} if report_path else {})}))
     except isolation.IsolationError as exc:
         raise ConfigError(f"Rehearsal isolation refused: {exc}") from exc
     if destination.exists() and any(destination.iterdir()):
@@ -1342,12 +1344,20 @@ def prepare_rehearsal(archive: Path, destination: Path, values: dict[str, str], 
     names = sorted(entry.name for entry in secrets_dir.iterdir()) if secrets_dir.is_dir() else []
     try:
         credentials = isolation.classify_credentials(names)
-        isolation.require_classified(credentials)
+        # Replace external credentials FIRST so that even a refusal below never leaves a restored
+        # production external credential in the preserved rehearsal root.
         replaced = _replace_external_credentials(destination, credentials)
+        isolation.require_classified(credentials)
         production_secrets = values.get("FOXDEN_SECRETS_DIR")
-        if production_secrets:
+        if production_secrets and Path(production_secrets).is_dir():
             isolation.require_no_leaked_credentials(production_secrets, destination)
-        overlap = isolation.compute_overlaps(role_paths, declaration, {"environment-output": output_env.expanduser().resolve()})
+            leak_check = "passed"
+        else:
+            leak_check = "not-run: production secrets directory not available"
+        exclusive = {"environment-output": output_env.expanduser().resolve()}
+        if report_path:
+            exclusive["report"] = report_path.expanduser().resolve()
+        overlap = isolation.compute_overlaps(role_paths, declaration, exclusive)
         isolation.write_rehearsal_env(output_env.expanduser().resolve(), env, overlap, credentials)
         isolation.write_marker(destination, isolation.build_marker(
             project_name, operation_id, [str(destination)], _sha256(archive), _utc()))
@@ -1362,7 +1372,7 @@ def prepare_rehearsal(archive: Path, destination: Path, values: dict[str, str], 
         "production_paths_reused": overlap.production_paths_reused, "network_ready": False,
         "browser_config": "restored-isolated" if browser_restored else "fresh-empty-isolated",
         "dropped_production_keys": list(env.dropped_keys),
-        "external_credentials_replaced": replaced,
+        "external_credentials_replaced": replaced, "credential_leak_check": leak_check,
         "credential_classification": credentials.inventory(),
         "isolation_evidence": evidence,
         "blocking_placeholders": ["WIREGUARD_ADDRESSES", "WIREGUARD_PUBLIC_KEY", "WIREGUARD_ENDPOINT_IP"],
@@ -1574,7 +1584,9 @@ def main() -> int:
     verify.add_argument("archive", type=Path)
     prepare = sub.add_parser("prepare-rehearsal")
     prepare.add_argument("archive", type=Path)
-    prepare.add_argument("--env", type=Path, required=True)
+    prepare.add_argument("--env", type=Path, required=True,
+                         help="the PRODUCTION environment file: its role paths, project name and ports are what the "
+                              "rehearsal must stay isolated from; values are never inherited")
     prepare.add_argument("--destination", type=Path, required=True)
     prepare.add_argument("--output-env", type=Path, required=True)
     prepare.add_argument("--report", type=Path)
@@ -1632,7 +1644,8 @@ def main() -> int:
             report = prepare_rehearsal(args.archive, args.destination, load_env(args.env.resolve()),
                                        args.output_env, execute=args.execute,
                                        require_browser=args.require_browser,
-                                       project_name=args.project_name, operation_id=args.operation_id)
+                                       project_name=args.project_name, operation_id=args.operation_id,
+                                       report_path=args.report)
             if report and args.report:
                 _write_json(args.report, report)
         elif args.command == "restore-rehearsal":
