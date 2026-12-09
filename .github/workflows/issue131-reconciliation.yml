@@ -17,7 +17,7 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  CANDIDATE_SHA: 2e621ec3b4f7bc2fc28945a2d70627909b5b2634
+  CANDIDATE_SHA: a4ad0b111c326cbc2d147fc26e8d01ae58d3578f
 
 jobs:
   reconcile:
