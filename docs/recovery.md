@@ -170,7 +170,7 @@ Operator configuration:
   Add `--require-browser` to refuse (dry run included, before anything is written) any archive that did not record browser
   configuration as required covered data. The destination must be empty; nothing is overwritten.
   Broader rehearsal isolation remains B-05: `prepare-rehearsal` now builds an allow-listed, uniquely named, credential-safe
-  environment (see `docs/production-migration-rehearsal.md`); `restore-rehearsal` and `rollback-rehearsal` do not yet apply those checks.
+  environment (see `docs/production-migration-rehearsal.md`); `restore-rehearsal` and `rollback-rehearsal` now refuse destinations that overlap production paths, the backup directory or the report path (`--production-env`).
 
 ## Restic snapshot recovery (0.10.0)
 
