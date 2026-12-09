@@ -62,8 +62,11 @@ def require(condition: bool, reason: str) -> None:
 
 def git_show(commit: str, path: str) -> bytes:
     """Read a file from the git object store, never the worktree."""
+    # The F-03 protection-check credential is never handed to a child process.
+    env = {k: v for k, v in os.environ.items()
+           if k != "RELEASE_PROTECTION_CHECK_TOKEN"}
     result = subprocess.run(["git", "show", commit + ":" + path],
-                            capture_output=True, check=False)
+                            capture_output=True, check=False, env=env)
     require(result.returncode == 0 and 0 < len(result.stdout) < 1024 * 1024,
             "Pinned key policy unavailable at the authenticated source commit")
     return result.stdout

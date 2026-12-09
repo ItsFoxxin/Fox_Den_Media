@@ -635,11 +635,12 @@ def api(path: str, *, missing_ok: bool = False,
         raise ReleaseBlocked("GitHub verification API unavailable") from err
 
 
-def pages(path: str) -> list:
+def pages(path: str, *, token: str | None = None) -> list:
     items = []
     for page in range(1, 12):
         sep = "&" if "?" in path else "?"
-        batch = api(path + sep + "per_page=100&page=" + str(page))
+        url = path + sep + "per_page=100&page=" + str(page)
+        batch = api(url) if token is None else api(url, token=token)
         require(isinstance(batch, list), "Malformed paginated GitHub response")
         items.extend(batch)
         if len(batch) < 100:
@@ -679,8 +680,20 @@ def live_check(source_sha: str, r4_id: int) -> dict:
     return run
 
 
+def child_environment() -> dict[str, str]:
+    """Environment for child processes, without the protection-check credential.
+
+    The credential is only needed by this process's own HTTP calls
+    (``verify_environment``). Children such as gh, docker and git never need it,
+    so they are not given it. Other variables are inherited unchanged.
+    """
+    return {key: value for key, value in os.environ.items()
+            if key != "RELEASE_PROTECTION_CHECK_TOKEN"}
+
+
 def run_command(command: list[str], *, output: bool = False) -> str:
-    result = subprocess.run(command, text=True, capture_output=True, check=False)
+    result = subprocess.run(command, text=True, capture_output=True, check=False,
+                            env=child_environment())
     require(result.returncode == 0, "External image/attestation verifier failed: " + command[0:3].__repr__())
     return result.stdout if output else ""
 
@@ -847,7 +860,7 @@ def source_key_policy(source_sha: str) -> bytes:
     """
     require(valid_sha(source_sha), "Invalid key policy source commit")
     raw = subprocess.run(["git", "show", source_sha + ":" + KEY_POLICY_PATH],
-                         capture_output=True, check=False)
+                         capture_output=True, check=False, env=child_environment())
     require(raw.returncode == 0 and 0 < len(raw.stdout) < 1024 * 1024,
             "Pinned owner lifecycle key policy unavailable at source commit")
     return raw.stdout
@@ -1743,6 +1756,7 @@ def validate_publication_environment(env: object, policies: object) -> None:
 
 def validate_tag_ruleset(rulesets: object) -> None:
     require(isinstance(rulesets, list), "Release tag rulesets are unavailable")
+    hidden = False
     for ruleset in rulesets:
         if not isinstance(ruleset, dict) or ruleset.get("target") != "tag" \
                 or ruleset.get("enforcement") != "active":
@@ -1751,12 +1765,23 @@ def validate_tag_ruleset(rulesets: object) -> None:
         types = {r.get("type") for r in ruleset.get("rules") or []
                  if isinstance(r, dict)}
         include = ref_name.get("include") or []
-        if (("refs/tags/v*" in include or "~ALL" in include)
-                and ref_name.get("exclude") == []
-                and ruleset.get("bypass_actors") == []
-                and ruleset.get("current_user_can_bypass", "never") == "never"
-                and {"deletion", "update"} <= types):
+        covers = (("refs/tags/v*" in include or "~ALL" in include)
+                  and ref_name.get("exclude") == []
+                  and {"deletion", "update"} <= types)
+        if covers and "bypass_actors" not in ruleset:
+            # GitHub omits the field for a caller without write access to the
+            # ruleset. Omitted is never treated as an empty list.
+            hidden = True
+            continue
+        # Both fields must be present and explicit; neither is ever defaulted.
+        if (covers and ruleset.get("bypass_actors") == []
+                and ruleset.get("current_user_can_bypass") == "never"):
             return
+    if hidden:
+        raise ReleaseBlocked(
+            "Release tag ruleset bypass actors were omitted by GitHub: the "
+            "protection-check credential lacks write access to the ruleset, so "
+            "an empty bypass list cannot be proven (omitted is not empty)")
     raise ReleaseBlocked("No active release tag ruleset restricts update and "
                          "deletion of refs/tags/v* without exclusion or bypass "
                          "(bypass actors are visible only to tokens with write "
@@ -1768,14 +1793,44 @@ def validate_immutable_releases(doc: object) -> None:
             "Immutable releases are not enabled")
 
 
+PROTECTION_TOKEN_ENV = "RELEASE_PROTECTION_CHECK_TOKEN"
+
+
+def protection_check_token() -> str:
+    """Environment-only credential used by the protection check and nothing else.
+
+    It must be present, a single non-blank token, and different from the job
+    token and from the Variables-read token: a missing secret never falls back
+    to the job token (which cannot see ruleset bypass actors), and one secret
+    is never reused across purposes. The value is never echoed.
+    """
+    token = os.environ.get(PROTECTION_TOKEN_ENV)
+    require(isinstance(token, str) and bool(token.strip()),
+            "Missing protected protection-check credential " + PROTECTION_TOKEN_ENV)
+    require(token == token.strip() and not any(c.isspace() for c in token),
+            PROTECTION_TOKEN_ENV + " is malformed")
+    for other in ("GH_TOKEN", "GITHUB_TOKEN", "SECURITY_DISPOSITION_STATE_READ_TOKEN"):
+        require(token != os.environ.get(other),
+                PROTECTION_TOKEN_ENV + " must be a dedicated credential, not "
+                "the job token or the Variables-read token")
+    return token
+
+
 def verify_environment() -> None:
-    """Live protection check; never cached, repeated before every write."""
+    """Live protection check; never cached, repeated before every write.
+
+    Every call here, and only these calls, use the dedicated protection-check
+    credential. No path falls back to the job token.
+    """
+    token = protection_check_token()
     base = "repos/" + REPOSITORY + "/"
     env_path = base + "environments/" + PUBLICATION_ENVIRONMENT
     validate_publication_environment(
-        api(env_path), api(env_path + "/deployment-branch-policies"))
+        api(env_path, token=token),
+        api(env_path + "/deployment-branch-policies", token=token))
     detailed = []
-    for item in pages(base + "rulesets?targets=tag&includes_parents=true"):
+    for item in pages(base + "rulesets?targets=tag&includes_parents=true",
+                      token=token):
         require(isinstance(item, dict) and type(item.get("id")) is int
                 and item.get("source_type") in ("Repository", "Organization"),
                 "Release tag ruleset listing is malformed")
@@ -1785,9 +1840,9 @@ def verify_environment() -> None:
             path = "orgs/" + item["source"] + "/rulesets/" + str(item["id"])
         else:
             path = base + "rulesets/" + str(item["id"])
-        detailed.append(api(path))
+        detailed.append(api(path, token=token))
     validate_tag_ruleset(detailed)
-    validate_immutable_releases(api(base + "immutable-releases"))
+    validate_immutable_releases(api(base + "immutable-releases", token=token))
 
 
 RATE_FLOOR = 150
