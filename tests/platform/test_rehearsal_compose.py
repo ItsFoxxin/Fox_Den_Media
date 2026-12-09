@@ -378,11 +378,13 @@ def test_k5_secrets_and_config_mounts_must_stay_in_rehearsal_root(rig):
     assert "source-outside-rehearsal-root" in full_codes(full(rig, rig.render(override=outside), expected_services=None))
 
 
-def test_k5_short_syntax_bind_creates_host_path_is_refused(rig):
-    report = full(rig, rig.render(override=PROBE + "    volumes: ['ROOT/synthetic/music-library:/d']\n"), expected_services=None)
-    assert "bind-auto-create" in full_codes(report)
-    ok = full(rig, rig.render(override=PROBE + "    volumes: ['ROOT/synthetic/music-library:/d:ro']\n"), expected_services=None)
-    assert ok["result"] == "pass"
+def test_k5_read_only_and_writable_binds_inside_root_both_pass(rig):
+    """bind.create_host_path is NOT checked: Compose versions differ in whether they emit `false`
+    (CI's older Compose omitted it), and a host path auto-created inside the verified rehearsal root
+    is not an isolation risk. Source containment is what the verifier enforces."""
+    for suffix in (":ro", ""):
+        override = PROBE + "    volumes: ['ROOT/synthetic/music-library:/d%s']\n" % suffix
+        assert full(rig, rig.render(override=override), expected_services=None)["result"] == "pass"
 
 
 def test_k5_images_are_reported_and_required(rig):

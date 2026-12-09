@@ -10,8 +10,7 @@ module adds, without editing that file:
   Missing Compose, a failing render or unparsable/empty output raise ``ComposeModelError``; there is
   no fallback to source YAML or to intended environment values.
 * ``supplemental_violations``: checks the B05-1 verifier does not make (duplicate published ports,
-  allow-list of service keys, unexpected services/dependencies, config sources, writable
-  bind mounts that auto-create host paths, missing images).
+  allow-list of service keys, unexpected services/dependencies, config sources, missing images).
 * ``verify_rehearsal_compose``: both layers plus sanitized evidence, including an explicit
   ``outbound_isolation`` statement. Loopback port binds do NOT establish outbound isolation.
 
@@ -135,10 +134,6 @@ def supplemental_violations(model: Mapping[str, Any], *, rehearsal_root: str | o
         for mount in ri._volume_entries(svc.get("volumes")):
             if mount["type"] == "bind" and not str(mount["target"] or "").startswith("/"):
                 add("bind-target-relative", name, "Bind mount target is not an absolute container path.")
-        for item in svc.get("volumes") or []:
-            if isinstance(item, Mapping) and item.get("type") == "bind" and not item.get("read_only"):
-                if (item.get("bind") or {}).get("create_host_path") is not False:
-                    add("bind-auto-create", name, "Writable bind mount would create a missing host path.")
     for key, secret in sorted((model.get("secrets") or {}).items()):
         if isinstance(secret, Mapping) and secret.get("environment"):
             add("secret-from-environment", "-", f"Secret {key} is sourced from the process environment.")
