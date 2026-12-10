@@ -116,7 +116,7 @@ python -B scripts/restic_recovery.py backup --env PRIVATE_ENV --mode full-manage
 # Restore planning, then scoped restore into an EMPTY isolated destination
 python -B scripts/restic_recovery.py restore ...same repository flags... --snapshot-id FULL_64HEX \
   --destination /ABS/EMPTY/ISOLATED [--roles media-config ...] [--execute] \
-  (--privileged-restore | --accept-unprivileged-restore)
+  (--privileged-restore | --accept-unprivileged-restore) [--verify-service-access]
 ```
 
 The privilege mode of a restore is always explicit. As root, `--privileged-restore` is required; as another user,
@@ -278,9 +278,42 @@ ransomware-proof or offsite, and anyone with access to it can delete snapshots. 
   hashes the repository before and after).
 - The tool never runs `init`, `forget`, `prune`, `unlock`, `rebuild-index`, `tag` or `key`.
 
+## Effective service access (B-04-3)
+
+`restore --privileged-restore --env FILE --verify-service-access` adds a **read-only** probe of the restored copy after
+the metadata comparison. For each declared service identity a forked child drops privilege (`setgroups`, `setresgid`,
+`setresuid`), proves it cannot regain root, and then only calls `open(2)`/`access(2)` on the restored objects; nothing is
+written, created, renamed, repaired or executed, and file contents are never read. The contract is derived from
+`scripts/host_permissions.py` (`DIRECTORY_ROLES`, `SECRET_ROLES`, `PUBLIC_FILES`): the owning identity can use what it
+consumes (secret readable, directory `R|W|X`) and every other declared non-root identity cannot read a secret it does
+not consume. The module and `host_permissions.py` are part of the root-protected code set checked before anything runs.
+
+* **Identities** come only from the `--env` declaration: `FOXDEN_PUID/PGID` and, for each of `MUSIC`, `MEDIA`, `QBIT`,
+  `JELLYFIN`, both `<ROLE>_PUID` and `<ROLE>_PGID`. Repository defaults and the Compose fallback to the FOXDEN identity are
+  not accepted as verified: an undeclared identity makes its rows `unverified`. Identities that share uid/gid/groups
+  are listed under `collisions` and their mutual negative rows are `not-applicable`, never `verified`.
+* **Dispositions** (evidence `effective_access.disposition`): `verified` only when every applicable row was exercised and
+  matched; `mismatch` (a required access is missing) and `over-permissive` (a forbidden read succeeded) **fail the restore**
+  with the evidence and destination preserved; `unverified` (undeclared identity, dataset not restored, missing or
+  non-regular target, child timeout or failure) and `not-exercised` (no root, `setresuid` or `/proc`) never count as
+  verified. Without the flag nothing is probed and the limitation below stays in force.
+* **Ancestors.** Docker resolves host bind-mount sources as root and `host_permissions.py` keeps the secrets directory
+  private to the operator, so only the leaf inode (mode, owner, ACL) is a gate. Positive rows additionally record
+  `ancestors_traversable` for the in-tree ancestor directories as information; it never changes a disposition.
+* **Supplementary groups.** Compose declares no `group_add`, so children run with an empty group list (a test pins
+  this); a group-only grant (for example `0640` with a group the restoring process holds) is correctly refused. If a
+  `group_add` is ever introduced the contract must model it first.
+* **Not established:** UGOS/Samba/share layers, real NAS ACL behaviour, file capabilities, SELinux, effective access
+  under the real container runtime, and `JELLYFIN`/`BROWSER` rows when those datasets were not restored (reported
+  `unverified`). The result is evidence about a restored copy only: it never grants operational or NAS acceptance
+  (`acceptance: not-established`), and `--verify-service-access` is Linux-only and requires euid 0.
+* **Tests.** `tests/platform/test_recovery_access_probe.py` (synthetic trees, CI runs it as root with the privileged gate)
+  and `tests/platform/test_recovery_access_integration.py` (genuine Restic, privileged; skipped as not-exercised
+  without root). Neither touches a NAS or production data.
+
 ## Limitations and deferred work
 
-NAS share-level ACL and effective-access fidelity (B-04 service probes), comprehensive Compose rehearsal isolation (B-05), retention/pruning,
+NAS share-level ACL fidelity and effective access under the real runtime (the `--verify-service-access` probe covers a restored copy only), comprehensive Compose rehearsal isolation (B-05), retention/pruning,
 online database backup, filesystem snapshots, offsite sync, media repository provisioning, multi-host administration,
 monitoring and scheduling are **out of scope**. Special files (sockets, FIFOs, symlinks) inside a dataset are refused.
 Restoring numeric ownership needs root; see Metadata fidelity. Genuine-Restic CI/unit tests prove the mechanism on

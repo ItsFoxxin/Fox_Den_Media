@@ -32,7 +32,9 @@ from pathlib import Path
 from typing import Any, Iterator
 
 import foxden as _foxden_module
+import host_permissions as _host_permissions_module
 import migration as _migration_module
+import recovery_access_probe as _access_probe
 import recovery_metadata as rmeta
 import restic_safety as _safety_module
 from foxden import ConfigError, load_env
@@ -71,10 +73,16 @@ METADATA_LIMITATIONS = (
     "ownership and trusted.*/security.* attributes need a privileged backup and restore.",
     "Not verified by this tool: NAS share-level ACL layers, Samba/NFS mappings, SELinux, file "
     "capabilities, chattr attributes and sparse files (UNVERIFIED until owner-run NAS tests).",
-    "Effective service access (per-UID/GID behaviour through the real mounts) is not verified here.",
+    "Effective service access (per-UID/GID behaviour through the real mounts) is verified only by a privileged "
+    "restore with --verify-service-access, and then for leaf-inode permission on synthetic or restored copies "
+    "only (no ancestors as a gate, no supplementary groups, no NAS share layers); otherwise it is not verified here.",
     "Manifest /1 snapshots carry no metadata record: metadata fidelity is reported as not-recorded.",
 )
 METADATA_FIDELITIES = ("verified", "verified-with-declared-limits", "mismatch", "not-run", "not-recorded")
+
+
+class AccessMismatch(ConfigError):
+    """The restored copy's effective service access differs from the contract."""
 
 
 class MetadataMismatch(ConfigError):
@@ -1279,7 +1287,8 @@ def _require_code_trust() -> None:
     cover the Python interpreter or site-packages (documented residual risk). The Restic binary is
     checked in ``validate_binary``, before its first execution.
     """
-    for module in (sys.modules[__name__], _safety_module, rmeta, _migration_module, _foxden_module):
+    for module in (sys.modules[__name__], _safety_module, rmeta, _migration_module, _foxden_module,
+                   _access_probe, _host_permissions_module):
         _require_protected_path(Path(module.__file__), f"The recovery code ({Path(module.__file__).name})")
 
 
@@ -1331,11 +1340,48 @@ def _verify_restored_metadata(dest: Path, selected: list[tuple[str, dict[str, An
             "unsupported_metadata": sorted(skipped | declared)}
 
 
+def _access_location(raw: Any, selected_paths: list[Path], dest: Path) -> str | None:
+    """A declared production path as a location below the restored destination, or None if not restored."""
+    if not isinstance(raw, str) or not raw.strip() or not os.path.isabs(raw.strip()):
+        return None
+    path = Path(os.path.normpath(raw.strip()))
+    if not any(path == base or base in path.parents for base in selected_paths):
+        return None
+    return str(path.relative_to("/"))
+
+
+def _verify_service_access(dest: Path, selected: list[tuple[str, dict[str, Any]]],
+                           values: dict[str, str]) -> dict[str, Any]:
+    """Read-only effective-access probe of the restored copy (WP-B04-3). Never repairs or writes anything."""
+    selected_paths = [Path(role["path"]) for _, role in selected]
+    identities, reasons = _access_probe.build_identities(values)
+    locations: dict[str, str] = {}
+    for key in _host_permissions_module.DIRECTORY_ROLES:
+        found = _access_location(values.get(key), selected_paths, dest)
+        if found:
+            locations[key] = found
+    secrets_dir = values.get("FOXDEN_SECRETS_DIR", "").strip()
+    for name in (*_host_permissions_module.SECRET_ROLES, *_host_permissions_module.PUBLIC_FILES):
+        found = _access_location(f"{secrets_dir.rstrip('/')}/{name}" if secrets_dir else None, selected_paths, dest)
+        if found:
+            locations[name] = found
+    result = _access_probe.probe(dest, _access_probe.build_contract(locations), identities=identities,
+                                 unverified=reasons)
+    return {"schema": result["schema"], "disposition": result["disposition"], "privileged": result["privileged"],
+            "counts": result["counts"], "collisions": result["collisions"],
+            "unverified_identities": result["unverified_identities"], "limits": result["limits"],
+            "rows": [row for row in result["results"] if row["status"] != "match"],
+            "matched_rows": result["counts"]["match"],
+            "acceptance": "not-established: effective-access evidence on the restored copy never grants NAS "
+                          "or operational acceptance"}
+
+
 def restore(*, env_file: Path | None, mode: str, with_jellyfin: bool = False, with_browser: bool = False,
             restic_binary: Any, repository: Any, expected_repository_id: str, password_file: Any,
             evidence_dir: Path, snapshot_id: str, destination: Any, roles: list[str] | None = None,
             read_data: bool = False, execute: bool = False, recovery_mapping: Path | None = None,
-            privileged_restore: bool = False, accept_unprivileged_restore: bool = False) -> Path:
+            privileged_restore: bool = False, accept_unprivileged_restore: bool = False,
+            verify_service_access: bool = False) -> Path:
     evidence = None
     ctx = None
     previous_umask = None
@@ -1346,6 +1392,12 @@ def restore(*, env_file: Path | None, mode: str, with_jellyfin: bool = False, wi
         if env_file is None and recovery_mapping is None:
             raise ConfigError("Provide --env (trusted deployment declaration) or --recovery-mapping.")
         values = load_env(env_file.resolve()) if env_file else {}
+        if verify_service_access and not privileged:
+            raise ConfigError("--verify-service-access needs --privileged-restore (it drops privilege per "
+                              "declared service identity, which an unprivileged process cannot do). Refusing.")
+        if verify_service_access and env_file is None:
+            raise ConfigError("--verify-service-access needs --env: service identities are taken only from the "
+                              "trusted deployment declaration, never from defaults. Refusing.")
         protected = [(path, "a configured dataset path") for path in _declared_paths(values)]
         for raw, label in ((repository, "the repository"), (password_file, "the credential file")):
             if isinstance(raw, (str, os.PathLike)) and os.path.isabs(str(raw)):
@@ -1519,6 +1571,19 @@ def restore(*, env_file: Path | None, mode: str, with_jellyfin: bool = False, wi
                 raise MetadataMismatch("Restored metadata differs from the recorded metadata ("
                                        + "; ".join(layer2["problems"]) + "). The restore is not accepted; "
                                        "the evidence and the destination are preserved.")
+        if verify_service_access:
+            access = _verify_service_access(dest, selected, values)
+            evidence.update(effective_access=access)
+            _check_privileged_destination(dest)  # the probe left the destination as it found it
+            if access["disposition"] in ("mismatch", "over-permissive"):
+                evidence.update(restore_content="matched", restore_status="access-mismatch")
+                evidence.mark("restoration_verified", "failed")
+                raise AccessMismatch(f"Effective service access on the restored copy is {access['disposition']} "
+                                     f"({access['counts']['mismatch']} mismatching, "
+                                     f"{access['counts']['over-permissive']} over-permissive rows). The restore is "
+                                     "not accepted; the evidence and the destination are preserved.")
+            print(f"Effective service access: {access['disposition']} ({access['matched_rows']} rows matched; "
+                  "not operational acceptance)")
         evidence.mark("restoration_verified", "completed")
         evidence.update(outcome="restore-verified-application-acceptance-not-established",
                         restore_status="files-verified",
@@ -1608,6 +1673,9 @@ def _parser() -> argparse.ArgumentParser:
     restore_parser.add_argument("--accept-unprivileged-restore", action="store_true",
                                 help="declare an unprivileged restore: ownership and trusted.*/security.* "
                                      "attributes are not applied or verified (never satisfies NAS acceptance)")
+    restore_parser.add_argument("--verify-service-access", action="store_true",
+                                help="with --privileged-restore and --env: read-only probe of per-service UID/GID "
+                                     "access on the restored copy (evidence only, never operational acceptance)")
     restore_parser.add_argument("--recovery-mapping", type=Path,
                                 help="validated JSON of the original dataset paths (relocated or lost deployment)")
     return parser
@@ -1630,6 +1698,7 @@ def main(argv: list[str] | None = None) -> int:
         else:
             restore(**common, snapshot_id=args.snapshot_id, destination=args.destination, roles=args.roles,
                     recovery_mapping=args.recovery_mapping, privileged_restore=args.privileged_restore,
+                    verify_service_access=args.verify_service_access,
                     accept_unprivileged_restore=args.accept_unprivileged_restore)
         return 0
     except (ConfigError, OSError) as exc:

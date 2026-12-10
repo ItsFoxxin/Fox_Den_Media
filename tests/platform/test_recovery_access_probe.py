@@ -349,3 +349,24 @@ def test_every_directory_role_is_a_read_write_compose_mount():
         mounts = [line for line in lines if "${" + key in line and ("target:" in line or "source:" in line)]
         assert mounts, f"{key} is not mounted in compose.yaml"
         assert not any("read_only: true" in line for line in mounts), key
+
+
+@needs_root
+def test_ancestor_traversal_is_recorded_but_never_gates(tree):
+    """Docker resolves host sources as root: a private in-tree ancestor must not fail a leaf-inode row."""
+    root, values, locations = tree
+    (root / "secrets").chmod(0o700)  # root-owned, as host_permissions keeps it
+    result = run(root, values, locations)
+    assert result["disposition"] == "verified"
+    positive = statuses(result, name="music-csrf", identity="MUSIC")[0]
+    assert positive["status"] == rap.MATCH and positive["ancestors_traversable"] is False
+    (root / "secrets").chmod(0o755)
+    again = statuses(run(root, values, locations), name="music-csrf", identity="MUSIC")[0]
+    assert again["ancestors_traversable"] is True
+    assert "informational" in result["ancestor_traversal"]
+
+
+def test_compose_declares_no_supplementary_groups():
+    """The probe models services with an empty supplementary group list; a group_add must be modelled first."""
+    assert "group_add" not in (ROOT / "deploy" / "compose.yaml").read_text()
+    assert rap.SUPPLEMENTARY_GROUPS.startswith("none")

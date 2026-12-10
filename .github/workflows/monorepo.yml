@@ -218,6 +218,12 @@ jobs:
         env:
           FOXDEN_REQUIRE_PRIVILEGED: "1"
         run: sudo --preserve-env=FOXDEN_REQUIRE_PRIVILEGED "$(command -v python)" -m pytest tests/platform/test_recovery_access_probe.py -q -p no:cacheprovider -rs
+      - name: Restic effective-access hook tests as root (genuine Restic, disposable synthetic data only)
+        env:
+          FOXDEN_RESTIC_BINARY: /usr/bin/restic
+          FOXDEN_REQUIRE_RESTIC: "1"
+          FOXDEN_REQUIRE_PRIVILEGED: "1"
+        run: sudo --preserve-env=FOXDEN_RESTIC_BINARY,FOXDEN_REQUIRE_RESTIC,FOXDEN_REQUIRE_PRIVILEGED "$(command -v python)" -m pytest tests/platform/test_recovery_access_integration.py -q -p no:cacheprovider -rs
       - name: Exercise CLI archive restore and rollback with synthetic state
         run: |
           mkdir -p "$RUNNER_TEMP/backups" reports

@@ -45,6 +45,11 @@ LIMITS = (
     "Supplementary groups are not part of the declared identity model and are not exercised.",
     "UGOS/Samba/share-layer and real NAS ACL behaviour cannot be established by this probe.",
 )
+SUPPLEMENTARY_GROUPS = ("none: every child runs with an empty supplementary group list, matching a Compose file "
+                        "that declares no group_add (a test pins this)")
+ANCESTOR_TRAVERSAL = ("informational: positive rows record ancestors_traversable for in-tree ancestor directories; it "
+                      "never gates a disposition because Docker resolves host sources as root and host_permissions "
+                      "keeps the secrets directory private to the operator")
 MAX_CHILD_SECONDS = 20.0
 MAX_RESULT_BYTES = 1 << 20
 
@@ -116,33 +121,41 @@ def build_contract(locations: Mapping[str, str]) -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------- target opening (as root)
-def _open_target(root_fd: int, rel: str) -> tuple[int, os.stat_result]:
-    """Open `rel` below the root without following symlinks; returns an O_PATH fd and its lstat."""
+def _open_target(root_fd: int, rel: str) -> tuple[int, os.stat_result, list[int]]:
+    """Open `rel` below the root without following symlinks.
+
+    Returns an O_PATH fd, its fstat and the O_PATH fds of the in-tree ancestor directories (below the
+    restored root, excluding the leaf), which the caller owns and must close."""
     if not isinstance(rel, str) or "\0" in rel:
         raise ProbeError("contract path is not a clean string")
     parts = Path(rel).parts
     if not parts or Path(rel).is_absolute() or ".." in parts or "." in parts:
         raise ProbeError("contract path must be relative and contain no dot components")
     held = os.dup(root_fd)
+    ancestors: list[int] = []
     try:
         for index, part in enumerate(parts):
             flags = os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC
             nxt = os.open(part, flags, dir_fd=held)
-            os.close(held)
+            if index:
+                ancestors.append(held)
+            else:
+                os.close(held)
             held = nxt
             info = os.fstat(held)
             if stat.S_ISLNK(info.st_mode):
                 raise ProbeError("symlink in contract path")
             if index < len(parts) - 1 and not stat.S_ISDIR(info.st_mode):
                 raise ProbeError("non-directory component in contract path")
-        return held, os.fstat(held)
+        return held, os.fstat(held), ancestors
     except BaseException:
-        os.close(held)
+        for fd in (held, *ancestors):
+            os.close(fd)
         raise
 
 
 # ---------------------------------------------------------------- child
-def _child(identity: Identity, jobs: list[tuple[int, str, int]], keep: set[int], out_fd: int) -> None:
+def _child(identity: Identity, jobs: list[tuple[int, str, int, tuple[int, ...]]], keep: set[int], out_fd: int) -> None:
     """Runs in the forked child; always ends with os._exit."""
     code = 70
     try:
@@ -166,17 +179,20 @@ def _child(identity: Identity, jobs: list[tuple[int, str, int]], keep: set[int],
                 or sorted(os.getgroups()) != sorted(identity.groups):
             raise ProbeError("identity after drop differs from declaration")
         results = []
-        for index, check, fd in jobs:
+        for index, check, fd, ancestors in jobs:
             path = f"/proc/self/fd/{fd}"
+            # Informational only (never gates): could this identity search every in-tree ancestor directory?
+            walkable = all(os.access(f"/proc/self/fd/{a}", os.X_OK) for a in ancestors)
             if check == "rwx-dir":
-                results.append([index, "allow" if os.access(path, os.R_OK | os.W_OK | os.X_OK) else "deny", 0])
+                results.append([index, "allow" if os.access(path, os.R_OK | os.W_OK | os.X_OK) else "deny", 0, walkable])
                 continue
             try:  # read-file: open the verified inode for reading; content is never read
                 handle = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
                 os.close(handle)
-                results.append([index, "allow", 0])
+                results.append([index, "allow", 0, walkable])
             except OSError as exc:
-                results.append([index, "deny" if exc.errno in (errno.EACCES, errno.EPERM) else "error", exc.errno or 0])
+                results.append([index, "deny" if exc.errno in (errno.EACCES, errno.EPERM) else "error",
+                                exc.errno or 0, walkable])
         payload = json.dumps({"ok": True, "results": results}).encode()
         code = 0
     except BaseException as exc:  # noqa: BLE001 - child must report, never raise into the parent's frames
@@ -202,7 +218,7 @@ def _reap(pid: int, deadline: float) -> int:
     return os.waitpid(pid, 0)[1] | 0x100  # killed: never a clean exit status
 
 
-def _run_identity(identity: Identity, jobs: list[tuple[int, str, int]], keep: set[int],
+def _run_identity(identity: Identity, jobs: list[tuple[int, str, int, tuple[int, ...]]], keep: set[int],
                   timeout: float) -> dict[str, Any]:
     read_fd, write_fd = os.pipe()
     pid = os.fork()
@@ -289,7 +305,7 @@ def probe(restored_root: Path | str, contract: Mapping[str, Any], *, identities:
             result_rows[index] = _row(row, UNVERIFIED, "unverified", f"restored root not usable: {type(exc).__name__}")
         return _summarize(result_rows, privileged, collisions, unverified)
     opened: list[int] = []
-    jobs: dict[str, list[tuple[int, str, int]]] = {}
+    jobs: dict[str, list[tuple[int, str, int, tuple[int, ...]]]] = {}
     try:
         for index, row in enumerate(rows_in):
             ident = identities.get(row["identity"])
@@ -308,11 +324,11 @@ def probe(restored_root: Path | str, contract: Mapping[str, Any], *, identities:
                 result_rows[index] = _row(row, UNVERIFIED, "unverified", "no restored location supplied")
                 continue
             try:
-                fd, info = _open_target(root_fd, row["path"])
+                fd, info, ancestors = _open_target(root_fd, row["path"])
             except (ProbeError, OSError, ValueError) as exc:
                 result_rows[index] = _row(row, UNVERIFIED, "unverified", f"target not usable: {type(exc).__name__}")
                 continue
-            opened.append(fd)
+            opened.extend([fd, *ancestors])
             wanted_dir = row["check"] in ("rwx-dir",) or row["kind"] == "dir"
             if wanted_dir != stat.S_ISDIR(info.st_mode) or (not wanted_dir and not stat.S_ISREG(info.st_mode)):
                 result_rows[index] = _row(row, MISMATCH, "wrong-type", "restored object type differs from contract")
@@ -321,16 +337,16 @@ def probe(restored_root: Path | str, contract: Mapping[str, Any], *, identities:
                 ok = info.st_uid == 0 and not (stat.S_IMODE(info.st_mode) & 0o077)
                 result_rows[index] = _row(row, MATCH if ok else MISMATCH, "root-only" if ok else "not-root-only")
                 continue
-            jobs.setdefault(row["identity"], []).append((index, row["check"], fd))
+            jobs.setdefault(row["identity"], []).append((index, row["check"], fd, tuple(ancestors)))
         keep = set(opened) | {root_fd}
         for name, items in jobs.items():
             outcome = _run_identity(identities[name], items, keep, timeout)
             if not outcome["ok"]:
-                for index, _, _ in items:
+                for index, *_ in items:
                     result_rows[index] = _row(rows_in[index], UNVERIFIED, "unverified", f"probe child failed: {outcome['error']}")
                 continue
             got = {entry[0]: entry for entry in outcome["results"]}
-            for index, _, _ in items:
+            for index, *_ in items:
                 row = rows_in[index]
                 entry = got.get(index)
                 if entry is None or entry[1] == "error":
@@ -340,6 +356,8 @@ def probe(restored_root: Path | str, contract: Mapping[str, Any], *, identities:
                     result_rows[index] = _row(row, MATCH, entry[1])
                 else:
                     result_rows[index] = _row(row, OVER if row["expected"] == "deny" else MISMATCH, entry[1])
+                if row["expected"] == "allow" and entry is not None and len(entry) > 3:
+                    result_rows[index]["ancestors_traversable"] = bool(entry[3])
     finally:
         for fd in opened:
             os.close(fd)
@@ -363,4 +381,5 @@ def _summarize(rows: list[dict[str, Any]], privileged: bool, collisions: list[li
     counts = {name: sum(1 for row in rows if row["status"] == name) for name in (MATCH, MISMATCH, OVER, UNVERIFIED, NA)}
     return {"schema": SCHEMA, "privileged": privileged, "results": rows, "disposition": disposition,
             "counts": counts, "collisions": collisions, "unverified_identities": dict(unverified),
-            "limits": list(LIMITS)}
+            "limits": list(LIMITS), "supplementary_groups": SUPPLEMENTARY_GROUPS,
+            "ancestor_traversal": ANCESTOR_TRAVERSAL}
