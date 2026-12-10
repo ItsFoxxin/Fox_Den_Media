@@ -1,6 +1,6 @@
 # Fox Den Media — consolidated NAS acceptance checklist
 
-**Prepared:** 2026-11-07. **Synchronized/reviewed dev SHA:** 7c944988d737f42a0d1bc724bb7748a065ae3bc9 (CI Phase 2; original plan baseline 60cce4e7e4cd73ca20f467af3f9f9e4b84f524f6). **Release metadata:** 0.9.3. **Older Test57 SHA:** 6c7f4b11a7a6978162057922d788fd9a85fb2d78 (0.9.1). **Release status: NO-GO pending new NAS rehearsal.**
+**Prepared:** 2026-11-07; **reconciled 2026-12-10** against observed dev `a43caa1f8e5ca399b2d6acfc7825f7bbd12da97a`. **Release metadata at that head:** 0.11.1 (the 0.9.3 snapshot, 7c944988, is historical). The owner-approved test SHA is frozen at A01, not here; the recovery sequence is in [recovery acceptance sequence](recovery-acceptance-sequence.md). Original plan baseline 60cce4e7e4cd73ca20f467af3f9f9e4b84f524f6. **Older Test57 SHA:** 6c7f4b11a7a6978162057922d788fd9a85fb2d78 (0.9.1). **Release status: NO-GO pending new NAS rehearsal.**
 
 **Scope and consent:** Documentation only. Do not run these steps without separate authorization; never modify existing Test57, Test51 or production projects, writable state, credentials, NAS networks or services. Use a NEW uniquely named Compose project, approved isolated copies/synthetic fixtures, private credentials, unique ports and separate backups. No merge/deploy/cutover authorization is implied.
 
