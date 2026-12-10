@@ -23,6 +23,7 @@ import shutil
 import subprocess
 import sys
 import textwrap
+import warnings
 from pathlib import Path
 
 import pytest
@@ -52,15 +53,15 @@ def _compose_version() -> tuple[int, ...] | None:
 
 
 def _clean_env() -> dict[str, str]:
-    """Process environment without anything Compose would interpret (no ambient project/profile)."""
-    env = {k: v for k, v in os.environ.items() if not k.startswith(("COMPOSE_", "DOCKER_HOST", "FOXDEN_", "WIREGUARD_"))}
-    env["DOCKER_CONFIG"] = env.get("DOCKER_CONFIG", str(Path.home() / ".docker"))
-    return env
+    """The same allow-list environment the module uses (no ambient COMPOSE_*, QBIT_*, TZ, ...)."""
+    return rc.scrubbed_environment()
 
 
 COMPOSE_VERSION = _compose_version()
-pytestmark = pytest.mark.skipif(COMPOSE_VERSION is None or COMPOSE_VERSION < MIN_COMPOSE,
-                                reason=f"docker compose >= {'.'.join(map(str, MIN_COMPOSE))} not available")
+COMPOSE_OK = COMPOSE_VERSION is not None and COMPOSE_VERSION >= MIN_COMPOSE
+# GitHub Actions sets CI=true. In CI (or when FOXDEN_REQUIRE_COMPOSE=1) a missing or too-old Compose
+# FAILS test_k0 instead of silently skipping the whole K-series.
+COMPOSE_REQUIRED = os.environ.get("CI") == "true" or os.environ.get("FOXDEN_REQUIRE_COMPOSE") == "1"
 
 
 class Rig:
@@ -117,8 +118,17 @@ class Rig:
         return ri.verify_compose_model(model, expected_project=self.project, rehearsal_root=self.root, **kw)
 
 
+def test_k0_compose_is_available_where_required():
+    if not COMPOSE_REQUIRED and not COMPOSE_OK:
+        pytest.skip(f"docker compose >= {'.'.join(map(str, MIN_COMPOSE))} not available (not required here)")
+    assert COMPOSE_OK, f"docker compose >= {'.'.join(map(str, MIN_COMPOSE))} is required in CI; found {COMPOSE_VERSION}"
+    warnings.warn(f"K-series ran with docker compose {'.'.join(map(str, COMPOSE_VERSION))}", stacklevel=1)
+
+
 @pytest.fixture(scope="module")
 def rig(tmp_path_factory) -> Rig:
+    if not COMPOSE_OK:
+        pytest.skip("docker compose unavailable or older than the minimum; test_k0 fails this in CI")
     return Rig(tmp_path_factory.mktemp("k-series"))
 
 
@@ -127,7 +137,7 @@ def codes(report: ri.ModelReport) -> set[str]:
 
 
 # K1: positive rehearsal model ------------------------------------------------------------------
-def test_k1_compose_version_recorded(record_property):
+def test_k1_compose_version_recorded(rig, record_property):
     record_property("compose_version", ".".join(map(str, COMPOSE_VERSION)))
 
 
@@ -500,6 +510,114 @@ def test_k7_teardown_plan_refuses_production_named_or_mismatched_marker(rig):
     assert not ri.teardown_plan(root, PROJECT, "ab12cd34ef", {"p": root}).ok  # overlaps production declaration
 
 
-def test_k7_no_module_in_this_package_executes_teardown():
-    source = (ROOT / "scripts" / "rehearsal_compose.py").read_text(encoding="utf-8")
-    assert '"down"' not in source and "'down'" not in source and "rmtree" not in source and ".unlink(" not in source
+def test_k7_no_rehearsal_module_executes_teardown_or_runs_other_docker_commands():
+    for path in sorted((ROOT / "scripts").glob("rehearsal_*.py")):
+        source = path.read_text(encoding="utf-8")
+        if path.name == "rehearsal_compose.py":
+            assert "rmtree" not in source and ".unlink(" not in source and ".rmdir(" not in source
+        runs = [line for line in source.splitlines() if "subprocess.run(" in line or "Popen(" in line or "os.system(" in line]
+        assert len(runs) <= (1 if path.name == "rehearsal_compose.py" else 0), (path.name, runs)
+    compose_src = (ROOT / "scripts" / "rehearsal_compose.py").read_text(encoding="utf-8")
+    assert '"down"' not in compose_src and "'down'" not in compose_src and '"config", "--format", "json"' in compose_src
+
+
+# K8: review F-1..F-7 -------------------------------------------------------------------------------
+def test_k8_shell_variables_cannot_override_the_env_file(rig, monkeypatch):
+    assert set(rc.scrubbed_environment()) <= set(rc.ENV_ALLOW_LIST)
+    for name, value in {"QBIT_WEB_PORT": "8081", "QBIT_BIND_IP": "0.0.0.0", "FOXDEN_PORT": "8080",
+                        "TORRENT_DATA_PATH": "/etc", "TZ": "Mars/Base", "MUSIC_CONFIG_PATH": "/etc"}.items():
+        monkeypatch.setenv(name, value)
+    model = rc.render_effective_model(PROJECT, rig.env_path, [COMPOSE_FILE], profiles=ALL_PROFILES)
+    assert full(rig, model)["result"] == "pass"
+    gluetun_ports = model["services"]["gluetun"]["ports"]
+    assert (gluetun_ports[0]["host_ip"], int(gluetun_ports[0]["published"])) == ("127.0.0.1", rig.env.ports["QBIT_WEB_PORT"])
+
+
+NETWORK_CASES = {
+    "macvlan": "networks:\n  lan: {driver: macvlan, driver_opts: {parent: eth0}}\n",
+    "host-driver": "networks:\n  lan: {driver: host}\n",
+    "lan-subnet": "networks:\n  lan:\n    ipam:\n      config: [{subnet: 192.168.1.0/24}]\n",
+    "bridge-opts": "networks:\n  lan: {driver: bridge, driver_opts: {com.docker.network.bridge.name: br-prod}}\n",
+}
+
+
+@pytest.mark.parametrize("case", sorted(NETWORK_CASES))
+def test_k8_network_declarations_are_refused(rig, case):
+    override = PROBE + "    networks: [lan]\n" + NETWORK_CASES[case]
+    report = full(rig, rig.render(override=override), expected_services=None)
+    assert report["result"] == "fail" and full_codes(report) & {"network-driver", "network-driver-opts", "network-ipam"}, full_codes(report)
+
+
+@pytest.mark.parametrize("opt,code", [("label=disable", "security-opt-not-allowed"), ("no-new-privileges:false", "security-opt-not-allowed"),
+                                      ("seccomp=/etc/custom.json", "security-opt-not-allowed"), ("apparmor=unconfined", "security-opt-unconfined"),
+                                      ("systempaths=unconfined", "security-opt-unconfined")])
+def test_k8_security_opt_variants(rig, opt, code):
+    report = full(rig, rig.render(override=PROBE + "    security_opt: ['%s']\n" % opt), expected_services=None)
+    assert code in full_codes(report) or "security-opt-not-allowed" in full_codes(report)
+    assert report["result"] == "fail"
+
+
+@pytest.mark.parametrize("opts", ["{type: nfs, o: 'addr=10.0.0.5', device: ROOT/synthetic/x}",
+                                  "{type: none, o: 'bind,rw,suid', device: ROOT/synthetic/x}",
+                                  "{type: none, o: bind, device: ROOT/synthetic/x, extra: y}"])
+def test_k8_volume_driver_options_are_restricted(rig, opts):
+    override = PROBE + "    volumes: ['vol:/d']\nvolumes:\n  vol: {driver_opts: %s}\n" % opts
+    report = full(rig, rig.render(override=override), expected_services=None)
+    assert report["result"] == "fail" and full_codes(report) & {"volume-driver-opts-type", "volume-driver-opts-o", "volume-driver-opts-key"}
+
+
+def test_k8_bind_propagation_and_modes(rig):
+    shared = PROBE + "    volumes:\n      - {type: bind, source: ROOT/synthetic/music-library, target: /d, bind: {propagation: rshared}}\n"
+    assert "bind-propagation" in full_codes(full(rig, rig.render(override=shared), expected_services=None))
+    private = PROBE + "    volumes:\n      - {type: bind, source: ROOT/synthetic/music-library, target: /d, bind: {propagation: rprivate}}\n"
+    assert full(rig, rig.render(override=private), expected_services=None)["result"] == "pass"
+
+
+def test_k8_build_context_is_constrained(rig):
+    outside = "services:\n  probe:\n    build: {context: /etc}\n"
+    report = full(rig, rig.render(override=outside), expected_services=None)
+    assert "build-context-outside" in full_codes(report)
+    inside = "services:\n  probe:\n    image: busybox:1\n    build: {context: ROOT/synthetic}\n"
+    assert "build-context-outside" not in full_codes(full(rig, rig.render(override=inside), expected_services=None))
+
+
+def test_k8_environment_values_overlapping_production_are_refused(rig):
+    override = PROBE + "    environment: {SOME_FILE: PROD/secrets/key}\n"
+    assert "environment-production-path" in full_codes(full(rig, rig.render(override=override), expected_services=None))
+    benign = PROBE + "    environment: {CONFIG_DIR: /config}\n"
+    assert full(rig, rig.render(override=benign), expected_services=None)["result"] == "pass"
+
+
+def test_k8_result_pass_never_reads_as_isolated(rig):
+    report = full(rig, rig.render())
+    assert report["result"] == "pass"
+    assert report["outbound_isolation_established"] is False and "NOT established" in report["verdict"]
+    assert "isolation_verified" not in report
+
+
+def test_k8_secret_sourced_from_environment_is_refused(rig):
+    model = rig.render()
+    model["secrets"] = {"s": {"environment": "SOME_VAR"}}
+    assert "secret-from-environment" in full_codes(full(rig, model))
+
+
+def _fake_docker(tmp: Path, body: str, code: int) -> Path:
+    bin_dir = tmp / f"fakebin{code}{abs(hash(body)) % 1000}"
+    bin_dir.mkdir()
+    script = bin_dir / "docker"
+    script.write_text("#!/bin/sh\ncat <<'EOF'\n" + body + "\nEOF\nexit %d\n" % code, encoding="utf-8")
+    script.chmod(0o755)
+    return bin_dir
+
+
+def test_k8_nonzero_render_exit_is_refused_even_with_valid_json(rig, monkeypatch):
+    monkeypatch.setenv("PATH", str(_fake_docker(rig.tmp, json.dumps({"name": PROJECT, "services": {"a": {"image": "x"}}}), 1)))
+    with pytest.raises(rc.ComposeModelError, match="exit 1"):
+        rc.render_effective_model(PROJECT, rig.env_path, [COMPOSE_FILE])
+
+
+@pytest.mark.parametrize("body", ['{"name": "x", "services": {}}', "[]", '{"name": "x"}'])
+def test_k8_model_without_services_is_refused(rig, monkeypatch, body):
+    monkeypatch.setenv("PATH", str(_fake_docker(rig.tmp, body, 0)))
+    with pytest.raises(rc.ComposeModelError, match="no services|valid JSON"):
+        rc.render_effective_model(PROJECT, rig.env_path, [COMPOSE_FILE])

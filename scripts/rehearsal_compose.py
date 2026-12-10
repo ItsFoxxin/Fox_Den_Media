@@ -14,6 +14,10 @@ module adds, without editing that file:
 * ``verify_rehearsal_compose``: both layers plus sanitized evidence, including an explicit
   ``outbound_isolation`` statement. Loopback port binds do NOT establish outbound isolation.
 
+Bind mode policy: read-only vs writable is reported by the model but not constrained (rehearsal data
+roots are writable by design); bind propagation must be unset or rprivate. Build contexts must be under
+the repository or the rehearsal root. Environment: only ``ENV_ALLOW_LIST`` reaches Compose.
+
 Nothing here starts containers, removes resources or tears anything down.
 """
 from __future__ import annotations
@@ -55,11 +59,13 @@ class ComposeModelError(Exception):
     """The effective model could not be obtained. Never echoes paths, stderr bodies or env values."""
 
 
-def scrubbed_environment(extra: Mapping[str, str] | None = None) -> dict[str, str]:
-    env = {k: v for k, v in os.environ.items()
-           if not k.startswith(("COMPOSE_", "DOCKER_HOST", "DOCKER_CONTEXT", "FOXDEN_", "WIREGUARD_"))}
-    env.update(extra or {})
-    return env
+# Only these variables reach `docker compose`. Everything else (COMPOSE_*, QBIT_*, MUSIC_*, TZ, ...) is
+# dropped, so the rendered model depends on the explicit --env-file and nothing in the caller's shell.
+ENV_ALLOW_LIST = ("PATH", "HOME", "DOCKER_CONFIG", "LANG", "LC_ALL", "TMPDIR")
+
+
+def scrubbed_environment() -> dict[str, str]:
+    return {k: os.environ[k] for k in ENV_ALLOW_LIST if k in os.environ}
 
 
 def render_effective_model(project_name: str, env_file: str | os.PathLike[str],
@@ -103,9 +109,23 @@ def _published(svc: Mapping[str, Any]) -> list[tuple[str, int]]:
     return out
 
 
+REPO_ROOT = Path(__file__).resolve().parent.parent
+_ALLOWED_SECURITY_OPT = frozenset({"no-new-privileges", "no-new-privileges:true", "no-new-privileges=true"})
+_ALLOWED_PROPAGATION = frozenset({"", "rprivate"})
+
+
+def _under(path: str, base: str | os.PathLike[str]) -> bool:
+    try:
+        parts, base_parts = ri._fold_parts(path), ri._fold_parts(base)
+    except IsolationError:
+        return False
+    return parts[:len(base_parts)] == base_parts
+
+
 def supplemental_violations(model: Mapping[str, Any], *, rehearsal_root: str | os.PathLike[str],
                             expected_services: frozenset[str] | None = EXPECTED_SERVICES,
-                            production_paths: Mapping[str, str | os.PathLike[str]] | None = None) -> list[Violation]:
+                            production_paths: Mapping[str, str | os.PathLike[str]] | None = None,
+                            repo_root: str | os.PathLike[str] = REPO_ROOT) -> list[Violation]:
     found: list[Violation] = []
     add = lambda code, service, detail: found.append(Violation(code, service, detail))  # noqa: E731
     for key in sorted(set(model) - ALLOWED_TOP_LEVEL_KEYS):
@@ -125,15 +145,55 @@ def supplemental_violations(model: Mapping[str, Any], *, rehearsal_root: str | o
         for dep in (svc.get("depends_on") or {}):
             if dep not in services:
                 add("dependency-unexpected", name, f"depends_on references {dep!r}, which is not in the model.")
+        for opt in svc.get("security_opt") or []:
+            if str(opt).strip().lower() not in _ALLOWED_SECURITY_OPT:
+                add("security-opt-not-allowed", name, "Only no-new-privileges:true is allowed in security_opt.")
+        build = svc.get("build")
+        if build:
+            context = build.get("context") if isinstance(build, Mapping) else build
+            if not isinstance(context, str) or not os.path.isabs(context) or not (
+                    _under(context, repo_root) or _under(context, rehearsal_root)):
+                add("build-context-outside", name, "Build context is not under the repository or the rehearsal root.")
+        for key, value in sorted((svc.get("environment") or {}).items()) if isinstance(svc.get("environment"), Mapping) else []:
+            if isinstance(value, str) and value.startswith("/") and production_paths:
+                try:
+                    vparts = ri._fold_parts(value)
+                except IsolationError:
+                    continue
+                for pname, pval in production_paths.items():
+                    if ri._relation(vparts, ri._fold_parts(pval)):
+                        add("environment-production-path", name, f"Environment {key} holds a path overlapping production path {pname}.")
         own = _published(svc)
         for _host_ip, published in own:
             if published in seen_ports:
                 add("port-duplicate", name, f"Host port {published} is also published by {seen_ports[published]}.")
             else:
                 seen_ports[published] = name
+        for item in svc.get("volumes") or []:
+            if isinstance(item, Mapping) and item.get("type") == "bind":
+                if str((item.get("bind") or {}).get("propagation") or "") not in _ALLOWED_PROPAGATION:
+                    add("bind-propagation", name, "Bind propagation other than rprivate is not allowed.")
         for mount in ri._volume_entries(svc.get("volumes")):
             if mount["type"] == "bind" and not str(mount["target"] or "").startswith("/"):
                 add("bind-target-relative", name, "Bind mount target is not an absolute container path.")
+    for key, net in sorted((model.get("networks") or {}).items()):
+        if not isinstance(net, Mapping):
+            continue
+        if net.get("driver") not in (None, "", "bridge"):
+            add("network-driver", "-", f"Network {key} uses driver {net.get('driver')!r}; only bridge is allowed.")
+        if net.get("driver_opts"):
+            add("network-driver-opts", "-", f"Network {key} sets driver options.")
+        if (net.get("ipam") or {}).get("config") or (net.get("ipam") or {}).get("driver") not in (None, "", "default"):
+            add("network-ipam", "-", f"Network {key} declares its own IP address management (subnets/gateways).")
+    for key, vol in sorted((model.get("volumes") or {}).items()):
+        opts = vol.get("driver_opts") if isinstance(vol, Mapping) else None
+        if isinstance(opts, Mapping) and opts:
+            if opts.get("type") != "none":
+                add("volume-driver-opts-type", "-", f"Volume {key} driver option type must be 'none'.")
+            if set(str(opts.get("o", "")).split(",")) - {"bind", "rbind"}:
+                add("volume-driver-opts-o", "-", f"Volume {key} driver option o must be bind or rbind only.")
+            if set(opts) - {"type", "o", "device"}:
+                add("volume-driver-opts-key", "-", f"Volume {key} has unexpected driver options.")
     for key, secret in sorted((model.get("secrets") or {}).items()):
         if isinstance(secret, Mapping) and secret.get("environment"):
             add("secret-from-environment", "-", f"Secret {key} is sourced from the process environment.")
@@ -181,7 +241,10 @@ def verify_rehearsal_compose(model: Mapping[str, Any], *, project_name: str, reh
     status = 1 if report["violations"] else (0 if base.verified else 3)
     report.update({"schema": SCHEMA, "exit_status": status,
                    "result": "fail" if status == 1 else ("pass" if status == 0 else "incomplete"),
-                   "supplemental_checks": True, "outbound_isolation": outbound_statement(model)})
+                   "supplemental_checks": True, "outbound_isolation": outbound_statement(model),
+                   "outbound_isolation_established": False,
+                   "verdict": ("model checks " + ("passed" if status == 0 else "did not pass")
+                               + "; outbound network isolation is NOT established by this verification")})
     return report
 
 
@@ -218,6 +281,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     except (IsolationError, ValueError) as exc:
         return _cli_error(str(exc), EXIT_USAGE)
     print(json.dumps(report, indent=2, sort_keys=True))
+    print("rehearsal-compose: " + report["verdict"], file=sys.stderr)
     return int(report["exit_status"])
 
 
