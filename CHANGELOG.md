@@ -1,6 +1,17 @@
 # Changelog
 
-## 0.10.5 - 2026-12-09
+## 0.11.3 - 2026-12-10
+
+### Fixed
+
+- Fixes #136: `restore-rehearsal` and `rollback-rehearsal` checked only that the destination was empty. They now refuse symlinked path components and destinations that equal, contain or sit inside production role paths, the backup directory or the report path. `--execute` requires `--production-env` (the production env file, read-only use) and refuses a production env that declares no role paths; a dry run only warns. Reports gain an `isolation` block that never claims `isolation_verified` or operational acceptance. The NAS acceptance documents now show `--production-env` on the restore and rollback commands.
+
+### Validation and rollback
+
+- Synthetic tests in `tests/platform/test_rehearsal_isolation_restore.py` cover the overlap, symlink, missing-declaration and CLI cases. They are not operational NAS acceptance.
+- Roll back through a separately reviewed source revision; no runtime image, NAS state or production service changes.
+
+## 0.11.2 - 2026-12-10
 
 ### Fixed
 
@@ -10,6 +21,35 @@
 
 - Synthetic integration tests replay the reproduction cases (13 of the original 14 fail against the previous implementation); no Docker, NAS or real credentials were used. `isolation_verified` stays false until the effective Compose model verifier exists; operational acceptance is not granted.
 - Roll back through a separately reviewed source revision; no runtime image, NAS state or production service changes.
+
+## 0.11.1 - 2026-12-09
+
+### Fixed
+
+- Fixes #131: Upgrade `libc6`, `libc-bin`, `bsdutils`, `libblkid1`, `libmount1`, `libsmartcols1`, `libuuid1`, `mount`, `util-linux` and `util-linux-extra` in the Portal, Media and Music Bookworm images to the Debian-fixed versions (glibc 2.36-9+deb12u15 for CVE-2026-136270; util-linux 2.38.1-5+deb12u4, bsdutils 1:2.38.1-5+deb12u4, for CVE-2026-53613) by extending the existing explicitly scoped `--only-upgrade` step, failing the build when a fixed version is unavailable. These are the ten fixable HIGH Trivy rows per image recorded under Issue #76 as existing exposure in the #120 reconciliation; no base-image migration and no unrelated package upgrade is made. Issue #76 remains open as the vulnerability-disposition gate.
+
+### Validation and rollback
+
+- Hosted CI builds the real images; a same-database comparison of the dev baseline against this change is produced by the evidence-only workflow and reported on the pull request. No finding is accepted, excepted or disposed of by this change.
+- Roll back through a separately reviewed source revision to the previous Dockerfiles; no data, NAS state or production service changes.
+
+## 0.11.0 - 2026-12-09
+
+### Added
+
+- Native Restic recovery (#113, B-04) now records and verifies file metadata. New backups write manifest `foxden-restic-manifest/2` with a canonical per-dataset metadata record (type, mode, uid/gid, exact nanosecond mtime, hard-link groups, directories including empty ones, POSIX ACLs and user/trusted/security extended attributes); the snapshot headers and the restored tree are compared against it and every difference is a named-field mismatch that fails the restore. Historical `/1` manifests still restore unchanged and report `metadata_fidelity: not-recorded`.
+- Restore takes an explicit privilege contract: `--privileged-restore` (root, root-owned `0700` destination, root-trusted Restic binary and code checked before execution) or `--accept-unprivileged-restore` (no ownership applied; result is limited and never full acceptance). The destination capability probe runs before Restic writes, and names that collide under casefold/Unicode normalization are refused.
+- Restore evidence records `metadata_fidelity` and `metadata_acceptance`. Declared limits are labels, not waivers: they cannot conceal integrity failures, real mismatches, missing required capabilities or required evidence, and a limited result is never `verified` or operational acceptance.
+
+### Changed
+
+- The 64 MiB manifest cap is unchanged but is now enforced before any snapshot exists: backup runs the built manifest through the restore parser and refuses an oversize or unrestorable manifest with size, cap and per-dataset entry diagnostics; nothing is truncated.
+- Protected-name exclusion matching is case- and Unicode-normalization-insensitive. Layer-1 snapshot times accept any explicit UTC offset.
+
+### Validation and rollback
+
+- Genuine-Restic (distro 0.16.4) tests run in CI as an unprivileged user, and the metadata module runs as root with the privileged gate. NOT EXERCISED: Restic 0.20.0 and other versions, filesystems without ACL/xattr/case-sensitivity support (simulated only), UGOS/Samba/NFS share ACL layers, and any NAS. No operational acceptance is granted; B-04 acceptance stays open.
+- Roll back through a separately reviewed source revision; existing `/2` snapshots would then be unreadable by the older restore, `/1` snapshots are unaffected. No runtime image, NAS state or production service changes.
 
 ## 0.10.4 - 2026-12-09
 

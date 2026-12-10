@@ -31,14 +31,19 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterator
 
+import foxden as _foxden_module
+import migration as _migration_module
+import recovery_metadata as rmeta
+import restic_safety as _safety_module
 from foxden import ConfigError, load_env
 from migration import (BACKUP_ROLES, LARGE_DATA_ROLES, MODE_INVENTORY_ROLES, PATH_ROLES,
                        backup_coverage_plan, coverage_classification, large_data_roles_for,
                        resolve_source_identity)
-from restic_safety import (GLOB_CHARS, IMAGE_RE, MANIFEST_NAME, MANIFEST_SCHEMA, MAX_MANIFEST_BYTES,
-                           REFERENCE_RE, bind_roles, canonical_abs, canonical_rel, check_exclusion,
-                           file_identity, overlaps, parse_inventory, parse_manifest, sha256_of,
-                           trusted_parent, validate_exclusion_record, validate_inventory)
+from restic_safety import (GLOB_CHARS, IMAGE_RE, MANIFEST_NAME, MANIFEST_SCHEMA_V2, MAX_MANIFEST_BYTES,
+                           REFERENCE_RE, acl_text_to_xattr, bind_roles, canonical_abs, canonical_rel,
+                           check_exclusion, file_identity, overlaps, parse_inventory, parse_manifest,
+                           sha256_of, snapshot_mtimes, trusted_parent, validate_exclusion_record,
+                           validate_inventory, validate_metadata)
 
 SUPPORTED_MIN = (0, 16, 0)          # repository format 2 + compression, `restore --verify`, `dump -a tar`
 SUPPORTED_MAX_EXCLUSIVE = (1, 0, 0)  # an unreviewed major version is refused
@@ -61,12 +66,26 @@ EXTERNAL_WRITER_GROUPS = ("external-writers", "scheduled-writers")
 # Pending or staged work must never be excluded, even with an approval.
 NO_EXCLUSION_ROLES = {"music-staging", "music-downloads"}
 METADATA_LIMITATIONS = (
-    "Restic preserves mode, timestamps and, where permitted, ownership and extended attributes; "
-    "restoring ownership needs root and was not verified.",
-    "NAS-specific ACLs, extended attributes and effective access behaviour are not verified "
-    "(comprehensive metadata fidelity remains B-04).",
-    "Restoration verification covers content, size, mode and directory structure only.",
+    "Manifest /2 snapshots record and verify mode (including setuid/setgid/sticky), numeric ownership, "
+    "POSIX ACLs, user extended attributes, hard links, empty directories and nanosecond timestamps; "
+    "ownership and trusted.*/security.* attributes need a privileged backup and restore.",
+    "Not verified by this tool: NAS share-level ACL layers, Samba/NFS mappings, SELinux, file "
+    "capabilities, chattr attributes and sparse files (UNVERIFIED until owner-run NAS tests).",
+    "Effective service access (per-UID/GID behaviour through the real mounts) is not verified here.",
+    "Manifest /1 snapshots carry no metadata record: metadata fidelity is reported as not-recorded.",
 )
+METADATA_FIDELITIES = ("verified", "verified-with-declared-limits", "mismatch", "not-run", "not-recorded")
+
+
+class MetadataMismatch(ConfigError):
+    """Restored metadata differs from the recorded metadata (content may still match)."""
+
+
+def _fields(result: Any, limit: int = 8) -> str:
+    """Named fields only (never ACL/xattr values, never full paths of every entry)."""
+    names = sorted({item.field.split(":", 1)[0] if item.sensitive else item.field for item in result.mismatches})
+    return "differing fields: " + ", ".join(names[:limit]) + (" ..." if len(names) > limit else "") + \
+        f"; {len(result.mismatches)} difference(s)"
 
 
 def _checkpoint(name: str) -> None:
@@ -170,6 +189,7 @@ class Evidence:
             "started_at": _stamp(), "outcome": "in-progress",
             "dispositions": {phase: {"status": "pending", "at": None} for phase in PHASES},
             "metadata_limitations": list(METADATA_LIMITATIONS),
+            "metadata_fidelity": "not-run",
             "notes": ["Operator declarations are recorded as declarations, not as observed facts.",
                       "Operational acceptance is owner-controlled and is never granted by this tool."],
         }
@@ -406,6 +426,8 @@ def validate_binary(raw: Any) -> Path:
     if path.stat().st_mode & (stat.S_IWGRP | stat.S_IWOTH):
         raise ConfigError("The Restic executable must not be group- or world-writable.")
     trusted_parent(path, "The Restic executable")
+    if os.geteuid() == 0:  # before the binary is ever executed as root (version check, repository open)
+        _require_protected_path(path, "The Restic executable")
     return path
 
 
@@ -751,12 +773,71 @@ def _find_snapshot(restic: Restic, tag: str, short: Any) -> dict[str, Any]:
     return record
 
 
-def verify_snapshot_content(restic: Restic, snapshot_id: str, manifest: dict[str, Any], lock: bool) -> None:
-    """Hash the bytes Restic actually stored (streamed tar dumps) and compare with the manifest."""
+def _expected_pax(item: dict[str, Any], privileged_record: bool) -> dict[str, bytes]:
+    """The PAX records Restic must have stored for a manifest entry (names mapped to raw bytes)."""
+    expected: dict[str, bytes] = {}
+    for name, value in item["xattrs"].items():
+        expected["SCHILY.xattr." + name] = bytes.fromhex(value)
+    if privileged_record:
+        for name, value in item["priv_xattrs"].items():
+            expected["SCHILY.xattr." + name] = bytes.fromhex(value)
+    return expected
+
+
+def _check_member_metadata(member: tarfile.TarInfo, item: dict[str, Any], privileged_record: bool,
+                           times: dict[str, int], full: str) -> list[str]:
+    """Layer 1: stored tar header vs manifest metadata. Returns the differing field names only."""
+    wrong: list[str] = []
+    if (member.mode & 0o7777) != item["mode"]:
+        wrong.append("mode")
+    if (member.uid, member.gid) != (item["uid"], item["gid"]):
+        wrong.append("uid/gid")
+    if times.get(full) != item["mtime_ns"]:
+        wrong.append("mtime_ns")
+    pax = member.pax_headers
+    for key, want in (("SCHILY.acl.access", item["acl_access"]), ("SCHILY.acl.default", item["acl_default"])):
+        have = pax.get(key)
+        try:
+            actual = acl_text_to_xattr(have) if have is not None else None
+        except ConfigError:
+            actual = "unparseable"
+        if actual != want:
+            wrong.append("acl_" + key.rsplit(".", 1)[1])
+    stored = {k: v.encode("utf-8", "surrogateescape") for k, v in pax.items() if k.startswith("SCHILY.xattr.")}
+    expected = _expected_pax(item, privileged_record)
+    relevant = {k: v for k, v in stored.items()
+                if k[len("SCHILY.xattr."):].startswith("user.") or
+                (privileged_record and k[len("SCHILY.xattr."):].startswith(("trusted.", "security.")))}
+    if relevant != expected:
+        wrong.append("xattrs")
+    return wrong
+
+
+def verify_snapshot_content(restic: Restic, snapshot_id: str, manifest: dict[str, Any], lock: bool, *,
+                            roles: set[str] | None = None, content: bool = True) -> dict[str, Any]:
+    """Hash the bytes Restic actually stored (streamed tar dumps) and compare with the manifest.
+
+    For a /2 manifest the same pass also compares the stored metadata (layer 1: numeric ownership,
+    full mode, exact nanosecond mtime from ``ls --json --long``, ACLs, xattrs) with the recorded
+    record. ``content=False`` checks structure and metadata only (used before a restore).
+    Returns a summary; any difference raises (fail closed).
+    """
+    recorded = "metadata" in manifest
+    times: dict[str, int] = {}
+    if recorded:
+        proc = restic.run(["ls", "--json", "--long", snapshot_id], lock=lock)
+        if proc.returncode != 0:
+            raise restic.fail(proc, "snapshot listing")
+        times = snapshot_mtimes(proc.stdout)
+    checked = 0
     for name, role in sorted(manifest["roles"].items()):
+        if roles is not None and name not in roles:
+            continue
         root = role["path"]
+        records = manifest["metadata"][name] if recorded else None
         seen_files: set[str] = set()
         seen_dirs: set[str] = {""}
+        differing: set[str] = set()
         with restic.stream(["dump", "-a", "tar", snapshot_id, root], lock) as proc:
             try:
                 with tarfile.open(fileobj=proc.stdout, mode="r|") as tar:
@@ -769,6 +850,10 @@ def verify_snapshot_content(restic: Restic, snapshot_id: str, manifest: dict[str
                             if rel in seen_dirs and rel:
                                 raise ConfigError(f"Snapshot content for {name} has a duplicate directory.")
                             seen_dirs.add(rel)
+                            if recorded and rel in role["directories"]:
+                                differing.update(_check_member_metadata(
+                                    member, records["entries"][rel], records["privileged"], times, full))
+                                checked += 1
                             continue
                         entry = role["files"].get(rel)
                         if not member.isreg() or entry is None or rel in seen_files:
@@ -778,9 +863,15 @@ def verify_snapshot_content(restic: Restic, snapshot_id: str, manifest: dict[str
                         for block in iter(lambda: stream.read(1024 * 1024), b""):  # type: ignore[union-attr]
                             digest.update(block)
                             size += len(block)
-                        if size != entry["size"] or digest.hexdigest() != entry["sha256"] or \
-                                (member.mode & 0o7777) != entry["mode"]:
+                        if content and (size != entry["size"] or digest.hexdigest() != entry["sha256"] or
+                                        (member.mode & 0o7777) != entry["mode"]):
                             raise ConfigError(f"Snapshot bytes for dataset {name} differ from the manifest.")
+                        if not content and size != entry["size"]:
+                            raise ConfigError(f"Snapshot bytes for dataset {name} differ from the manifest.")
+                        if recorded:
+                            differing.update(_check_member_metadata(
+                                member, records["entries"][rel], records["privileged"], times, full))
+                            checked += 1
                         seen_files.add(rel)
             except tarfile.TarError as exc:
                 with contextlib.suppress(OSError, ValueError):
@@ -795,16 +886,21 @@ def verify_snapshot_content(restic: Restic, snapshot_id: str, manifest: dict[str
                 raise restic.stream_error(proc, "content retrieval")
         if seen_files != set(role["files"]) or seen_dirs != set(role["directories"]):
             raise ConfigError(f"Snapshot content for dataset {name} does not match the manifest.")
-    for item in manifest["deployment_files"]:
-        digest, size = hashlib.sha256(), 0
-        with restic.stream(["dump", snapshot_id, item["path"]], lock) as proc:
-            for block in iter(lambda: proc.stdout.read(1024 * 1024), b""):  # type: ignore[union-attr]
-                digest.update(block)
-                size += len(block)
-            if proc.wait() != 0:
-                raise restic.stream_error(proc, "content retrieval")
-        if size != item["size"] or digest.hexdigest() != item["sha256"]:
-            raise ConfigError("Snapshot bytes of a deployment definition file differ from the manifest.")
+        if differing:
+            raise ConfigError(f"Snapshot metadata for dataset {name} differs from the manifest "
+                              f"(differing fields: {', '.join(sorted(differing))}).")
+    if content and roles is None:
+        for item in manifest["deployment_files"]:
+            digest, size = hashlib.sha256(), 0
+            with restic.stream(["dump", snapshot_id, item["path"]], lock) as proc:
+                for block in iter(lambda: proc.stdout.read(1024 * 1024), b""):  # type: ignore[union-attr]
+                    digest.update(block)
+                    size += len(block)
+                if proc.wait() != 0:
+                    raise restic.stream_error(proc, "content retrieval")
+            if size != item["size"] or digest.hexdigest() != item["sha256"]:
+                raise ConfigError("Snapshot bytes of a deployment definition file differ from the manifest.")
+    return {"layer1_entries_checked": checked, "recorded": recorded}
 
 
 # ---------------------------------------------------------------- backup
@@ -816,6 +912,8 @@ def backup(*, env_file: Path, mode: str, with_jellyfin: bool = False, with_brows
            compression: str = "auto", read_data: bool = False, execute: bool = False,
            quiescence_max_age: timedelta = timedelta(hours=2),
            source_root: Path | None = None) -> Path:
+    if os.geteuid() == 0:  # a root backup records privileged metadata: the code that runs must be protected
+        _require_code_trust()
     if compression not in ("auto", "off", "max"):
         raise ConfigError("Compression must be auto, off or max.")
     if not isinstance(capacity_reserve, int) or isinstance(capacity_reserve, bool) or capacity_reserve < 0:
@@ -952,18 +1050,28 @@ def _backup_preflight(ctx: Context, evidence: Evidence, *, source_commit: str, i
 
 def _build_manifest(ctx: Context, evidence: Evidence) -> dict[str, Any]:
     roles: dict[str, Any] = {}
+    metadata: dict[str, Any] = {}
+    privileged = os.geteuid() == 0
     for role, source in sorted(ctx.sources.items()):
         files, directories = _walk(source, ctx.excluded.get(role, set()))
         roles[role] = {
             "path": str(source), "directories": sorted(directories),
             "files": {rel: {"size": meta["size"], "mode": meta["mode"], "sha256": sha256_of(source / rel)}
                       for rel, meta in sorted(files.items())}}
+        try:
+            metadata[role] = rmeta.capture(source, excluded=ctx.excluded.get(role, set()), privileged=privileged)
+        except rmeta.MetadataError as exc:
+            raise ConfigError(f"Dataset {role} cannot be recorded with its metadata ({exc}); "
+                              "nothing was written.") from None
+    evidence.update(metadata_capture={
+        "schema": MANIFEST_SCHEMA_V2, "privileged_capture": privileged,
+        "unsupported_at_backup": sorted({item for record in metadata.values() for item in record["unsupported"]})})
     deployment = []
     for path in ctx.deployment_files:
         details = path.stat()
         deployment.append({"path": str(path), "size": details.st_size, "mode": stat.S_IMODE(details.st_mode),
                            "sha256": sha256_of(path)})
-    return {"schema": MANIFEST_SCHEMA, "operation_id": evidence.operation_id,
+    return {"schema": MANIFEST_SCHEMA_V2, "operation_id": evidence.operation_id, "metadata": metadata,
             "repository_id": ctx.repo_info["id"], "created_at": _stamp(),
             "source": evidence.data["source"], "deployment": evidence.data["deployment"],
             "coverage": ctx.classification, "roles": roles, "deployment_files": deployment,
@@ -980,14 +1088,52 @@ def _verify_sources_unchanged(ctx: Context, manifest: dict[str, Any]) -> None:
     """
     for role, record in manifest["roles"].items():
         _tree_matches(ctx.sources[role], record, ctx.excluded.get(role, set()), role)
+        if "metadata" in manifest:
+            privileged = manifest["metadata"][role]["privileged"]
+            try:
+                after = rmeta.capture(ctx.sources[role], excluded=ctx.excluded.get(role, set()),
+                                      privileged=privileged)
+                result = rmeta.compare(manifest["metadata"][role], after, rmeta.Policy(
+                    privileged=privileged, accept_unprivileged=True,
+                    declared_limits=frozenset(manifest["metadata"][role]["unsupported"])))
+            except rmeta.MetadataError as exc:
+                raise ConfigError(f"Dataset {role} metadata could not be re-read ({exc}).") from None
+            if result.mismatches:
+                raise ConfigError(f"Dataset {role} metadata changed around snapshot creation "
+                                  f"({_fields(result)}).")
     for item in manifest["deployment_files"]:
         _file_matches(Path(item["path"]), item, "A deployment definition file")
+
+
+def _check_manifest_limits(ctx: Context, manifest: dict[str, Any], raw: bytes) -> None:
+    """Refuse, before any snapshot exists, a manifest that restore would later refuse to read.
+
+    Required metadata is never truncated: the manifest is run through the same strict parser that
+    restore uses, so a snapshot that could not be restored is never created.
+    """
+    counts = {name: len(record.get("entries", ())) if isinstance(record, dict) else 0
+              for name, record in manifest.get("roles", {}).items()}
+    detail = (f"manifest {len(raw)} bytes (cap {MAX_MANIFEST_BYTES}), entries per dataset "
+              + ", ".join(f"{name}={count}" for name, count in sorted(counts.items())))
+    if len(raw) > MAX_MANIFEST_BYTES:
+        raise ConfigError("The recovery manifest with metadata exceeds the size cap; refusing instead of "
+                          f"truncating (nothing was written to the repository). {detail}. Split the "
+                          "dataset, exclude regenerable trees, or back up fewer files per snapshot.")
+    try:
+        parse_manifest(raw, mode=ctx.mode, with_jellyfin=ctx.with_jellyfin, with_browser=ctx.with_browser,
+                       repository_id=ctx.repo_info["id"], group_names=ctx.groups)
+    except ConfigError as exc:
+        raise ConfigError(f"The recovery manifest would not be accepted by restore ({exc}); refusing before "
+                          f"any snapshot is created. {detail}.") from None
 
 
 def _backup_execute(ctx: Context, evidence: Evidence, *, read_data: bool, compression: str) -> None:
     restic = ctx.restic
     manifest = _build_manifest(ctx, evidence)
+    if "metadata" in manifest:
+        validate_metadata(manifest)  # the walk and the metadata capture must describe the same entries
     manifest_bytes = (json.dumps(manifest, indent=2, sort_keys=True) + "\n").encode()
+    _check_manifest_limits(ctx, manifest, manifest_bytes)
     manifest_dir = ctx.workdir / "manifest"
     manifest_dir.mkdir(mode=0o700)
     manifest_path = manifest_dir / MANIFEST_NAME
@@ -1054,9 +1200,11 @@ def _backup_execute(ctx: Context, evidence: Evidence, *, read_data: bool, compre
                                "note": "agreement between snapshot and manifest only, not proof that the "
                                        "original application data was complete"})
     evidence.mark("snapshot_identity_verified", "completed")
-    verify_snapshot_content(restic, snapshot["id"], manifest, True)
+    summary = verify_snapshot_content(restic, snapshot["id"], manifest, True)
     evidence.update(content_verification={"method": "sha256 of Restic-stored bytes (tar dump) vs manifest",
-                                          "result": "matched"})
+                                          "result": "matched"},
+                    metadata_verification={"layer1": "snapshot headers, ACLs, xattrs and exact mtimes matched the "
+                                                     "manifest", "entries_checked": summary["layer1_entries_checked"]})
     evidence.mark("snapshot_content_verified", "completed")
     result = restic.run(["check"] + (["--read-data"] if read_data else []))
     evidence.update(integrity={"level": "read-data" if read_data else "structure",
@@ -1092,13 +1240,109 @@ def _check_destination(raw: Any, protected: list[tuple[Path, str]]) -> Path:
     return path
 
 
+def _check_privilege_mode(privileged: bool, accepted: bool) -> bool:
+    """O-1/O-2: privileged restoration is explicit; unprivileged restoration must be declared."""
+    root = os.geteuid() == 0
+    if privileged and accepted:
+        raise ConfigError("--privileged-restore and --accept-unprivileged-restore contradict each other.")
+    if root and not privileged:
+        raise ConfigError("Running as root requires an explicit --privileged-restore (the restore applies "
+                          "ownership and privileged attributes and trusts only root-owned code). Refusing.")
+    if privileged and not root:
+        raise ConfigError("--privileged-restore requires the effective uid 0. Refusing.")
+    if not root and not accepted:
+        raise ConfigError("An unprivileged restore silently drops ownership and trusted.*/security.* "
+                          "attributes and cannot satisfy full metadata fidelity. Re-run as root with "
+                          "--privileged-restore, or declare the limitation with --accept-unprivileged-restore.")
+    return root
+
+
+def _require_protected_path(path: Path, label: str) -> None:
+    """Root-owned and not group/world-writable, along the whole resolved chain.
+
+    A sticky shared directory (such as /tmp) is acceptable only because every entry below it must
+    itself be root-owned, which the next iteration enforces.
+    """
+    resolved = Path(os.path.realpath(path))
+    for candidate in [resolved, *resolved.parents]:
+        details = os.lstat(candidate)
+        writable = details.st_mode & (stat.S_IWGRP | stat.S_IWOTH)
+        if details.st_uid != 0 or (writable and (candidate == resolved or not details.st_mode & stat.S_ISVTX)):
+            raise ConfigError(f"{label} is not protected from other users (a path component is not "
+                              "root-owned or is group/world-writable); refusing to run privileged.")
+
+
+def _require_code_trust() -> None:
+    """Under root, the recovery code on disk must be protected from other users before anything runs.
+
+    This checks the files the interpreter loaded; it cannot undo code already loaded, and it does not
+    cover the Python interpreter or site-packages (documented residual risk). The Restic binary is
+    checked in ``validate_binary``, before its first execution.
+    """
+    for module in (sys.modules[__name__], _safety_module, rmeta, _migration_module, _foxden_module):
+        _require_protected_path(Path(module.__file__), f"The recovery code ({Path(module.__file__).name})")
+
+
+def _check_privileged_destination(dest: Path) -> None:
+    details = os.lstat(dest)
+    if details.st_uid != 0 or stat.S_IMODE(details.st_mode) != 0o700 or stat.S_ISLNK(details.st_mode):
+        raise ConfigError("A privileged restore destination must be a root-owned directory with mode 0700.")
+
+
+def _metadata_acceptance(fidelity: str, privileged: bool) -> str:
+    """Only a privileged, fully verified restore is full metadata acceptance; limits never qualify."""
+    if fidelity == "verified" and privileged:
+        return "full-metadata-verification"
+    if fidelity == "verified-with-declared-limits":
+        return "limited-not-full-acceptance"
+    if fidelity == "mismatch":
+        return "failed"
+    return "not-established"
+
+
+def _verify_restored_metadata(dest: Path, selected: list[tuple[str, dict[str, Any]]], manifest: dict[str, Any],
+                              privileged: bool, accepted: bool) -> dict[str, Any]:
+    """Layer 2: capture the restored tree and compare with the recorded metadata, dataset by dataset."""
+    results: dict[str, Any] = {}
+    disposition = "verified"
+    problems: list[str] = []
+    skipped: set[str] = set()
+    declared: set[str] = set()
+    for name, role in selected:
+        expected = manifest["metadata"][name]
+        policy = rmeta.Policy(privileged=privileged, accept_unprivileged=accepted,
+                              declared_limits=frozenset(expected["unsupported"]))
+        try:
+            actual = rmeta.capture(dest / role["path"].lstrip("/"), privileged=privileged)
+            result = rmeta.compare(expected, actual, policy)
+        except rmeta.MetadataError as exc:
+            problems.append(f"{name}: restored tree could not be captured ({exc})")
+            disposition = "mismatch"
+            continue
+        results[name] = result.to_evidence(policy)
+        skipped |= set(result.skipped)
+        declared |= set(result.declared)
+        if result.disposition == "mismatch":
+            disposition = "mismatch"
+            problems.append(f"{name}: {_fields(result)}")
+        elif result.disposition != "verified" and disposition == "verified":
+            disposition = result.disposition
+    return {"metadata_fidelity": disposition, "datasets": results, "problems": problems,
+            "unsupported_metadata": sorted(skipped | declared)}
+
+
 def restore(*, env_file: Path | None, mode: str, with_jellyfin: bool = False, with_browser: bool = False,
             restic_binary: Any, repository: Any, expected_repository_id: str, password_file: Any,
             evidence_dir: Path, snapshot_id: str, destination: Any, roles: list[str] | None = None,
-            read_data: bool = False, execute: bool = False, recovery_mapping: Path | None = None) -> Path:
+            read_data: bool = False, execute: bool = False, recovery_mapping: Path | None = None,
+            privileged_restore: bool = False, accept_unprivileged_restore: bool = False) -> Path:
     evidence = None
     ctx = None
+    previous_umask = None
     try:
+        privileged = _check_privilege_mode(privileged_restore, accept_unprivileged_restore)
+        if privileged:
+            _require_code_trust()
         if env_file is None and recovery_mapping is None:
             raise ConfigError("Provide --env (trusted deployment declaration) or --recovery-mapping.")
         values = load_env(env_file.resolve()) if env_file else {}
@@ -1117,6 +1361,8 @@ def restore(*, env_file: Path | None, mode: str, with_jellyfin: bool = False, wi
                       expected_repository_id=expected_repository_id, password_file=password_file,
                       evidence_dir=evidence_dir, backup_mode=False, lock=execute, mapping_file=recovery_mapping)
         evidence.secrets.extend(ctx.secrets)
+        evidence.update(privileged=privileged, ownership_applied=privileged,
+                        restore_privilege={"mode": "privileged" if privileged else "declared-unprivileged"})
         restic = ctx.restic
         lock = execute
         proc = restic.run(["snapshots", "--json", snapshot_id], lock=lock)
@@ -1150,6 +1396,8 @@ def restore(*, env_file: Path | None, mode: str, with_jellyfin: bool = False, wi
             raise ConfigError("The snapshot's recorded paths do not match its manifest.")
         # Complete inventory validation applies to every restore, whatever scope is requested.
         validate_inventory(files, directories, manifest, manifest_path, len(raw_manifest))
+        if "metadata" in manifest:
+            validate_metadata(manifest)
         chosen = sorted(manifest["roles"]) + [DEPLOYMENT_ROLE]
         if roles:
             if not all(isinstance(r, str) for r in roles) or set(roles) - set(chosen) or len(set(roles)) != len(roles):
@@ -1162,6 +1410,11 @@ def restore(*, env_file: Path | None, mode: str, with_jellyfin: bool = False, wi
         protected += [(Path(item["path"]), "a recorded deployment definition file")
                       for item in manifest["deployment_files"]]
         dest = _check_destination(destination, protected)
+        recorded = "metadata" in manifest
+        if not recorded:
+            evidence.update(metadata_fidelity="not-recorded")
+            print("METADATA FIDELITY NOT RECORDED: this snapshot predates manifest /2 and carries no metadata "
+                  "record; ownership, ACLs, xattrs and timestamps cannot be verified.")
         dest_identity = _destination_identity(dest) if dest.exists() else None
         evidence.update(
             deployment=manifest["deployment"], source=manifest["source"],
@@ -1200,11 +1453,35 @@ def restore(*, env_file: Path | None, mode: str, with_jellyfin: bool = False, wi
             print("Plan only: nothing was restored. Re-run with --execute to restore into the empty destination.")
             print(f"Evidence: {evidence.path}")
             return evidence.path
+        if privileged:
+            previous_umask = os.umask(0o077)
         if dest_identity is None:
             os.mkdir(dest, 0o700)
-            dest_identity = _destination_identity(dest)
         selected = [(name, manifest["roles"][name]) for name in chosen if name != DEPLOYMENT_ROLE]
         deployment = manifest["deployment_files"] if DEPLOYMENT_ROLE in chosen else []
+        if recorded and selected:
+            # Layer 1 (stored metadata vs manifest) and the destination capability probe both run before
+            # Restic writes anything into the destination.
+            names = {name for name, _ in selected}
+            layer1 = verify_snapshot_content(restic, snapshot_id, manifest, lock, roles=names, content=False)
+            evidence.update(metadata_verification={"layer1": "snapshot headers, ACLs, xattrs and exact mtimes "
+                                                             "matched the manifest",
+                                                   "entries_checked": layer1["layer1_entries_checked"]})
+            try:
+                probe = rmeta.probe_capabilities(dest, privileged=privileged)
+                requirements = {}
+                for name, _ in selected:
+                    record = manifest["metadata"][name]
+                    policy = rmeta.Policy(privileged=privileged, accept_unprivileged=accept_unprivileged_restore,
+                                          declared_limits=frozenset(record["unsupported"]))
+                    requirements[name] = rmeta.require_capabilities(record, probe, policy)
+            except rmeta.MetadataError as exc:
+                raise ConfigError(f"The destination cannot hold the recorded metadata ({exc}); nothing was "
+                                  "restored.") from None
+            evidence.update(destination_capabilities={
+                "probe": probe["capabilities"], "mtime_granularity_ns": probe["mtime_granularity_ns"],
+                "requirements": requirements})
+        dest_identity = _destination_identity(dest)
         include = [canonical_abs(role["path"], "Include path") for _, role in selected]
         include += [canonical_abs(item["path"], "Include path") for item in deployment]
         _checkpoint("before-restore")
@@ -1212,13 +1489,36 @@ def restore(*, env_file: Path | None, mode: str, with_jellyfin: bool = False, wi
         if _destination_identity(_clean_abs(dest, "Restore destination", allow_missing=False)) != dest_identity:
             raise ConfigError("The restore destination was replaced after validation.")
         _check_destination(dest, protected)
+        if privileged:
+            _check_privileged_destination(dest)  # root-owned 0700, immediately before Restic writes
         command = ["restore", snapshot_id, "--target", str(dest), "--verify"]
         for path in include:
             command += ["--include", path]
         proc = restic.run(command)
         if proc.returncode != 0:
             raise restic.fail(proc, "restore (the destination is isolated and may be partial; discard it)")
+        _checkpoint("after-restore")
         _verify_restored(dest, selected, deployment)
+        if privileged:
+            _check_privileged_destination(dest)
+        fidelity = "not-recorded"
+        evidence.update(metadata_acceptance=_metadata_acceptance(fidelity, privileged))
+        if recorded:
+            layer2 = _verify_restored_metadata(dest, selected, manifest, privileged, accept_unprivileged_restore)
+            fidelity = layer2["metadata_fidelity"]
+            if fidelity == "verified" and not privileged:
+                fidelity = "verified-with-declared-limits"  # unprivileged can never be a full verification
+            evidence.update(metadata_acceptance=_metadata_acceptance(fidelity, privileged),
+                            metadata_fidelity=fidelity, unsupported_metadata=layer2["unsupported_metadata"],
+                            metadata_verification={**evidence.data.get("metadata_verification", {}),
+                                                   "layer2": layer2["datasets"]})
+            if fidelity == "mismatch":
+                evidence.update(restore_content="matched", restore_status="metadata-mismatch",
+                                outcome="restore-metadata-mismatch")
+                evidence.mark("restoration_verified", "failed")
+                raise MetadataMismatch("Restored metadata differs from the recorded metadata ("
+                                       + "; ".join(layer2["problems"]) + "). The restore is not accepted; "
+                                       "the evidence and the destination are preserved.")
         evidence.mark("restoration_verified", "completed")
         evidence.update(outcome="restore-verified-application-acceptance-not-established",
                         restore_status="files-verified",
@@ -1226,6 +1526,8 @@ def restore(*, env_file: Path | None, mode: str, with_jellyfin: bool = False, wi
                         finished_at=_stamp())
         evidence.save()
         print("Files restored and verified against the snapshot manifest in the isolated destination.")
+        print(f"Metadata fidelity: {fidelity}" + ("" if privileged else " (unprivileged restore: ownership and "
+                                                  "trusted.*/security.* attributes were not applied or verified)"))
         print("This does not prove application acceptance; no Compose stack was started.")
         print(f"Evidence: {evidence.path}")
         return evidence.path
@@ -1246,6 +1548,8 @@ def restore(*, env_file: Path | None, mode: str, with_jellyfin: bool = False, wi
         _cleanup(ctx)
         if evidence:
             evidence.close()
+        if previous_umask is not None:
+            os.umask(previous_umask)
 
 
 def _verify_restored(dest: Path, selected: list[tuple[str, dict[str, Any]]],
@@ -1299,6 +1603,11 @@ def _parser() -> argparse.ArgumentParser:
     restore_parser.add_argument("--snapshot-id", required=True)
     restore_parser.add_argument("--destination", required=True)
     restore_parser.add_argument("--roles", action="append", default=None)
+    restore_parser.add_argument("--privileged-restore", action="store_true",
+                                help="run as root (euid 0): apply and verify ownership and privileged attributes")
+    restore_parser.add_argument("--accept-unprivileged-restore", action="store_true",
+                                help="declare an unprivileged restore: ownership and trusted.*/security.* "
+                                     "attributes are not applied or verified (never satisfies NAS acceptance)")
     restore_parser.add_argument("--recovery-mapping", type=Path,
                                 help="validated JSON of the original dataset paths (relocated or lost deployment)")
     return parser
@@ -1320,7 +1629,8 @@ def main(argv: list[str] | None = None) -> int:
                    quiescence_max_age=timedelta(minutes=args.quiescence_max_age_minutes))
         else:
             restore(**common, snapshot_id=args.snapshot_id, destination=args.destination, roles=args.roles,
-                    recovery_mapping=args.recovery_mapping)
+                    recovery_mapping=args.recovery_mapping, privileged_restore=args.privileged_restore,
+                    accept_unprivileged_restore=args.accept_unprivileged_restore)
         return 0
     except (ConfigError, OSError) as exc:
         print(f"Restic recovery error: {exc}", file=sys.stderr)

@@ -188,7 +188,9 @@ class Harness:
         arguments = dict(
             env_file=self.env_file, mode="full-managed", with_browser=self.with_browser, restic_binary=RESTIC_ABS,
             repository=self.repo, expected_repository_id=self.repo_id, password_file=self.password_file,
-            evidence_dir=self.evidence, snapshot_id=snapshot_id, destination=destination, execute=True)
+            evidence_dir=self.evidence, snapshot_id=snapshot_id, destination=destination, execute=True,
+            # B-04 (O-1/O-2): the privilege mode of a restore is always explicit.
+            privileged_restore=os.geteuid() == 0, accept_unprivileged_restore=os.geteuid() != 0)
         arguments.update(override)
         return arguments
 
