@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.11.1 - 2026-12-09
+
+### Fixed
+
+- Fixes #131: Upgrade `libc6`, `libc-bin`, `bsdutils`, `libblkid1`, `libmount1`, `libsmartcols1`, `libuuid1`, `mount`, `util-linux` and `util-linux-extra` in the Portal, Media and Music Bookworm images to the Debian-fixed versions (glibc 2.36-9+deb12u15 for CVE-2026-136270; util-linux 2.38.1-5+deb12u4, bsdutils 1:2.38.1-5+deb12u4, for CVE-2026-53613) by extending the existing explicitly scoped `--only-upgrade` step, failing the build when a fixed version is unavailable. These are the ten fixable HIGH Trivy rows per image recorded under Issue #76 as existing exposure in the #120 reconciliation; no base-image migration and no unrelated package upgrade is made. Issue #76 remains open as the vulnerability-disposition gate.
+
+### Validation and rollback
+
+- Hosted CI builds the real images; a same-database comparison of the dev baseline against this change is produced by the evidence-only workflow and reported on the pull request. No finding is accepted, excepted or disposed of by this change.
+- Roll back through a separately reviewed source revision to the previous Dockerfiles; no data, NAS state or production service changes.
+
 ## 0.11.0 - 2026-12-09
 
 ### Added
