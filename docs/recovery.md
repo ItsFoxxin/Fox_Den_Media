@@ -176,7 +176,7 @@ Operator configuration:
 
 An alternative, host-side recovery path uses native Restic snapshots instead of the tar archive:
 `scripts/restic_recovery.py backup|restore`, documented in [Restic recovery](restic-recovery.md). It reuses the same
-required-dataset coverage, browser declaration and exact source identity, requires explicit writer-quiescence evidence,
+required-dataset coverage, restores metadata under an explicit `--privileged-restore` (root) or limited `--accept-unprivileged-restore` contract, browser declaration and exact source identity, requires explicit writer-quiescence evidence,
 keeps large media separately protected, restores only into an empty isolated destination and never grants operational
 acceptance. The archive commands above, including historical archive verification and restore, are unchanged.
 
