@@ -621,3 +621,35 @@ def test_k8_model_without_services_is_refused(rig, monkeypatch, body):
     monkeypatch.setenv("PATH", str(_fake_docker(rig.tmp, body, 0)))
     with pytest.raises(rc.ComposeModelError, match="no services|valid JSON"):
         rc.render_effective_model(PROJECT, rig.env_path, [COMPOSE_FILE])
+
+
+# K9: plan-only teardown CLI and hardware-device refusal ------------------------------------------
+def _teardown_cli(*args):
+    return subprocess.run([sys.executable, "-I", str(ROOT / "scripts" / "rehearsal_compose.py"), "teardown-plan", *args],
+                          capture_output=True, text=True, env=_clean_env())
+
+
+def test_k9_teardown_plan_cli_is_plan_only(tmp_path):
+    root = tmp_path / "reh"
+    (root / "data").mkdir(parents=True)
+    ri.write_marker(root, ri.build_marker(PROJECT, "ab12cd34ef", [str(root)], "0" * 64, "2026-12-10T00:00:00Z"))
+    prod = tmp_path / "prod.json"
+    prod.write_text(json.dumps({"paths": {"p": str(tmp_path / "production")}}), encoding="utf-8")
+    base = ["--root", str(root), "--project-name", PROJECT, "--operation-id", "ab12cd34ef"]
+    ok = _teardown_cli(*base, "--production-json", str(prod))
+    plan = json.loads(ok.stdout)
+    assert ok.returncode == 0 and plan["plan_only"] is True and plan["result"] == "ready"
+    assert plan["compose_down_command"] == ["docker", "compose", "-p", PROJECT, "down"]
+    assert (root / "data").is_dir() and (root / ri.MARKER_NAME).exists()  # nothing removed
+    assert _teardown_cli(*base).returncode == 3                          # no declaration: not verified
+    assert _teardown_cli("--root", str(root), "--project-name", "foxden-media", "--operation-id", "ab12cd34ef").returncode == 2
+    assert _teardown_cli("--root", str(root), "--project-name", "foxden-rehearsal-zz99zz99", "--operation-id", "ab12cd34ef").returncode == 1
+
+
+@pytest.mark.parametrize("device", ["/dev/dri:/dev/dri", "/dev/dri/renderD128:/dev/dri/renderD128", "/dev/sda:/dev/xvda", "/dev/kvm:/dev/kvm"])
+def test_k9_hardware_devices_are_refused_without_exception(rig, device):
+    report = full(rig, rig.render(override=PROBE + "    devices: ['%s']\n" % device), expected_services=None)
+    assert "device" in full_codes(report) and report["result"] == "fail"
+    import inspect
+    assert "allowed_devices" not in inspect.signature(rc.verify_rehearsal_compose).parameters
+    assert "device" not in " ".join(a for a in inspect.getsource(rc.main).split() if a.startswith('"--'))

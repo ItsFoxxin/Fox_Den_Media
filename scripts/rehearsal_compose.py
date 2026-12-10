@@ -254,7 +254,33 @@ def _cli_error(message: str, status: int) -> int:
     return status
 
 
+def teardown_main(argv: Sequence[str]) -> int:
+    """PLAN-ONLY teardown: prints what `ri.teardown_plan` would do. Executes nothing, ever."""
+    parser = argparse.ArgumentParser(prog="rehearsal_compose.py teardown-plan",
+                                     description="Print the teardown plan for a rehearsal. Plan only: nothing is removed or executed.")
+    parser.add_argument("--root", required=True)
+    parser.add_argument("--project-name", required=True)
+    parser.add_argument("--operation-id", required=True)
+    parser.add_argument("--production-json", help="JSON: {paths:{}}")
+    args = parser.parse_args(list(argv))
+    try:
+        prod: Any = ri._load_json(args.production_json, "production declaration") if args.production_json else {}
+        if not isinstance(prod, dict) or set(prod) - {"paths", "ports", "project_names"}:
+            raise IsolationError("Production declaration must be an object with only paths, ports, project_names.")
+        plan = ri.teardown_plan(args.root, args.project_name, args.operation_id, prod.get("paths"))
+    except (IsolationError, ValueError) as exc:
+        return _cli_error(str(exc), EXIT_USAGE)
+    print(json.dumps(plan.as_dict(), indent=2, sort_keys=True))
+    print("rehearsal-compose: plan only; nothing was executed or removed.", file=sys.stderr)
+    if not plan.ok:
+        return EXIT_VIOLATIONS
+    return EXIT_PASS if plan.production_input_supplied else EXIT_INCOMPLETE
+
+
 def main(argv: Sequence[str] | None = None) -> int:
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if argv and argv[0] == "teardown-plan":
+        return teardown_main(argv[1:])
     parser = argparse.ArgumentParser(description="Render and verify a rehearsal's effective Compose model (plan-only).")
     parser.add_argument("--project-name", required=True)
     parser.add_argument("--env-file", required=True)
