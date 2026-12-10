@@ -1,0 +1,100 @@
+name: Issue 131 baseline vs candidate reconciliation (evidence only)
+
+on:
+  pull_request:
+    branches: [dev]
+    paths:
+      - .github/workflows/issue131-reconciliation.yml
+      - scripts/issue131_reconciliation.py
+  workflow_dispatch:
+
+# EVIDENCE ONLY, DO NOT MERGE. Read-only, no secrets, no publication, no deployment.
+permissions:
+  contents: read
+
+concurrency:
+  group: i131-recon-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  CANDIDATE_SHA: a4ad0b111c326cbc2d147fc26e8d01ae58d3578f
+
+jobs:
+  reconcile:
+    name: Reconcile (${{ matrix.component }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - component: portal
+            context: apps/portal
+            dockerfile: apps/portal/Dockerfile
+          - component: music
+            context: apps/music/backend
+            dockerfile: apps/music/backend/Dockerfile
+          - component: media
+            context: .
+            dockerfile: apps/media/Dockerfile
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Install checksum-verified Trivy
+        shell: bash
+        run: |
+          bash scripts/install_trivy.sh "$RUNNER_TEMP/trivy-bin"
+          echo "$RUNNER_TEMP/trivy-bin" >> "$GITHUB_PATH"
+      - run: python -I scripts/issue131_reconciliation.py --self-test
+      - name: Build baseline (dev Dockerfile) and candidate (PR 132 Dockerfile) from the same context
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p evidence
+          git fetch --no-tags origin dev "$CANDIDATE_SHA" || git fetch --no-tags origin "refs/pull/132/head"
+          git cat-file -e "$CANDIDATE_SHA^{commit}"
+          dev_sha="$(git rev-parse origin/dev)"
+          printf 'dev=%s\ncandidate=%s\n' "$dev_sha" "$CANDIDATE_SHA" | tee evidence/sources.txt
+          git show "origin/dev:${{ matrix.dockerfile }}" > evidence/Dockerfile.baseline
+          git show "$CANDIDATE_SHA:${{ matrix.dockerfile }}" > evidence/Dockerfile.candidate
+          diff -u evidence/Dockerfile.baseline evidence/Dockerfile.candidate | tee evidence/dockerfile.diff || true
+          docker build --pull --file evidence/Dockerfile.baseline --tag "r-baseline-${{ matrix.component }}" "${{ matrix.context }}"
+          docker build --pull --file evidence/Dockerfile.candidate --tag "r-candidate-${{ matrix.component }}" "${{ matrix.context }}"
+          for v in baseline candidate; do
+            docker image inspect --format "$v id={{.Id}}" "r-$v-${{ matrix.component }}" | tee -a evidence/images.txt
+            docker run --rm --entrypoint dpkg-query "r-$v-${{ matrix.component }}" -W -f='${Package} ${Version}\n' | sort > "evidence/$v-dpkg.txt"
+          done
+          echo "--- dpkg differences baseline vs candidate"; diff evidence/baseline-dpkg.txt evidence/candidate-dpkg.txt || true
+      - name: Package provenance and in-image smoke checks (candidate)
+        shell: bash
+        run: |
+          set -euo pipefail
+          img="r-candidate-${{ matrix.component }}"
+          docker run --rm --entrypoint sh "$img" -c 'set -e; . /etc/os-release; echo "$PRETTY_NAME"; dpkg-query -W -f="${Package} ${Version} ${Architecture}\n" libc6 libc-bin bsdutils libblkid1 libmount1 libsmartcols1 libuuid1 mount util-linux util-linux-extra openssl libssl3 libpam0g libzstd1 zlib1g; ldd --version | head -1; mount --version; mountpoint --version; python --version' | tee evidence/candidate-provenance.txt
+          # Apt origin and signature chain: fresh apt-get update in the candidate image, then policy for the upgraded packages.
+          docker run --rm --entrypoint sh "$img" -c 'set -e; cat /etc/apt/sources.list.d/* 2>/dev/null || cat /etc/apt/sources.list; apt-get update 2>&1 | tail -8; apt-cache policy libc6 util-linux bsdutils mount' | tee evidence/apt-provenance.txt
+          if [ "${{ matrix.component }}" = media ]; then docker run --rm --entrypoint sh "$img" -c 'ffmpeg -version | head -1; ffprobe -version | head -1' | tee evidence/media-ffmpeg.txt; fi
+          docker run --rm --network none --read-only --cap-drop ALL --user 65534:65534 --entrypoint python "$img" -c 'import sys,os,ctypes; ctypes.CDLL("libc.so.6"); print("libc loads, uid", os.getuid())' | tee evidence/smoke.txt
+      - name: Scan both images with identical Trivy and one database
+        shell: bash
+        run: |
+          set -euo pipefail
+          trivy image --scanners vuln --format json --exit-code 0 --output evidence/baseline.json "r-baseline-${{ matrix.component }}"
+          trivy image --scanners vuln --skip-db-update --format json --exit-code 0 --output evidence/candidate.json "r-candidate-${{ matrix.component }}"
+          trivy version --format json | tee evidence/trivy-version.json
+      - name: Exact identity diff (printed to the job log)
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -I scripts/issue131_reconciliation.py --baseline evidence/baseline.json --candidate evidence/candidate.json \
+            --component "${{ matrix.component }}" | tee evidence/identity-diff.txt
+          grep -E '^(## |SUMMARY)' evidence/identity-diff.txt >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: i131-recon-${{ matrix.component }}-${{ github.run_id }}
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 21
