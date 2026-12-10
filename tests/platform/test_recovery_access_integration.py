@@ -114,6 +114,9 @@ def test_real_privileged_restore_records_effective_access_without_granting_accep
     assert {row["status"] for row in access["rows"]} == {"unverified"}
     assert all("no restored location" in row["detail"] for row in access["rows"])
     assert access["acceptance"].startswith("not-established")
+    summary = access["ancestor_traversal"]
+    assert summary["informational"] is True and summary["gates_disposition"] is False
+    assert summary["positive_rows_recorded"] > 0 and isinstance(summary["rows_with_untraversable_ancestors"], int)
     assert restored["dispositions"]["operational_acceptance"]["status"] == "not-granted"
     assert "SECRET" not in str(access) and "synthetic" not in str(access)
 
@@ -155,3 +158,88 @@ def test_real_default_restore_does_not_probe(h, tmp_path):
     sid = snapshot(h)
     restored = h.restore(sid, tmp_path / "dest")
     assert "effective_access" not in restored
+
+
+# ------------------------------------------------------------------ F-1/F-2/F-3 (review of a292520)
+@needs_root
+@pytest.mark.parametrize("module_name", ["_access_probe", "_host_permissions_module"])
+def test_tampered_probe_or_permission_module_is_refused_before_anything_runs(tmp_path, monkeypatch, module_name):
+    """PRIVILEGED: a group/world-writable or non-root-owned copy of either module stops a privileged restore first."""
+    box = tmp_path / "code"
+    box.mkdir()
+    os.chown(box, 0, 0)
+    box.chmod(0o755)
+    module = getattr(rr, module_name)
+    copy = box / Path(module.__file__).name
+    copy.write_bytes(Path(module.__file__).read_bytes())
+    os.chown(copy, 0, 0)
+    copy.chmod(0o755)
+    monkeypatch.setattr(module, "__file__", str(copy))
+    for mutate, what in ((lambda: copy.chmod(0o775), "group-writable"), (lambda: copy.chmod(0o757), "world-writable"),
+                         (lambda: (copy.chmod(0o755), os.chown(copy, 1234, 0)), "non-root-owned")):
+        mutate()
+        with pytest.raises(ConfigError, match="not protected"):
+            rr._require_code_trust()
+    # ... and the privileged restore refuses first: no evidence directory is created.
+    monkeypatch.undo()
+    monkeypatch.setattr(module, "__file__", str(copy))
+    env = tmp_path / "e.env"
+    env.write_text("")
+    with pytest.raises(ConfigError, match="not protected"):
+        rr.restore(env_file=env, mode="full-managed", restic_binary="x", repository="x", expected_repository_id="x",
+                   password_file="x", evidence_dir=tmp_path / "ev", snapshot_id="0" * 64, destination=tmp_path / "d",
+                   privileged_restore=True, verify_service_access=True)
+    assert not (tmp_path / "ev").exists()
+
+
+class FullCoverageHarness(Harness):
+    """Adds the Jellyfin datasets and the browser dataset so that every contract row has a restored location."""
+
+    def __init__(self, tmp_path):
+        super().__init__(tmp_path, with_browser=True)
+        for role, key in (("jellyfin-config", "JELLYFIN_CONFIG_PATH"), ("jellyfin-cache", "JELLYFIN_CACHE_PATH")):
+            (self.data / role).mkdir()
+            (self.data / role / "state.bin").write_bytes(b"synthetic" + role.encode())
+            self.values[key] = str(self.data / role)
+        media = self.base / "large" / "jellyfin-media"
+        media.mkdir(parents=True)
+        (media / "huge.mkv").write_bytes(b"large")
+        self.values["JELLYFIN_MEDIA_PATH"] = str(media)
+        with self.env_file.open("a", encoding="utf-8") as handle:
+            handle.write(f"JELLYFIN_CONFIG_PATH={self.values['JELLYFIN_CONFIG_PATH']}\n"
+                         f"JELLYFIN_CACHE_PATH={self.values['JELLYFIN_CACHE_PATH']}\n"
+                         f"JELLYFIN_MEDIA_PATH={media}\n")
+        self.groups = rr.service_groups(set(rr.coverage_classification("full-managed", True, True)["required_roles"]))
+        import hashlib
+        import json
+        self.images.write_text(json.dumps({"schema": 1, "images": {
+            g: f"registry.invalid/fox/{g}@sha256:" + hashlib.sha256(g.encode()).hexdigest() for g in self.groups}}))
+        self.refs = [*self.refs, "jellyfin-media=offsite-jellyfin-media-set"]
+        self.write_quiescence(with_jellyfin=True, quiescent=sorted(self.groups | set(rr.EXTERNAL_WRITER_GROUPS)))
+
+    def kwargs(self, **override):
+        return super().kwargs(**{"with_jellyfin": True, **override})
+
+    def restore_kwargs(self, snapshot_id, destination, **override):
+        return super().restore_kwargs(snapshot_id, destination, **{"with_jellyfin": True, **override})
+
+
+@real
+@needs_root
+def test_real_full_coverage_restore_reaches_verified_and_still_grants_no_acceptance(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(rr, "_require_code_trust", lambda: None)
+    full = FullCoverageHarness(tmp_path)
+    declare(full)
+    for dataset, role in (("jellyfin-config", "JELLYFIN"), ("jellyfin-cache", "JELLYFIN"), ("browser-config", "FOXDEN")):
+        os.chown(full.data / dataset, IDS[role], IDS[role])
+        (full.data / dataset).chmod(0o700)
+    sid = snapshot(full)
+    restored = full.restore(sid, tmp_path / "dest", verify_service_access=True)
+    access = restored["effective_access"]
+    assert access["disposition"] == "verified", access["rows"]
+    assert access["rows"] == [] and access["counts"]["unverified"] == 0 and access["counts"]["mismatch"] == 0
+    assert access["counts"]["over-permissive"] == 0 and access["matched_rows"] > 0
+    assert access["acceptance"].startswith("not-established")
+    assert restored["restore_status"] == "files-verified"
+    assert restored["dispositions"]["operational_acceptance"]["status"] == "not-granted"
+    assert "Effective service access: verified" in capsys.readouterr().out

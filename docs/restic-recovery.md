@@ -299,7 +299,9 @@ not consume. The module and `host_permissions.py` are part of the root-protected
   verified. Without the flag nothing is probed and the limitation below stays in force.
 * **Ancestors.** Docker resolves host bind-mount sources as root and `host_permissions.py` keeps the secrets directory
   private to the operator, so only the leaf inode (mode, owner, ACL) is a gate. Positive rows additionally record
-  `ancestors_traversable` for the in-tree ancestor directories as information; it never changes a disposition.
+  `ancestors_traversable` for the in-tree ancestor directories (below the restored root) as information; restore evidence
+  carries the summary `effective_access.ancestor_traversal` (rows recorded, count and first names of rows whose ancestors
+  are not traversable), and it never changes a disposition.
 * **Supplementary groups.** Compose declares no `group_add`, so children run with an empty group list (a test pins
   this); a group-only grant (for example `0640` with a group the restoring process holds) is correctly refused. If a
   `group_add` is ever introduced the contract must model it first.

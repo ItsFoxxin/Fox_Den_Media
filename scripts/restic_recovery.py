@@ -1367,7 +1367,13 @@ def _verify_service_access(dest: Path, selected: list[tuple[str, dict[str, Any]]
             locations[name] = found
     result = _access_probe.probe(dest, _access_probe.build_contract(locations), identities=identities,
                                  unverified=reasons)
+    blocked = [row for row in result["results"] if row.get("ancestors_traversable") is False]
     return {"schema": result["schema"], "disposition": result["disposition"], "privileged": result["privileged"],
+            "ancestor_traversal": {
+                "informational": True, "gates_disposition": False,
+                "positive_rows_recorded": sum(1 for row in result["results"] if "ancestors_traversable" in row),
+                "rows_with_untraversable_ancestors": len(blocked),
+                "first_rows": [{"identity": row["identity"], "name": row["name"]} for row in blocked[:10]]},
             "counts": result["counts"], "collisions": result["collisions"],
             "unverified_identities": result["unverified_identities"], "limits": result["limits"],
             "rows": [row for row in result["results"] if row["status"] != "match"],
