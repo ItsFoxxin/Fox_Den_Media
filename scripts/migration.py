@@ -1190,18 +1190,62 @@ def _restore(archive: Path, destination: Path, *, apply_ownership: bool = False)
             "ownership_note": "Numeric ownership is recorded in the manifest; apply it only during operator-reviewed production restore."}
 
 
+def _check_restore_isolation(archive: Path, destination: Path, production_env: dict[str, str] | None,
+                             report_path: Path | None, *, execute: bool) -> dict[str, Any]:
+    """Refuse a restore/rollback destination that overlaps production, the backup or the report path.
+
+    Runs before anything is written, in dry run and execute. ``production_env`` is the production
+    environment whose role paths must be protected; ``None`` means no declaration was supplied and
+    isolation can never be reported as verified.
+    """
+    declaration = _rehearsal_production_paths(production_env) if production_env is not None else None
+    state = isolation.declaration_state(declaration)
+    if execute and production_env is not None and state != isolation.DECLARED:
+        raise ConfigError("Refusing to restore: the supplied production environment declares no role paths, "
+                          "so the destination cannot be checked against production.")
+    try:
+        isolation.refuse_symlink_components(Path(os.path.abspath(destination.expanduser())))
+        exclusive = {"archive-directory": archive.resolve().parent}
+        if report_path:
+            exclusive["report"] = report_path.expanduser().resolve()
+        overlap = isolation.compute_overlaps({"destination": destination.expanduser().resolve()},
+                                             declaration, exclusive)
+        isolation.require_no_overlap(overlap)
+    except isolation.IsolationError as exc:
+        raise ConfigError(f"Rehearsal isolation refused: {exc}") from exc
+    return {"production_declaration": state, "overlap_checked": True,
+            "production_paths_reused": overlap.production_paths_reused,
+            "isolation_verified": False,  # restore alone never verifies the Compose model
+            "operational_acceptance": "not-granted"}
+
+
 def restore_rehearsal(archive: Path, destination: Path, *, execute: bool,
                       report_path: Path | None = None,
-                      apply_ownership: bool = False) -> dict[str, Any] | None:
+                      apply_ownership: bool = False,
+                      production_env: dict[str, str] | None = None,
+                      _isolation: dict[str, Any] | None = None) -> dict[str, Any] | None:
+    """Restore copied state into an empty isolated destination.
+
+    ``production_env`` (the production environment) lets the destination be checked against the
+    production role paths, the backup directory and the report path before any write. Without it
+    the restore still runs for legacy callers but its report says the declaration is missing; the
+    CLI refuses ``--execute`` without ``--production-env``.
+    """
     verify_backup(archive)
+    isolation_record = _isolation or _check_restore_isolation(
+        archive, destination, production_env, report_path, execute=execute)
     destination = destination.expanduser().resolve()
     if destination.exists() and any(destination.iterdir()):
         raise ConfigError("Restore destination must be empty.")
     print(f"Restore target: {destination}")
+    if isolation_record["production_declaration"] != isolation.DECLARED:
+        print("WARNING: no production-path declaration was supplied (--production-env); overlap with "
+              "production cannot be checked and isolation is not verified.", file=sys.stderr)
     if not execute:
         print("Dry run only. Repeat with --execute to restore into this isolated destination.")
         return None
     report = _restore(archive.resolve(), destination, apply_ownership=apply_ownership)
+    report["isolation"] = isolation_record
     if report_path:
         _write_json(report_path, report)
     if report["result"] != "pass":
@@ -1214,9 +1258,13 @@ def restore_rehearsal(archive: Path, destination: Path, *, execute: bool,
 
 def rollback_rehearsal(archive: Path, destination: Path, *, execute: bool,
                        report_path: Path | None = None,
-                       apply_ownership: bool = False) -> dict[str, Any] | None:
+                       apply_ownership: bool = False,
+                       production_env: dict[str, str] | None = None) -> dict[str, Any] | None:
+    verify_backup(archive)
+    record = _check_restore_isolation(archive, destination, production_env, report_path, execute=execute)
     report = restore_rehearsal(archive, destination, execute=execute,
-                               apply_ownership=apply_ownership)
+                               apply_ownership=apply_ownership, production_env=production_env,
+                               _isolation=record)
     if report is None:
         return None
     report.update(kind="rollback-rehearsal", recovery_source="immutable-pre-migration-backup",
@@ -1605,6 +1653,9 @@ def main() -> int:
         restore.add_argument("archive", type=Path)
         restore.add_argument("--destination", type=Path, required=True)
         restore.add_argument("--report", type=Path)
+        restore.add_argument("--production-env", type=Path,
+                             help="the PRODUCTION environment file whose role paths the destination must not "
+                                  "overlap; required with --execute (a dry run only warns)")
         restore.add_argument("--apply-ownership", action="store_true",
                              help="apply recorded numeric UID/GID; requires root and explicit review")
         restore.add_argument("--execute", action="store_true")
@@ -1652,12 +1703,14 @@ def main() -> int:
                                        report_path=args.report)
             if report and args.report:
                 _write_json(args.report, report)
-        elif args.command == "restore-rehearsal":
-            restore_rehearsal(args.archive, args.destination, execute=args.execute,
-                              report_path=args.report, apply_ownership=args.apply_ownership)
         else:
-            rollback_rehearsal(args.archive, args.destination, execute=args.execute,
-                               report_path=args.report, apply_ownership=args.apply_ownership)
+            production_env = load_env(args.production_env.resolve()) if args.production_env else None
+            if args.execute and production_env is None:
+                raise ConfigError(f"Refusing {args.command} --execute without --production-env: the destination "
+                                  "cannot be checked against production paths.")
+            run = restore_rehearsal if args.command == "restore-rehearsal" else rollback_rehearsal
+            run(args.archive, args.destination, execute=args.execute, report_path=args.report,
+                apply_ownership=args.apply_ownership, production_env=production_env)
         return 0
     except (ConfigError, OSError, tarfile.TarError, ValueError, subprocess.SubprocessError) as exc:
         print(f"Migration error: {exc}", file=sys.stderr)
