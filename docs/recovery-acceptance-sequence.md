@@ -10,15 +10,15 @@ the frozen source, the step is **BLOCKED**, not improvised.
 
 ## 0. Prerequisites (verify against the frozen SHA at A01 of [NAS acceptance](nas-current-dev-acceptance.md))
 
-The commands in steps 4-8 exist only after these changes are merged into the frozen source. At the time of writing each was
-an open pull request, so the flags below were checked against those branches, not against `dev`:
+The commands in steps 4-8 exist only after these changes are merged into the frozen source. At the time of writing all but #134 were
+open pull requests, so their flags were checked against those branches, not against `dev`:
 
 | Needed for | Change | State when written |
 |---|---|---|
-| `prepare-rehearsal` isolation (allow-listed env, unique project name, no inherited production values) | #134 (B05-2 PATCH-A) | open |
+| `prepare-rehearsal` isolation (allow-listed env, unique project name, no inherited production values) | #134 (B05-2 PATCH-A) | merged to `dev` (0.11.2) |
 | `--production-env` overlap refusal on `restore-rehearsal` / `rollback-rehearsal` | #138 (B05-2 PATCH-B) | open |
 | `--verify-service-access` effective-access probe on Restic `restore` | #137 (WP-B04-3) | open |
-| Effective Compose model verification (`scripts/rehearsal_compose.py`) | #139 (B05-3) | open draft |
+| Effective Compose model verification and plan-only `teardown-plan` (`scripts/rehearsal_compose.py`) | #139 (B05-3) | open draft |
 
 Re-read each flag with `--help` on the frozen checkout before use. A flag absent from `--help` means that package is not in the
 source and the step is blocked.
@@ -96,13 +96,19 @@ Use the A2-onward cases in [NAS acceptance](nas-current-dev-acceptance.md) (G03 
 history, queues, seeding, VPN behavior and client access. Rollback uses `rollback-rehearsal` with `--production-env` into a
 third empty root from the pre-upgrade archive; never point an older version at a database a newer version has changed.
 
-## 8. Teardown
+## 8. Teardown (plan only; requires #139)
 
-There is **no teardown command in `dev`**. `scripts/rehearsal_isolation.py` contains a plan-only `teardown_plan` function
-(it refuses symlinks, mount points and roots whose marker does not match the project name and operation id); a CLI for it was
-requested in B05-3 and is **PENDING**. Until it exists, teardown is a manual owner step limited to the rehearsal project:
-`docker compose -p PROJECT down` **without** `-v`, no `prune`, no recursive `chown`/`chmod`, and removal only of the unique
-rehearsal root after reading its marker. Never act on a name or path you did not create.
+```bash
+python -B scripts/rehearsal_compose.py teardown-plan --root /ABS/EMPTY/rehearsal \
+  --project-name foxden-rehearsal-SUFFIX --operation-id HEX_OPERATION_ID [--production-json /ABS/PRIVATE/production.json]
+```
+
+This command **only prints a plan**; it removes and executes nothing. It refuses symlinks, mount points and roots whose marker
+does not match the project name and operation id, and its Compose step never includes volume removal or prune. Exit status is
+non-zero when the plan is refused, and incomplete when no production declaration was supplied. Carrying out the plan is a manual
+owner step limited to the rehearsal project: `docker compose -p PROJECT down` **without** `-v`, no `prune`, no recursive
+`chown`/`chmod`, and removal only of the unique rehearsal root after reading its marker. If #139 is not in the frozen source,
+this step is **BLOCKED** (the library function `teardown_plan` exists in `scripts/rehearsal_isolation.py` but has no CLI there).
 
 ## 9. Evidence record (one per rehearsal, private)
 
