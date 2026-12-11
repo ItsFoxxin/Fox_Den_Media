@@ -1,5 +1,38 @@
 # Changelog
 
+## 0.11.3 - 2026-12-10
+
+### Fixed
+
+- Fixes #136: `restore-rehearsal` and `rollback-rehearsal` checked only that the destination was empty. They now refuse symlinked path components and destinations that equal, contain or sit inside production role paths, the backup directory or the report path. `--execute` requires `--production-env` (the production env file, read-only use) and refuses a production env that declares no role paths; a dry run only warns. Reports gain an `isolation` block that never claims `isolation_verified` or operational acceptance. The NAS acceptance documents now show `--production-env` on the restore and rollback commands.
+
+### Validation and rollback
+
+- Synthetic tests in `tests/platform/test_rehearsal_isolation_restore.py` cover the overlap, symlink, missing-declaration and CLI cases. They are not operational NAS acceptance.
+- Roll back through a separately reviewed source revision; no runtime image, NAS state or production service changes.
+
+## 0.11.2 - 2026-12-10
+
+### Fixed
+
+- Fixes #135: `prepare-rehearsal` built the rehearsal environment by copying the production environment, kept a restored production WireGuard key under the rehearsal root, and always used one Compose project name. It now builds the environment from an allow-list, replaces external-network credentials with synthetic values (with a leak check that must be able to run), uses a unique validated project name, and checks destination, archive directory, environment output and report paths against production before writing. New flags: `--project-name`, `--operation-id`. Behaviour changes: secrets-directory entries whose names are not on the classified list are refused (including in older archives), `--execute` is refused when the production secrets directory is unavailable so the leak check cannot run, an existing output environment file is no longer overwritten, and any symlink in the destination path is refused.
+
+### Validation and rollback
+
+- Synthetic integration tests replay the reproduction cases (13 of the original 14 fail against the previous implementation); no Docker, NAS or real credentials were used. `isolation_verified` stays false until the effective Compose model verifier exists; operational acceptance is not granted.
+- Roll back through a separately reviewed source revision; no runtime image, NAS state or production service changes.
+
+## 0.11.1 - 2026-12-09
+
+### Fixed
+
+- Fixes #131: Upgrade `libc6`, `libc-bin`, `bsdutils`, `libblkid1`, `libmount1`, `libsmartcols1`, `libuuid1`, `mount`, `util-linux` and `util-linux-extra` in the Portal, Media and Music Bookworm images to the Debian-fixed versions (glibc 2.36-9+deb12u15 for CVE-2026-136270; util-linux 2.38.1-5+deb12u4, bsdutils 1:2.38.1-5+deb12u4, for CVE-2026-53613) by extending the existing explicitly scoped `--only-upgrade` step, failing the build when a fixed version is unavailable. These are the ten fixable HIGH Trivy rows per image recorded under Issue #76 as existing exposure in the #120 reconciliation; no base-image migration and no unrelated package upgrade is made. Issue #76 remains open as the vulnerability-disposition gate.
+
+### Validation and rollback
+
+- Hosted CI builds the real images; a same-database comparison of the dev baseline against this change is produced by the evidence-only workflow and reported on the pull request. No finding is accepted, excepted or disposed of by this change.
+- Roll back through a separately reviewed source revision to the previous Dockerfiles; no data, NAS state or production service changes.
+
 ## 0.11.0 - 2026-12-09
 
 ### Added

@@ -232,9 +232,11 @@ jobs:
           done
           printf 'synthetic-sqlite-fixture' > "$RUNNER_TEMP/source/music/foxden-music.db"
           printf 'synthetic-resume-fixture' > "$RUNNER_TEMP/source/qbit/BT_backup/example.fastresume"
-          for role in secrets portal staging downloads media gluetun browser; do
+          for role in portal staging downloads media gluetun browser; do
             printf 'synthetic-%s-fixture' "$role" > "$RUNNER_TEMP/source/$role/state.bin"
           done
+          # prepare-rehearsal refuses unclassified secret names, so the secrets role uses a classified one.
+          printf 'synthetic-secrets-fixture' > "$RUNNER_TEMP/source/secrets/portal-secret"
           {
             printf 'FOXDEN_SECRETS_DIR=%s\n' "$RUNNER_TEMP/source/secrets"
             printf 'PORTAL_CONFIG_PATH=%s\n' "$RUNNER_TEMP/source/portal"
@@ -254,9 +256,11 @@ jobs:
             --destination "$RUNNER_TEMP/prepared" --output-env "$RUNNER_TEMP/prepared.env" \
             --report reports/prepare.json --require-browser --execute
           python scripts/migration.py restore-rehearsal "$archive" \
-            --destination "$RUNNER_TEMP/restored" --report reports/restore.json --execute
+            --destination "$RUNNER_TEMP/restored" --report reports/restore.json \
+            --production-env "$RUNNER_TEMP/rehearsal.env" --execute
           python scripts/migration.py rollback-rehearsal "$archive" \
-            --destination "$RUNNER_TEMP/rollback" --report reports/rollback.json --execute
+            --destination "$RUNNER_TEMP/rollback" --report reports/rollback.json \
+            --production-env "$RUNNER_TEMP/rehearsal.env" --execute
           cp "$archive.sha256" "$archive.manifest.json" reports/
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
