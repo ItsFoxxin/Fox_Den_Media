@@ -701,6 +701,7 @@ def test_k10_combined_evidence_refuses_incomplete_inputs(rig):
         "production-env-not-supplied": ({**prep, "production_env_supplied": False}, report),
         "prepare-evidence-schema": ({**prep, "schema": "other"}, report),
         "compose-report-schema": (prep, {**report, "schema": "other"}),
+        "project-missing": ({k: v for k, v in prep.items() if k != "project"}, report),
     }
     for reason, (p, r) in cases.items():
         combined = rc.combine_evidence(p, r)
@@ -718,3 +719,16 @@ def test_k10_combine_cli_and_prepare_report_wrapper(rig):
     run = subprocess.run([sys.executable, "-I", str(ROOT / "scripts" / "rehearsal_compose.py"), "combine-evidence",
                           "--prepare-report", str(prep_file), "--compose-report", str(report_file)], capture_output=True, text=True)
     assert run.returncode == 3 and json.loads(run.stdout)["isolation_verified"] is False
+
+
+def test_k10_missing_project_on_either_side_is_never_verified(rig):
+    prep = _prepare_evidence(rig)
+    report = full(rig, rig.render())
+    both_missing_prep = {k: v for k, v in prep.items() if k != "project"}
+    both_missing_report = {**report, "summary": {k: v for k, v in report["summary"].items() if k != "project"}}
+    for p, r in ((both_missing_prep, report), (prep, both_missing_report), (both_missing_prep, both_missing_report),
+                 ({**prep, "project": ""}, report), (prep, {**report, "summary": {**report["summary"], "project": None}}),
+                 ({**prep, "project": None}, {**report, "summary": {**report["summary"], "project": None}})):
+        combined = rc.combine_evidence(p, r)
+        assert combined["isolation_verified"] is False and "project-missing" in combined["isolation_unverified_reasons"]
+        assert "project-mismatch" not in combined["isolation_unverified_reasons"]

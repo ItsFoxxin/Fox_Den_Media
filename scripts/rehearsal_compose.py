@@ -283,7 +283,11 @@ def combine_evidence(prepare_evidence: Mapping[str, Any], compose_report: Mappin
         problems.append("compose-report-not-pass")
     if compose_report.get("production_declaration") != ri.DECLARED:
         problems.append("compose-declaration-not-declared")
-    if (compose_report.get("summary") or {}).get("project") != evidence.get("project"):
+    prepare_project = evidence.get("project")
+    compose_project = (compose_report.get("summary") or {}).get("project")
+    if not isinstance(prepare_project, str) or not prepare_project or not isinstance(compose_project, str) or not compose_project:
+        problems.append("project-missing")
+    elif prepare_project != compose_project:
         problems.append("project-mismatch")
     evidence["compose_model"] = dict(compose_report)
     evidence["production_declaration"] = {"overlap": (prepare_evidence.get("production_declaration") or {}).get("overlap", ri.MISSING),
