@@ -254,6 +254,70 @@ def _cli_error(message: str, status: int) -> int:
     return status
 
 
+def combine_evidence(prepare_evidence: Mapping[str, Any], compose_report: Mapping[str, Any]) -> dict[str, Any]:
+    """Combine ``prepare-rehearsal`` isolation evidence with a ``verify_rehearsal_compose`` report.
+
+    ``rehearsal_isolation.build_evidence`` only sees the base verifier, so it cannot know about the
+    supplemental checks. ``isolation_verified`` here is True only when the prepare record is clean AND
+    the combined Compose report passed for the same project with a declared production input.
+    It means "path overlap and effective Compose model verified"; it never means outbound isolation.
+    """
+    evidence = json.loads(json.dumps(prepare_evidence))  # deep copy, JSON types only
+    problems: list[str] = []
+    if evidence.get("schema") != ri.SCHEMA:
+        problems.append("prepare-evidence-schema")
+    if compose_report.get("schema") != SCHEMA:
+        problems.append("compose-report-schema")
+    if evidence.get("production_env_supplied") is not True:
+        problems.append("production-env-not-supplied")
+    if evidence.get("production_paths_reused") is not False:
+        problems.append("production-paths-reused-or-unknown")
+    if evidence.get("overlaps") != []:
+        problems.append("overlaps-present-or-unknown")
+    if (evidence.get("production_declaration") or {}).get("overlap") != ri.DECLARED:
+        problems.append("overlap-declaration-not-declared")
+    if any(row.get("class") == "unknown" for row in evidence.get("credential_classification") or []) or \
+            "credential_classification" not in evidence:
+        problems.append("credentials-unclassified-or-missing")
+    if compose_report.get("result") != "pass" or compose_report.get("exit_status") != 0:
+        problems.append("compose-report-not-pass")
+    if compose_report.get("production_declaration") != ri.DECLARED:
+        problems.append("compose-declaration-not-declared")
+    if (compose_report.get("summary") or {}).get("project") != evidence.get("project"):
+        problems.append("project-mismatch")
+    evidence["compose_model"] = dict(compose_report)
+    evidence["production_declaration"] = {"overlap": (prepare_evidence.get("production_declaration") or {}).get("overlap", ri.MISSING),
+                                          "compose_model": compose_report.get("production_declaration", ri.MISSING)}
+    evidence["isolation_verified"] = not problems
+    evidence["isolation_scope"] = "path-overlap-and-effective-compose-model"
+    evidence["isolation_unverified_reasons"] = problems
+    evidence["outbound_isolation_established"] = False
+    evidence["operational_acceptance"] = "not-granted"
+    return evidence
+
+
+def combine_main(argv: Sequence[str]) -> int:
+    parser = argparse.ArgumentParser(prog="rehearsal_compose.py combine-evidence",
+                                     description="Combine prepare-rehearsal evidence and a Compose verification report.")
+    parser.add_argument("--prepare-report", required=True, help="prepare-rehearsal JSON (whole report or its isolation_evidence)")
+    parser.add_argument("--compose-report", required=True, help="JSON printed by this tool's verify mode")
+    args = parser.parse_args(list(argv))
+    try:
+        prepare = ri._load_json(args.prepare_report, "prepare report")
+        report = ri._load_json(args.compose_report, "compose report")
+        if not isinstance(prepare, dict) or not isinstance(report, dict):
+            raise IsolationError("Inputs must be JSON objects.")
+        prepare = prepare.get("isolation_evidence", prepare)
+        if not isinstance(prepare, dict):
+            raise IsolationError("isolation_evidence must be a JSON object.")
+        combined = combine_evidence(prepare, report)
+    except (IsolationError, ValueError) as exc:
+        return _cli_error(str(exc), EXIT_USAGE)
+    print(json.dumps(combined, indent=2, sort_keys=True))
+    print("rehearsal-compose: outbound network isolation is NOT established by this record.", file=sys.stderr)
+    return EXIT_PASS if combined["isolation_verified"] else EXIT_INCOMPLETE
+
+
 def teardown_main(argv: Sequence[str]) -> int:
     """PLAN-ONLY teardown: prints what `ri.teardown_plan` would do. Executes nothing, ever."""
     parser = argparse.ArgumentParser(prog="rehearsal_compose.py teardown-plan",
@@ -262,6 +326,9 @@ def teardown_main(argv: Sequence[str]) -> int:
     parser.add_argument("--project-name", required=True)
     parser.add_argument("--operation-id", required=True)
     parser.add_argument("--production-json", help="JSON: {paths:{}}")
+    parser.add_argument("--env-file", required=True, help="the rehearsal env file the stack was started with")
+    parser.add_argument("--compose-file", action="append", required=True)
+    parser.add_argument("--profile", action="append", default=[])
     args = parser.parse_args(list(argv))
     try:
         prod: Any = ri._load_json(args.production_json, "production declaration") if args.production_json else {}
@@ -270,7 +337,15 @@ def teardown_main(argv: Sequence[str]) -> int:
         plan = ri.teardown_plan(args.root, args.project_name, args.operation_id, prod.get("paths"))
     except (IsolationError, ValueError) as exc:
         return _cli_error(str(exc), EXIT_USAGE)
-    print(json.dumps(plan.as_dict(), indent=2, sort_keys=True))
+    record = plan.as_dict()
+    # `down` must see the same model as `up`: project, env file, files and profiles. -v/--rmi/prune stay absent.
+    full = ["docker", "compose", "-p", plan.project_name, "--env-file", args.env_file]
+    for path in args.compose_file:
+        full += ["-f", path]
+    for profile in args.profile:
+        full += ["--profile", profile]
+    record["compose_down_command_full"] = full + ["down"]
+    print(json.dumps(record, indent=2, sort_keys=True))
     print("rehearsal-compose: plan only; nothing was executed or removed.", file=sys.stderr)
     if not plan.ok:
         return EXIT_VIOLATIONS
@@ -281,6 +356,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     if argv and argv[0] == "teardown-plan":
         return teardown_main(argv[1:])
+    if argv and argv[0] == "combine-evidence":
+        return combine_main(argv[1:])
     parser = argparse.ArgumentParser(description="Render and verify a rehearsal's effective Compose model (plan-only).")
     parser.add_argument("--project-name", required=True)
     parser.add_argument("--env-file", required=True)

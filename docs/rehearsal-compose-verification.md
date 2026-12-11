@@ -26,9 +26,9 @@ A passing result means the model checks passed. It does not mean the rehearsal i
 
 ## Plan-only teardown
 
-`python scripts/rehearsal_compose.py teardown-plan --root <dir> --project-name <n> --operation-id <id> --production-json <file>` prints the plan from `rehearsal_isolation.teardown_plan` (marker-matched, no symlinks or mount points, no `-v`, `--rmi`, `--remove-orphans` or prune, scoped by the `com.docker.compose.project` label). It executes nothing. Exit 0 plan ready, 1 refused, 2 input error, 3 ready but no production declaration. The plan's `docker compose -p <n> down` omits `-f`/`--env-file`; B05-4 decides how an owner runs it.
+`python scripts/rehearsal_compose.py teardown-plan --root <dir> --project-name <n> --operation-id <id> --production-json <file>` prints the plan from `rehearsal_isolation.teardown_plan` (marker-matched, no symlinks or mount points, no `-v`, `--rmi`, `--remove-orphans` or prune, scoped by the `com.docker.compose.project` label). It also requires `--env-file`, `--compose-file` (repeatable) and optional `--profile`, and prints `compose_down_command_full` (`docker compose -p <n> --env-file <env> -f <file> [--profile p] down`) so `down` sees the same model as `up`; the base `compose_down_command` is unchanged. It executes nothing. Exit 0 plan ready, 1 refused, 2 input error, 3 ready but no production declaration.
 
 ## Known limits
 
 - Compose JSON shape varies by version; CI ran 2.38.2 and local checks 5.7.1. CI fails (not skips) if Compose is below 2.24. New default service keys in a newer Compose fail closed as `unknown-service-key`.
-- `rehearsal_isolation.build_evidence` does not yet consume the supplemental result; integration after #134/#138 is pending.
+- `rehearsal_isolation.build_evidence` only sees the base verifier. `python scripts/rehearsal_compose.py combine-evidence --prepare-report <prepare-rehearsal json> --compose-report <verify json>` produces the combined record: `isolation_verified` is true only when the prepare record is clean and the combined Compose report passed for the same project with a declared production input (scope: path overlap and effective Compose model). It always states `outbound_isolation_established: false` and `operational_acceptance: not-granted`. Exit 0 verified, 3 not verified (reasons listed).

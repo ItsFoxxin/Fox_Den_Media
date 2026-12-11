@@ -518,7 +518,12 @@ def test_k7_no_rehearsal_module_executes_teardown_or_runs_other_docker_commands(
         runs = [line for line in source.splitlines() if "subprocess.run(" in line or "Popen(" in line or "os.system(" in line]
         assert len(runs) <= (1 if path.name == "rehearsal_compose.py" else 0), (path.name, runs)
     compose_src = (ROOT / "scripts" / "rehearsal_compose.py").read_text(encoding="utf-8")
-    assert '"down"' not in compose_src and "'down'" not in compose_src and '"config", "--format", "json"' in compose_src
+    # "down" appears exactly once: as printed plan text in teardown_main, never as an executed command.
+    assert compose_src.count('"down"') == 1 and "'down'" not in compose_src
+    assert '"config", "--format", "json"' in compose_src
+    start = compose_src.index("def render_effective_model")
+    assert compose_src.index("subprocess.run(") > start and compose_src.index('"down"') > compose_src.index("def teardown_main")
+    assert compose_src.count("subprocess.run(") == 1 and compose_src.index("subprocess.run(") < compose_src.index("def _published")
 
 
 # K8: review F-1..F-7 -------------------------------------------------------------------------------
@@ -635,15 +640,21 @@ def test_k9_teardown_plan_cli_is_plan_only(tmp_path):
     ri.write_marker(root, ri.build_marker(PROJECT, "ab12cd34ef", [str(root)], "0" * 64, "2026-12-10T00:00:00Z"))
     prod = tmp_path / "prod.json"
     prod.write_text(json.dumps({"paths": {"p": str(tmp_path / "production")}}), encoding="utf-8")
-    base = ["--root", str(root), "--project-name", PROJECT, "--operation-id", "ab12cd34ef"]
+    base = ["--root", str(root), "--project-name", PROJECT, "--operation-id", "ab12cd34ef",
+            "--env-file", str(tmp_path / "r.env"), "--compose-file", str(COMPOSE_FILE), "--profile", "music"]
     ok = _teardown_cli(*base, "--production-json", str(prod))
     plan = json.loads(ok.stdout)
     assert ok.returncode == 0 and plan["plan_only"] is True and plan["result"] == "ready"
     assert plan["compose_down_command"] == ["docker", "compose", "-p", PROJECT, "down"]
+    assert plan["compose_down_command_full"] == ["docker", "compose", "-p", PROJECT, "--env-file", str(tmp_path / "r.env"),
+                                                 "-f", str(COMPOSE_FILE), "--profile", "music", "down"]
+    assert not {"-v", "--volumes", "--rmi", "--remove-orphans", "prune"} & set(plan["compose_down_command_full"])
     assert (root / "data").is_dir() and (root / ri.MARKER_NAME).exists()  # nothing removed
     assert _teardown_cli(*base).returncode == 3                          # no declaration: not verified
-    assert _teardown_cli("--root", str(root), "--project-name", "foxden-media", "--operation-id", "ab12cd34ef").returncode == 2
-    assert _teardown_cli("--root", str(root), "--project-name", "foxden-rehearsal-zz99zz99", "--operation-id", "ab12cd34ef").returncode == 1
+    tail = ["--env-file", str(tmp_path / "r.env"), "--compose-file", str(COMPOSE_FILE)]
+    assert _teardown_cli("--root", str(root), "--project-name", "foxden-media", "--operation-id", "ab12cd34ef", *tail).returncode == 2
+    assert _teardown_cli("--root", str(root), "--project-name", "foxden-rehearsal-zz99zz99", "--operation-id", "ab12cd34ef", *tail).returncode == 1
+    assert _teardown_cli("--root", str(root), "--project-name", PROJECT, "--operation-id", "ab12cd34ef").returncode == 2  # env/file required
 
 
 @pytest.mark.parametrize("device", ["/dev/dri:/dev/dri", "/dev/dri/renderD128:/dev/dri/renderD128", "/dev/sda:/dev/xvda", "/dev/kvm:/dev/kvm"])
@@ -653,3 +664,57 @@ def test_k9_hardware_devices_are_refused_without_exception(rig, device):
     import inspect
     assert "allowed_devices" not in inspect.signature(rc.verify_rehearsal_compose).parameters
     assert "device" not in " ".join(a for a in inspect.getsource(rc.main).split() if a.startswith('"--'))
+
+
+# K10: combined evidence (closes the build_evidence gap without editing migration.py) ---------------
+def _prepare_evidence(rig):
+    overlap = ri.compute_overlaps(rig.env.role_paths, {"production": rig.prod}, {"env-file": rig.env_path})
+    creds = ri.classify_credentials(["portal-secret", "wireguard-private-key"])
+    return ri.build_evidence(rig.env, overlap, creds, None, operation_id="ab12cd34ef")
+
+
+def test_k10_combined_evidence_verifies_only_when_both_layers_pass(rig):
+    prep = _prepare_evidence(rig)
+    assert prep["isolation_verified"] is False  # base evidence alone cannot verify (no model)
+    good = rc.combine_evidence(prep, full(rig, rig.render()))
+    assert good["isolation_verified"] is True and good["isolation_unverified_reasons"] == []
+    assert good["outbound_isolation_established"] is False and good["operational_acceptance"] == "not-granted"
+    assert good["isolation_scope"] == "path-overlap-and-effective-compose-model"
+    # the supplemental violation the base layer cannot see:
+    dup = PROBE + "    ports: ['127.0.0.1:%d:80']\n" % rig.env.ports["FOXDEN_PORT"]
+    model = rig.render(override=dup)
+    assert ri.build_evidence(rig.env, ri.compute_overlaps(rig.env.role_paths, {"production": rig.prod}, {"env-file": rig.env_path}),
+                             ri.classify_credentials(["portal-secret"]), rig.verify(model), operation_id="ab12cd34ef")["isolation_verified"] is True
+    bad = rc.combine_evidence(prep, full(rig, model, expected_services=None))
+    assert bad["isolation_verified"] is False and "compose-report-not-pass" in bad["isolation_unverified_reasons"]
+
+
+def test_k10_combined_evidence_refuses_incomplete_inputs(rig):
+    prep = _prepare_evidence(rig)
+    report = full(rig, rig.render())
+    cases = {
+        "project-mismatch": (prep, {**report, "summary": {**report["summary"], "project": "foxden-rehearsal-zz99zz99"}}),
+        "compose-declaration-not-declared": (prep, {**report, "production_declaration": "missing"}),
+        "production-paths-reused-or-unknown": ({**prep, "production_paths_reused": True}, report),
+        "overlaps-present-or-unknown": ({k: v for k, v in prep.items() if k != "overlaps"}, report),
+        "credentials-unclassified-or-missing": ({**prep, "credential_classification": [{"name": "x", "class": "unknown"}]}, report),
+        "production-env-not-supplied": ({**prep, "production_env_supplied": False}, report),
+        "prepare-evidence-schema": ({**prep, "schema": "other"}, report),
+        "compose-report-schema": (prep, {**report, "schema": "other"}),
+    }
+    for reason, (p, r) in cases.items():
+        combined = rc.combine_evidence(p, r)
+        assert combined["isolation_verified"] is False and reason in combined["isolation_unverified_reasons"], reason
+
+
+def test_k10_combine_cli_and_prepare_report_wrapper(rig):
+    prep_file, report_file = rig.tmp / "prep.json", rig.tmp / "cmp.json"
+    prep_file.write_text(json.dumps({"isolation_evidence": _prepare_evidence(rig)}), encoding="utf-8")
+    report_file.write_text(json.dumps(full(rig, rig.render())), encoding="utf-8")
+    run = subprocess.run([sys.executable, "-I", str(ROOT / "scripts" / "rehearsal_compose.py"), "combine-evidence",
+                          "--prepare-report", str(prep_file), "--compose-report", str(report_file)], capture_output=True, text=True)
+    assert run.returncode == 0 and json.loads(run.stdout)["isolation_verified"] is True and "NOT established" in run.stderr
+    report_file.write_text("{}", encoding="utf-8")
+    run = subprocess.run([sys.executable, "-I", str(ROOT / "scripts" / "rehearsal_compose.py"), "combine-evidence",
+                          "--prepare-report", str(prep_file), "--compose-report", str(report_file)], capture_output=True, text=True)
+    assert run.returncode == 3 and json.loads(run.stdout)["isolation_verified"] is False
