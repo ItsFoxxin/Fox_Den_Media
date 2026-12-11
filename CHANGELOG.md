@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.12.0 - 2026-12-11
+
+### Added
+
+- Refs #113 (WP-B04-3): Effective service UID/GID access verification of a restored tree. New `scripts/recovery_access_probe.py` derives its contract from `host_permissions.py` and, per declared service identity, forks a child that drops privilege irreversibly and performs read-only `open`/`access` checks on the restored leaf inodes (no writes, repairs or command execution). `restic_recovery.py restore --privileged-restore --env FILE --verify-service-access` records the result as `effective_access` evidence: `mismatch` and `over-permissive` fail the restore with the evidence and destination preserved; undeclared identities, unrestored datasets, collisions and missing privilege are reported `unverified`, `not-applicable` or `not-exercised` and never count as verified. The flag is off by default, requires root and `--env`, and the new modules are part of the root-protected code set. In-tree ancestor traversal is recorded as information only and supplementary groups are modelled as empty. The result never grants operational or NAS acceptance.
+
+### Validation and rollback
+
+- Synthetic tests (`tests/platform/test_recovery_access_probe.py`, `tests/platform/test_recovery_access_integration.py`) run as root in the migration job against disposable data and genuine Restic; they are not NAS acceptance, and UGOS/Samba layers, a real `group_add` deployment and Restic versions beyond the CI runner's are unexercised.
+- Roll back through a separately reviewed source revision; without the flag a restore is unchanged and no runtime image, NAS state or production service changes.
+
+## 0.11.3 - 2026-12-10
+
+### Fixed
+
+- Fixes #136: `restore-rehearsal` and `rollback-rehearsal` checked only that the destination was empty. They now refuse symlinked path components and destinations that equal, contain or sit inside production role paths, the backup directory or the report path. `--execute` requires `--production-env` (the production env file, read-only use) and refuses a production env that declares no role paths; a dry run only warns. Reports gain an `isolation` block that never claims `isolation_verified` or operational acceptance. The NAS acceptance documents now show `--production-env` on the restore and rollback commands.
+
+### Validation and rollback
+
+- Synthetic tests in `tests/platform/test_rehearsal_isolation_restore.py` cover the overlap, symlink, missing-declaration and CLI cases. They are not operational NAS acceptance.
+- Roll back through a separately reviewed source revision; no runtime image, NAS state or production service changes.
+
 ## 0.11.2 - 2026-12-10
 
 ### Fixed
