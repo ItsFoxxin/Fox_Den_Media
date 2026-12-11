@@ -1,6 +1,6 @@
 # Recovery acceptance sequence (owner-run, documentation only)
 
-**Status:** prepared 2026-12-10 against observed `dev` `a43caa1f8e5ca399b2d6acfc7825f7bbd12da97a` (0.11.1). **Nothing here has been run.**
+**Status:** prepared 2026-12-10, reconciled 2026-12-11 against observed `dev` `4f30b01e1b4762d2c51a420187bf96501a44bda8` (0.12.0) and the head of open PR #139. **Nothing here has been run.**
 No NAS, credential, backup, Restic repository or production service was touched in preparing it. Operational acceptance is
 **not granted** by this document or by any tool report it mentions.
 
@@ -10,15 +10,14 @@ the frozen source, the step is **BLOCKED**, not improvised.
 
 ## 0. Prerequisites (verify against the frozen SHA at A01 of [NAS acceptance](nas-current-dev-acceptance.md))
 
-The commands in steps 4-8 exist only after these changes are merged into the frozen source. At the time of writing all but #134 were
-open pull requests, so their flags were checked against those branches, not against `dev`:
+The commands in steps 4-8 exist only after these changes are merged into the frozen source. At the time of writing #134, #138 and #137 were merged into `dev`; #139 was an open PR, so its flags were checked against that branch, not `dev`:
 
 | Needed for | Change | State when written |
 |---|---|---|
 | `prepare-rehearsal` isolation (allow-listed env, unique project name, no inherited production values) | #134 (B05-2 PATCH-A) | merged to `dev` (0.11.2) |
-| `--production-env` overlap refusal on `restore-rehearsal` / `rollback-rehearsal` | #138 (B05-2 PATCH-B) | open |
-| `--verify-service-access` effective-access probe on Restic `restore` | #137 (WP-B04-3) | open |
-| Effective Compose model verification and plan-only `teardown-plan` (`scripts/rehearsal_compose.py`) | #139 (B05-3) | open draft |
+| `--production-env` overlap refusal on `restore-rehearsal` / `rollback-rehearsal` | #138 (B05-2 PATCH-B) | merged to `dev` |
+| `--verify-service-access` effective-access probe on Restic `restore` | #137 (WP-B04-3) | merged to `dev` (0.12.0) |
+| Effective Compose model verification, `combine-evidence` and plan-only `teardown-plan` (`scripts/rehearsal_compose.py`) | #139 (B05-3) | open draft; a step using it is BLOCKED unless it is in the frozen source |
 
 Re-read each flag with `--help` on the frozen checkout before use. A flag absent from `--help` means that package is not in the
 source and the step is blocked.
@@ -41,7 +40,7 @@ separately authorized, the Restic `backup` described in [Restic recovery](restic
 
 ## 4. Restore into an empty isolated root
 
-Archive path (requires #138):
+Archive path (#138):
 
 ```bash
 python -B scripts/migration.py restore-rehearsal ARCHIVE --destination /ABS/EMPTY/restore \
@@ -53,17 +52,17 @@ python -B scripts/migration.py restore-rehearsal ARCHIVE --destination /ABS/EMPT
 production paths and the command refuses. Add `--apply-ownership` only as root and after review; it applies recorded numeric
 UID/GID. The archive path does not restore ACLs, extended attributes or file capabilities (`metadata_fidelity` says so).
 
-Restic path (requires #137 for `--verify-service-access`; root-run, owner-approved):
+Restic path (#137 adds `--verify-service-access`; root-run, owner-approved):
 
 ```bash
 python -B scripts/restic_recovery.py restore ...repository flags... --snapshot-id FULL_64HEX \
-  --destination /ABS/EMPTY/ISOLATED --privileged-restore [--verify-service-access --env PRIVATE.env]   # add --execute last
+  --destination /ABS/EMPTY/ISOLATED --privileged-restore [--verify-service-access]   # add --execute last; --env PRIVATE.env is required with --verify-service-access
 ```
 
 As root `--privileged-restore` is required; as another user `--accept-unprivileged-restore` is required and the result is
 `limited-not-full-acceptance` and never satisfies a full-metadata gate.
 
-## 5. Prepare the rehearsal environment (requires #134)
+## 5. Prepare the rehearsal environment (#134)
 
 ```bash
 python -B scripts/migration.py prepare-rehearsal ARCHIVE --env /ABS/PRIVATE/production.env \
@@ -83,10 +82,21 @@ python -B scripts/rehearsal_compose.py --project-name foxden-rehearsal-SUFFIX --
   --production-json /ABS/PRIVATE/production.json
 ```
 
-`--production-json` has only `paths`, `ports` and `project_names`. A non-zero exit, or `result` other than `pass`, stops the
-sequence. Do not start any container before a `pass`.
+`--production-json` has only `paths`, `ports` and `project_names`. Exit codes: 0 model checks passed and a production
+declaration was supplied; 1 violations; 2 usage/input error; 3 no violations but the production declaration is missing or empty
+(**not verified**); 4 the effective model could not be rendered (no fallback to source YAML). Anything other than 0 stops the
+sequence. Do not start any container before exit 0. Save the printed JSON, then combine it with the prepare report:
 
-**Limit:** the report states `outbound_isolation_established: false`. Loopback binding limits *inbound* exposure only; this
+```bash
+python -B scripts/rehearsal_compose.py combine-evidence --prepare-report /ABS/PRIVATE/reports/layout.json \
+  --compose-report /ABS/PRIVATE/reports/compose.json
+```
+
+`isolation_verified` is true only when the prepare record is clean and the Compose report passed for the **same project** with a
+declared production input (exit 0 verified; 3 not verified, with reasons listed). Its scope is path overlap plus effective
+Compose model.
+
+**Limit:** every report states `outbound_isolation_established: false`. Loopback binding limits *inbound* exposure only; this
 verification does not prove egress isolation, and the Gluetun/qBittorrent kill-switch must be validated separately on the NAS.
 The current hardware-device refusal stays in force; no hardware-access exception is part of this sequence.
 
@@ -96,23 +106,25 @@ Use the A2-onward cases in [NAS acceptance](nas-current-dev-acceptance.md) (G03 
 history, queues, seeding, VPN behavior and client access. Rollback uses `rollback-rehearsal` with `--production-env` into a
 third empty root from the pre-upgrade archive; never point an older version at a database a newer version has changed.
 
-## 8. Teardown (plan only; requires #139)
+## 8. Teardown (plan only; #139)
 
 ```bash
 python -B scripts/rehearsal_compose.py teardown-plan --root /ABS/EMPTY/rehearsal \
-  --project-name foxden-rehearsal-SUFFIX --operation-id HEX_OPERATION_ID [--production-json /ABS/PRIVATE/production.json]
+  --project-name foxden-rehearsal-SUFFIX --operation-id HEX_OPERATION_ID --env-file /ABS/PRIVATE/rehearsal.env \
+  --compose-file deploy/compose.yaml [--profile PROFILE ...] [--production-json /ABS/PRIVATE/production.json]
 ```
 
 This command **only prints a plan**; it removes and executes nothing. It refuses symlinks, mount points and roots whose marker
-does not match the project name and operation id, and its Compose step never includes volume removal or prune. Exit status is
-non-zero when the plan is refused, and incomplete when no production declaration was supplied. Carrying out the plan is a manual
-owner step limited to the rehearsal project: `docker compose -p PROJECT down` **without** `-v`, no `prune`, no recursive
-`chown`/`chmod`, and removal only of the unique rehearsal root after reading its marker. If #139 is not in the frozen source,
+does not match the project name and operation id, and its Compose step never includes volume removal or prune. It also prints `compose_down_command_full`
+(`docker compose -p PROJECT --env-file ENV -f FILE [--profile P] down`, no `-v`, `--rmi` or prune) so that `down` sees the same
+model as `up`. Exit 0 plan ready; 1 refused; 2 input error; 3 ready but no production declaration. Carrying out the plan is a manual
+owner step limited to the rehearsal project: run the printed `down` command only, no `prune`, no recursive
+`chown`/`chmod`, and remove only the unique rehearsal root after reading its marker. If #139 is not in the frozen source,
 this step is **BLOCKED** (the library function `teardown_plan` exists in `scripts/rehearsal_isolation.py` but has no CLI there).
 
 ## 9. Evidence record (one per rehearsal, private)
 
 Frozen SHA and version; rehearsal project name and operation id; roots, ports and bind IPs; image digests; dropped env keys and
-credential classes; overlap results from steps 4-5; Compose verifier output (step 6); privilege mode and `metadata_fidelity`
+credential classes; overlap results from steps 4-5; Compose verifier and `combine-evidence` output (step 6); privilege mode and `metadata_fidelity`
 (step 4); access-probe disposition if run; approvals A0-A3; teardown result. Final line, always: **operational acceptance:
 not granted** until the owner records it. CI results and synthetic fixtures never satisfy a NAS gate.
