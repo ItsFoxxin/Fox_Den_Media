@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.11.3 - 2026-12-10
+
+### Fixed
+
+- Fixes #136: `restore-rehearsal` and `rollback-rehearsal` checked only that the destination was empty. They now refuse symlinked path components and destinations that equal, contain or sit inside production role paths, the backup directory or the report path. `--execute` requires `--production-env` (the production env file, read-only use) and refuses a production env that declares no role paths; a dry run only warns. Reports gain an `isolation` block that never claims `isolation_verified` or operational acceptance. The NAS acceptance documents now show `--production-env` on the restore and rollback commands.
+
+### Validation and rollback
+
+- Synthetic tests in `tests/platform/test_rehearsal_isolation_restore.py` cover the overlap, symlink, missing-declaration and CLI cases. They are not operational NAS acceptance.
+- Roll back through a separately reviewed source revision; no runtime image, NAS state or production service changes.
+
 ## 0.11.2 - 2026-12-10
 
 ### Fixed

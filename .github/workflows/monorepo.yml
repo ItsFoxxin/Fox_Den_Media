@@ -246,9 +246,11 @@ jobs:
             --destination "$RUNNER_TEMP/prepared" --output-env "$RUNNER_TEMP/prepared.env" \
             --report reports/prepare.json --require-browser --execute
           python scripts/migration.py restore-rehearsal "$archive" \
-            --destination "$RUNNER_TEMP/restored" --report reports/restore.json --execute
+            --destination "$RUNNER_TEMP/restored" --report reports/restore.json \
+            --production-env "$RUNNER_TEMP/rehearsal.env" --execute
           python scripts/migration.py rollback-rehearsal "$archive" \
-            --destination "$RUNNER_TEMP/rollback" --report reports/rollback.json --execute
+            --destination "$RUNNER_TEMP/rollback" --report reports/rollback.json \
+            --production-env "$RUNNER_TEMP/rehearsal.env" --execute
           cp "$archive.sha256" "$archive.manifest.json" reports/
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()

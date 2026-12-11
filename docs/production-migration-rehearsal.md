@@ -99,6 +99,7 @@ Use copied state on a different empty root:
 python -B scripts/migration.py restore-rehearsal \
   /backup/foxden/foxden-state-TIMESTAMP.tar.gz \
   --destination /rehearsal/restore \
+  --production-env production.env \
   --report /rehearsal/reports/restore.json --execute
 
 python -B scripts/migration.py prepare-rehearsal \
@@ -119,6 +120,13 @@ run (`foxden-rehearsal-<suffix>`); override it with `--project-name`, and pin a 
 The production environment must declare role paths for `--execute` (a dry run warns). The destination,
 archive directory, environment output and `--report` paths are checked against production and each other
 before anything is written, and no symlink may appear in the destination path.
+
+`restore-rehearsal` and `rollback-rehearsal` take `--production-env` (the production environment file) and refuse,
+before writing anything, a destination that equals, contains or lies inside any production role path, the backup
+directory or the `--report` path, or that is reached through a symlink. `--execute` is refused without it (a dry
+run warns); their reports gain an `isolation` block (`production_declaration`, `production_paths_reused`,
+`isolation_verified: false`, `operational_acceptance: not-granted`). These commands still restore the archive's
+secrets as copied state; only `prepare-rehearsal` replaces external-network credentials.
 
 Restored external-network credentials (`wireguard-private-key`, `oidc-client-secret`) are overwritten with
 clearly synthetic, unusable values inside the rehearsal root, and a check refuses output if a production
@@ -186,6 +194,7 @@ Restore the immutable pre-migration archive to another empty root:
 python -B scripts/migration.py rollback-rehearsal \
   /backup/foxden/foxden-state-TIMESTAMP.tar.gz \
   --destination /rehearsal/rollback \
+  --production-env production.env \
   --report /rehearsal/reports/rollback.json --execute
 ```
 
