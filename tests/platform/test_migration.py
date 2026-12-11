@@ -4,6 +4,7 @@ import hashlib
 import io
 import json
 import os
+import re
 import sqlite3
 import subprocess
 import sys
@@ -45,7 +46,8 @@ def complete_values(tmp_path: Path) -> dict[str, str]:
                       ("music-staging", "MUSIC_STAGING_PATH"), ("music-downloads", "MUSIC_DOWNLOAD_PATH"),
                       ("media-config", "MEDIA_CONFIG_PATH"), ("gluetun-config", "GLUETUN_CONFIG_PATH")):
         (base / role).mkdir()
-        (base / role / "state.bin").write_bytes(f"synthetic-{role}".encode())
+        # The secrets directory must hold only classified credential names (B05-2 fails closed otherwise).
+        (base / role / ("portal-secret" if role == "foxden-secrets" else "state.bin")).write_bytes(f"synthetic-{role}".encode())
         values[key] = str(base / role)
     return values
 
@@ -457,7 +459,7 @@ def test_prepare_rehearsal_uses_copied_state_and_synthetic_payload_roots(tmp_pat
     assert report and report["production_paths_reused"] is False
     assert report["network_ready"] is False
     assert "live-fixture" not in rendered
-    assert 'COMPOSE_PROJECT_NAME="foxden-rehearsal"' in rendered
+    assert re.search(r'COMPOSE_PROJECT_NAME="foxden-rehearsal-[a-z0-9-]{4,41}"', rendered)
     assert "CHANGE_ME_REHEARSAL_WIREGUARD" in rendered
     assert (tmp_path / "rehearsal" / "synthetic-media" / "music").is_dir()
 
@@ -670,7 +672,7 @@ def mode_values(tmp_path: Path, mode: str, with_jellyfin: bool = False) -> dict[
     for role in sorted(required_backup_roles(mode, with_jellyfin)):
         directory = tmp_path / "deployment" / role
         directory.mkdir(parents=True)
-        (directory / "state.bin").write_bytes(f"synthetic-{role}".encode())
+        (directory / ("portal-secret" if role == "foxden-secrets" else "state.bin")).write_bytes(f"synthetic-{role}".encode())
         values[ROLE_VARIABLE[role]] = str(directory)
     return values
 

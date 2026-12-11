@@ -110,6 +110,27 @@ python -B scripts/migration.py prepare-rehearsal \
 # For a browser-enabled deployment add --require-browser to prepare-rehearsal.
 ```
 
+`prepare-rehearsal` treats `--env` as the **production** environment and never inherits its values:
+the rehearsal environment is built from an explicit allow-list (images, numeric service IDs, time zone,
+log level and resource limits pass through; everything else is dropped and listed **by name only** in the
+report). Binds are forced to `127.0.0.1`, ports differ from production, roles missing from the archive never
+keep a production path, and every path stays under `--destination`. The Compose project name is unique per
+run (`foxden-rehearsal-<suffix>`); override it with `--project-name`, and pin a run id with `--operation-id`.
+The production environment must declare role paths for `--execute` (a dry run warns). The destination,
+archive directory, environment output and `--report` paths are checked against production and each other
+before anything is written, and no symlink may appear in the destination path.
+
+Restored external-network credentials (`wireguard-private-key`, `oidc-client-secret`) are overwritten with
+clearly synthetic, unusable values inside the rehearsal root, and a check refuses output if a production
+external credential is still present there. The production secrets directory (`FOXDEN_SECRETS_DIR` in `--env`)
+must exist for `--execute`: a leak check that cannot run is never a pass, so `--execute` is refused before
+anything is written (a dry run only warns). The report records `credential_leak_check: passed`. Internal secrets are kept and
+listed by name. **A secrets directory entry whose name is not on the classified list is refused**
+(fail closed; the restored state is kept for inspection, but without the production external credential).
+This also applies to older archives that hold other file names in the secrets role. The environment file is
+written atomically with mode 0600 and is never overwritten. The report states `isolation_verified: false`
+until the effective Compose model is verified (separate work package); it is never operational acceptance.
+
 Review `rehearsal.env`. It is intentionally not network-ready. Supply only
 separately approved staging qBittorrent/VPN/OIDC values. Never connect CI or a
 synthetic torrent fixture to production trackers, Authentik, or VPN credentials.

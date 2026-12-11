@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.11.2 - 2026-12-10
+
+### Fixed
+
+- Fixes #135: `prepare-rehearsal` built the rehearsal environment by copying the production environment, kept a restored production WireGuard key under the rehearsal root, and always used one Compose project name. It now builds the environment from an allow-list, replaces external-network credentials with synthetic values (with a leak check that must be able to run), uses a unique validated project name, and checks destination, archive directory, environment output and report paths against production before writing. New flags: `--project-name`, `--operation-id`. Behaviour changes: secrets-directory entries whose names are not on the classified list are refused (including in older archives), `--execute` is refused when the production secrets directory is unavailable so the leak check cannot run, an existing output environment file is no longer overwritten, and any symlink in the destination path is refused.
+
+### Validation and rollback
+
+- Synthetic integration tests replay the reproduction cases (13 of the original 14 fail against the previous implementation); no Docker, NAS or real credentials were used. `isolation_verified` stays false until the effective Compose model verifier exists; operational acceptance is not granted.
+- Roll back through a separately reviewed source revision; no runtime image, NAS state or production service changes.
+
 ## 0.11.1 - 2026-12-09
 
 ### Fixed
