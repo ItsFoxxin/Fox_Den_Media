@@ -23,7 +23,7 @@ torrents, VPN routing, clients, or prior images until an authorized rehearsal.
 | Jellyfin library/history | Stop writes immediately | Restore database/metadata snapshot; validate counts, progress, artwork and clients |
 | qBittorrent resume/seeding | Stop qBittorrent, then Gluetun | Restore appdata/BT_backup, exact save paths and prior versions; compare torrent states |
 | VPN tunnel/firewall | Stop qBittorrent first | Start prior Gluetun, verify tunnel/DNS/kill switch, then prior qBittorrent |
-| Media permissions | Stop publishers/importers | Restore recorded UID/GID/mode/ACL and validate synthetic write/rename before reopening |
+| Media permissions | Stop publishers/importers | Re-apply the recorded numeric UID/GID and mode only through a root-run, reviewed restore (`--apply-ownership` or `--privileged-restore`); ACLs, extended attributes and file capabilities are not restored by the legacy archive path and must be reviewed by hand. Validate synthetic write/rename before reopening |
 | Reverse proxy | Revert routing while direct services remain private | Validate prior Caddy config, TLS, WebSockets, cookies and module routes |
 
 ## Rollback order
@@ -33,7 +33,7 @@ torrents, VPN routing, clients, or prior images until an authorized rehearsal.
 3. Confirm no new process holds the affected state roots.
 4. Preserve the failed deployment and logs separately.
 5. Verify the immutable pre-migration archive and snapshot checksums.
-6. Restore into the approved prior paths with recorded numeric ownership/modes.
+6. Restore into the approved prior paths. Numeric ownership is applied only by an explicit privileged restore; modes are checked, and ACL/xattr/capability state is reported but not restored (see Metadata fidelity).
 7. Start prior Gluetun and validate it before prior qBittorrent.
 8. Start prior databases/applications only after their exact state is restored.
 9. Start prior Jellyfin against its restored config and unchanged internal media paths.
