@@ -2145,7 +2145,9 @@ def fidelity_archive(tmp_path: Path) -> tuple[Path, dict[str, str]]:
     base = Path(values["GLUETUN_CONFIG_PATH"])
     (base / "nested").mkdir()
     (base / "nested" / "empty-dir").mkdir()
-    (base / "nested" / "kept.bin").write_bytes(b"synthetic-nested")
+    kept = base / "nested" / "kept.bin"
+    kept.write_bytes(b"synthetic-nested")
+    kept.chmod(0o640)
     archive = create_backup(values, tmp_path / "backups", mode="full-managed", execute=True, writers_stopped=True)
     assert archive is not None
     return archive, values
