@@ -262,6 +262,7 @@ def test_receipt_subsequent_release():
     (lambda r: r["authenticated_by"].update(run_attempt=0), "FR01_FIELD_INVALID"),
     (lambda r: r["authenticated_by"].update(run_id=True), "FR01_FIELD_INVALID"),
     (lambda r: r["authenticated_by"].pop("run_id"), "FR01_SCHEMA_SHAPE"),
+    (lambda r: r["authenticated_by"].update(attestation_subject_sha256="a" * 64), "FR01_SCHEMA_SHAPE"),
     (lambda r: r.update(extra="x"), "FR01_SCHEMA_SHAPE"),
 ])
 def test_receipt_negatives(mutation, code):
@@ -314,7 +315,7 @@ def test_initialization_valid_and_bound_after_receipt():
     (lambda i: i.pop("receipt_sha256"), "FR01_SCHEMA_SHAPE"),
     (lambda i: i.pop("owner"), "FR01_SCHEMA_SHAPE"),
     (lambda i: i.pop("approval_identity"), "FR01_SCHEMA_SHAPE"),
-    (lambda i: i["owner"].pop("authentication_subject_sha256"), "FR01_SCHEMA_SHAPE"),
+    (lambda i: i["owner"].pop("identity_commitment_sha256"), "FR01_SCHEMA_SHAPE"),
     (lambda i: i["eligibility"].update(no_authenticated_release_exists=False), "FR01_APPROVAL_INVALID"),
     (lambda i: i.update(expires_at=i["issued_at"]), "FR01_APPROVAL_INVALID"),
     (lambda i: i.update(expires_at="2026-12-23T12:00:00Z"), "FR01_APPROVAL_INVALID"),
@@ -367,3 +368,17 @@ def test_error_codes_are_documented():
         assert code in text, code
     for disposition in c.DISPOSITIONS:
         assert f"`{disposition}`" in text
+
+
+def test_no_document_embeds_its_own_exact_byte_digest():
+    """Acyclic commitments: a document cannot contain the digest of its own bytes."""
+    lock, lock_raw, receipt, receipt_raw, init = init_ctx()
+    baseline = make_baseline()
+    for raw, doc in ((lock_raw, lock), (receipt_raw, receipt),
+                     (json.dumps(init, indent=2, sort_keys=True).encode(), init),
+                     (c.canonical_bytes(baseline), baseline)):
+        assert c.exact_bytes_digest(raw) not in json.dumps(doc)
+    assert "attestation_subject_sha256" not in receipt["authenticated_by"]
+    with pytest.raises(ContractError):  # a self-referential field is rejected as unexpected
+        c.validate_receipt({**receipt, "authenticated_by": {**receipt["authenticated_by"],
+                            "attestation_subject_sha256": "a" * 64}})

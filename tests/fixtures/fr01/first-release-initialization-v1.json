@@ -6,14 +6,14 @@
   "approved_source_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
   "baseline_manifest_sha256": "b08c5f9c81616b84ffb2f8d54ca7df168fd90b0ad894d112e50ec1cd3ed351a2",
   "lock_sha256": "979771f8107428684c6325063e671338d159cfc2d23cd09b7e52083bd3d4f1aa",
-  "receipt_sha256": "20cd3700e31d82566d0bf5bce094c32564c6fa7ad3cc9d770fb926a86e28e962",
+  "receipt_sha256": "227502734aad13fc4dc15cdfe1d39f84e682c96fa4976c4ca27628196fe67353",
   "eligibility": {
     "no_authenticated_release_exists": true,
     "release_inventory_commitment_sha256": "b11a85b296a90afc460430434a504e7acb04b064575b7277724688af0e59d189"
   },
   "owner": {
     "login": "owner-one",
-    "authentication_subject_sha256": "3aa1c48d07777f1f4d3ab91b9b7cb233edd64fb45ac5e0f1eeb3484645684080"
+    "identity_commitment_sha256": "3aa1c48d07777f1f4d3ab91b9b7cb233edd64fb45ac5e0f1eeb3484645684080"
   },
   "approval_identity": "init-approval-0001",
   "issued_at": "2026-12-21T12:00:00Z",

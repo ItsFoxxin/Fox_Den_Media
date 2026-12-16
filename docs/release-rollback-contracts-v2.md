@@ -73,8 +73,11 @@ Each object commits only to earlier ones; nothing is circular.
 
 Binds repository, version, source SHA, exact lock-bytes digest, the lock's rollback target
 (must equal it), the baseline digest (first release; `null` for an authenticated predecessor),
-disposition, and the authenticating workflow/run/attempt plus attestation subject digest.
-Authentication itself (attestation verification) is a later work package.
+disposition, and the authenticating workflow/run/attempt.
+The attestation subject is the digest of the receipt's exact bytes and is verified externally; it is never a field
+inside the receipt (that would be self-referential). The same holds for every document: no document embeds its own
+exact-byte digest, and the owner field carries an identity commitment, not a digest of the authorization itself.
+Attestation verification is a later work package.
 
 ## First-release initialization authorization v1
 
@@ -82,7 +85,7 @@ The **final, purpose-bound owner GO** that `1.0.0` may initialize without an aut
 It is issued **after** the accepted receipt and binds: repository, version `1.0.0`, `purpose`
 (`first-release-initialization`), approved source SHA, finalized baseline digest, exact candidate-lock bytes
 digest, exact receipt bytes digest, eligibility (`no_authenticated_release_exists` plus a release-inventory
-commitment), authenticated owner (login plus an authentication-subject digest), approval identity, `issued_at`,
+commitment), authenticated owner (login plus an owner-identity commitment, not a digest of this document), approval identity, `issued_at`,
 `expires_at` (positive window, at most 24 hours; provisional bound) and a single-use nonce. Baseline, lock and
 receipt digests must be distinct. When given the receipt, the validator also requires it to be `accepted`,
 to bind the same lock, source, version and baseline. Verification of the owner authentication itself and nonce

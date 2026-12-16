@@ -77,7 +77,7 @@ MAX_APPROVAL_WINDOW_SECONDS = 24 * 3600  # freshness bound (provisional; Coordin
 INIT_KEYS = {"schema_version", "repository", "version", "purpose", "approved_source_sha",
              "baseline_manifest_sha256", "lock_sha256", "receipt_sha256", "eligibility",
              "owner", "approval_identity", "issued_at", "expires_at", "single_use_nonce"}
-OWNER_KEYS = {"login", "authentication_subject_sha256"}
+OWNER_KEYS = {"login", "identity_commitment_sha256"}
 
 
 class ContractError(ReleaseLockError):
@@ -362,13 +362,12 @@ def validate_receipt(data: Any, *, lock_raw: bytes | None = None,
     else:
         ensure(root["baseline_manifest_sha256"] is None, "FR01_BINDING_MISMATCH",
                "baseline digest not allowed for authenticated predecessor")
-    ab = _keys(root["authenticated_by"], {"workflow", "run_id", "run_attempt", "attestation_subject_sha256"},
+    ab = _keys(root["authenticated_by"], {"workflow", "run_id", "run_attempt"},
                "authentication")
     ensure(ab["workflow"] == ".github/workflows/release-acceptance.yml", "FR01_FIELD_INVALID",
            "untrusted authenticating workflow")
     for key in ("run_id", "run_attempt"):
         ensure(type(ab[key]) is int and ab[key] >= 1, "FR01_FIELD_INVALID", f"invalid {key}")
-    _re(ab["attestation_subject_sha256"], SHA256, "attestation subject")
     _time(root["issued_at"], "issue time")
     if lock_raw is not None:
         ensure(exact_bytes_digest(lock_raw) == root["lock_sha256"], "FR01_BINDING_MISMATCH",
@@ -414,7 +413,7 @@ def validate_initialization(data: Any, *, now: str | None = None,
     _re(elig["release_inventory_commitment_sha256"], SHA256, "inventory commitment")
     owner = _keys(root["owner"], OWNER_KEYS, "owner")
     _re(owner["login"], ACTOR, "owner login")
-    _re(owner["authentication_subject_sha256"], SHA256, "owner authentication subject")
+    _re(owner["identity_commitment_sha256"], SHA256, "owner identity commitment")
     _re(root["approval_identity"], TOKEN, "approval identity")
     _time(root["issued_at"], "issue time"); _time(root["expires_at"], "expiry")
     window = _epoch(root["expires_at"]) - _epoch(root["issued_at"])

@@ -72,14 +72,14 @@
       "additionalProperties": false,
       "required": [
         "login",
-        "authentication_subject_sha256"
+        "identity_commitment_sha256"
       ],
       "properties": {
         "login": {
           "type": "string",
           "pattern": "^[A-Za-z0-9][A-Za-z0-9-]{0,38}$"
         },
-        "authentication_subject_sha256": {
+        "identity_commitment_sha256": {
           "type": "string",
           "pattern": "^[0-9a-f]{64}$"
         }

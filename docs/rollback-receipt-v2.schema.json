@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://github.com/ItsFoxxin/Fox_Den_Media/blob/dev/docs/rollback-receipt-v2.schema.json",
   "title": "Fox Den Media rollback acceptance receipt v2",
-  "description": "Authenticated by artifact attestation of its exact bytes. Binds the finalized baseline (first release) or predecessor lock, and the exact candidate lock bytes.",
+  "description": "Authenticated by an artifact attestation whose subject is the digest of this file's exact bytes. That digest is verified externally and is NEVER a field inside the receipt (it would be self-referential). Binds the finalized baseline (first release) or predecessor lock, and the exact candidate lock bytes.",
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -103,8 +103,7 @@
       "required": [
         "workflow",
         "run_id",
-        "run_attempt",
-        "attestation_subject_sha256"
+        "run_attempt"
       ],
       "properties": {
         "workflow": {
@@ -117,10 +116,6 @@
         "run_attempt": {
           "type": "integer",
           "minimum": 1
-        },
-        "attestation_subject_sha256": {
-          "type": "string",
-          "pattern": "^[0-9a-f]{64}$"
         }
       }
     },

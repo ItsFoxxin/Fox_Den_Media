@@ -71,7 +71,7 @@ def make_receipt(lock_raw, lock):
         "baseline_manifest_sha256": lock["rollback"].get("baseline_manifest_sha256"),
         "disposition": "accepted",
         "authenticated_by": {"workflow": ".github/workflows/release-acceptance.yml", "run_id": 99,
-                             "run_attempt": 1, "attestation_subject_sha256": h("subject")},
+                             "run_attempt": 1},
         "issued_at": "2026-12-21T09:00:00Z",
     }
 
@@ -89,7 +89,7 @@ def make_init(lock_raw=None, receipt_raw=None):
         "receipt_sha256": hashlib.sha256(receipt_raw).hexdigest(),
         "eligibility": {"no_authenticated_release_exists": True,
                         "release_inventory_commitment_sha256": h("inventory")},
-        "owner": {"login": "owner-one", "authentication_subject_sha256": h("owner-auth")},
+        "owner": {"login": "owner-one", "identity_commitment_sha256": h("owner-auth")},
         "approval_identity": "init-approval-0001",
         "issued_at": "2026-12-21T12:00:00Z",
         "expires_at": "2026-12-22T12:00:00Z", "single_use_nonce": h("nonce"),
