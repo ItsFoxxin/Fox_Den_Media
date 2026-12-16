@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.12.1 - 2026-12-16
+
+### Fixed
+
+- Fixes #149: Upgrade `login` and `passwd` (source package `shadow`) in the Portal, Media and Music Bookworm images to Debian 1:4.13.1+dfsg1-0+deb12u1 (CVE-2026-150246, DLA-4990-1) by extending the existing explicitly scoped, signed-APT `--only-upgrade` step, failing the build with `dpkg --compare-versions` when the fixed version is unavailable, and printing the installed versions and `apt-cache policy` for provenance. These are the six fixable HIGH Trivy rows (two per image) recorded under Issue #76; no base-image migration, repository change, APT authentication change or unrelated package upgrade is made. Issue #76 remains open as the vulnerability-disposition gate.
+
+### Validation and rollback
+
+- Validation is by CI image builds, same-database Trivy comparison and regression tests on the PR; see PR #151 for results.
+- Roll back by reverting this change; it affects only the three image build recipes and release metadata.
+
 ## 0.12.0 - 2026-12-11
 
 ### Added
