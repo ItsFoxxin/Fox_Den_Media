@@ -22,7 +22,7 @@ RUN test "${APP_UID}" -gt 0 \
     && apt-get install -y --no-install-recommends \
         ca-certificates \
         ffmpeg \
-    && apt-get install -y --no-install-recommends --only-upgrade openssl libssl3 libpam0g libpam-modules libpam-modules-bin libpam-runtime libzstd1 zlib1g libc6 libc-bin bsdutils libblkid1 libmount1 libsmartcols1 libuuid1 mount util-linux util-linux-extra \
+    && apt-get install -y --no-install-recommends --only-upgrade openssl libssl3 libpam0g libpam-modules libpam-modules-bin libpam-runtime libzstd1 zlib1g libc6 libc-bin bsdutils libblkid1 libmount1 libsmartcols1 libuuid1 mount util-linux util-linux-extra login passwd \
     && dpkg --compare-versions "$(dpkg-query -W -f='${Version}' openssl)" ge '3.0.22-1~deb12u2' \
     && dpkg --compare-versions "$(dpkg-query -W -f='${Version}' libssl3)" ge '3.0.22-1~deb12u2' \
     && dpkg --compare-versions "$(dpkg-query -W -f='${Version}' libpam0g)" ge '1.5.2-6+deb12u3' \
@@ -41,6 +41,10 @@ RUN test "${APP_UID}" -gt 0 \
     && dpkg --compare-versions "$(dpkg-query -W -f='${Version}' mount)" ge '2.38.1-5+deb12u4' \
     && dpkg --compare-versions "$(dpkg-query -W -f='${Version}' util-linux)" ge '2.38.1-5+deb12u4' \
     && dpkg --compare-versions "$(dpkg-query -W -f='${Version}' util-linux-extra)" ge '2.38.1-5+deb12u4' \
+    && dpkg --compare-versions "$(dpkg-query -W -f='${Version}' login)" ge '1:4.13.1+dfsg1-0+deb12u1' \
+    && dpkg --compare-versions "$(dpkg-query -W -f='${Version}' passwd)" ge '1:4.13.1+dfsg1-0+deb12u1' \
+    && dpkg-query -W -f='installed-package ${Package} ${Version}\n' login passwd \
+    && apt-cache policy login passwd \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --gid "${APP_GID}" foxden \
     && useradd --uid "${APP_UID}" --gid "${APP_GID}" \
