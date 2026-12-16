@@ -72,9 +72,12 @@ BASELINE_KEYS = {"schema_version", "repository", "release_version", "canonicaliz
 RECEIPT_KEYS = {"schema_version", "repository", "version", "source_sha", "lock_sha256",
                 "rollback_target", "baseline_manifest_sha256", "disposition",
                 "authenticated_by", "issued_at"}
-INIT_KEYS = {"schema_version", "repository", "version", "approved_source_sha",
-             "baseline_manifest_sha256", "eligibility", "approver", "approved_at",
-             "expires_at", "single_use_nonce"}
+INIT_PURPOSE = "first-release-initialization"
+MAX_APPROVAL_WINDOW_SECONDS = 24 * 3600  # freshness bound (provisional; Coordinator to confirm)
+INIT_KEYS = {"schema_version", "repository", "version", "purpose", "approved_source_sha",
+             "baseline_manifest_sha256", "lock_sha256", "receipt_sha256", "eligibility",
+             "owner", "approval_identity", "issued_at", "expires_at", "single_use_nonce"}
+OWNER_KEYS = {"login", "authentication_subject_sha256"}
 
 
 class ContractError(ReleaseLockError):
@@ -380,31 +383,65 @@ def validate_receipt(data: Any, *, lock_raw: bytes | None = None,
                "receipt does not bind the finalized baseline")
 
 
-# --------------------------------------------------------- initialization approval
+# --------------------------------------------------------- initialization authorization
+def _epoch(stamp: str) -> int:
+    import calendar
+    import time
+    return calendar.timegm(time.strptime(stamp, "%Y-%m-%dT%H:%M:%SZ"))
+
+
 def validate_initialization(data: Any, *, now: str | None = None,
                             baseline_sha256: str | None = None,
-                            source_sha: str | None = None) -> None:
-    root = _keys(data, INIT_KEYS, "initialization approval")
-    ensure(root["schema_version"] == INIT_SCHEMA, "FR01_SCHEMA_UNKNOWN", "unknown approval schema")
+                            source_sha: str | None = None,
+                            lock_raw: bytes | None = None,
+                            receipt_raw: bytes | None = None) -> None:
+    """Final, purpose-bound owner initialization GO. It sits AFTER the accepted receipt
+    in the acyclic order (baseline -> lock -> lock digest -> receipt -> this -> separate
+    fresh F-03 approval). Any earlier eligibility/preflight authorization is a different
+    object and is never this GO. `now` is required for a freshness decision by callers."""
+    root = _keys(data, INIT_KEYS, "initialization authorization")
+    ensure(root["schema_version"] == INIT_SCHEMA, "FR01_SCHEMA_UNKNOWN", "unknown authorization schema")
     ensure(root["repository"] == REPOSITORY, "FR01_BINDING_MISMATCH", "wrong repository")
-    ensure(root["version"] == INITIAL_RELEASE, "FR01_APPROVAL_INVALID", "approval applies only to 1.0.0")
+    ensure(root["version"] == INITIAL_RELEASE, "FR01_APPROVAL_INVALID", "authorization applies only to 1.0.0")
+    ensure(root["purpose"] == INIT_PURPOSE, "FR01_APPROVAL_INVALID", "wrong authorization purpose")
     _re(root["approved_source_sha"], SHA1, "approved source SHA")
-    _re(root["baseline_manifest_sha256"], SHA256, "baseline digest")
+    for key in ("baseline_manifest_sha256", "lock_sha256", "receipt_sha256", "single_use_nonce"):
+        _re(root[key], SHA256, key)
     elig = _keys(root["eligibility"], {"no_authenticated_release_exists", "release_inventory_commitment_sha256"},
                  "eligibility")
     ensure(elig["no_authenticated_release_exists"] is True, "FR01_APPROVAL_INVALID",
            "first-release eligibility not established")
     _re(elig["release_inventory_commitment_sha256"], SHA256, "inventory commitment")
-    _re(root["approver"], ACTOR, "approver")
-    _time(root["approved_at"], "approval time"); _time(root["expires_at"], "expiry")
-    ensure(root["approved_at"] < root["expires_at"], "FR01_APPROVAL_INVALID", "approval already expired")
-    _re(root["single_use_nonce"], SHA256, "nonce")
+    owner = _keys(root["owner"], OWNER_KEYS, "owner")
+    _re(owner["login"], ACTOR, "owner login")
+    _re(owner["authentication_subject_sha256"], SHA256, "owner authentication subject")
+    _re(root["approval_identity"], TOKEN, "approval identity")
+    _time(root["issued_at"], "issue time"); _time(root["expires_at"], "expiry")
+    window = _epoch(root["expires_at"]) - _epoch(root["issued_at"])
+    ensure(0 < window <= MAX_APPROVAL_WINDOW_SECONDS, "FR01_APPROVAL_INVALID",
+           "approval window must be positive and within the freshness bound")
+    ensure(len({root["baseline_manifest_sha256"], root["lock_sha256"], root["receipt_sha256"]}) == 3,
+           "FR01_DIGEST_CONFUSION", "baseline, lock and receipt digests must be distinct")
     if now is not None:
-        ensure(root["approved_at"] <= now < root["expires_at"], "FR01_APPROVAL_INVALID",
-               "approval not currently valid")
+        ensure(root["issued_at"] <= now < root["expires_at"], "FR01_APPROVAL_INVALID",
+               "authorization not currently valid")
     if baseline_sha256 is not None:
         ensure(root["baseline_manifest_sha256"] == baseline_sha256, "FR01_BINDING_MISMATCH",
-               "approval binds a different baseline")
+               "authorization binds a different baseline")
     if source_sha is not None:
         ensure(root["approved_source_sha"] == source_sha, "FR01_BINDING_MISMATCH",
-               "approval binds a different source")
+               "authorization binds a different source")
+    if lock_raw is not None:
+        ensure(exact_bytes_digest(lock_raw) == root["lock_sha256"], "FR01_BINDING_MISMATCH",
+               "authorization does not bind the exact lock bytes")
+    if receipt_raw is not None:
+        ensure(exact_bytes_digest(receipt_raw) == root["receipt_sha256"], "FR01_BINDING_MISMATCH",
+               "authorization does not bind the exact receipt bytes")
+        receipt = parse_document(receipt_raw, max_bytes=MAX_RECEIPT_BYTES)
+        validate_receipt(receipt, baseline_sha256=root["baseline_manifest_sha256"])
+        ensure(receipt["disposition"] == "accepted", "FR01_DISPOSITION_INVALID",
+               "receipt is not accepted")
+        ensure(receipt["lock_sha256"] == root["lock_sha256"] and
+               receipt["source_sha"] == root["approved_source_sha"] and
+               receipt["version"] == root["version"], "FR01_BINDING_MISMATCH",
+               "receipt binds a different lock, source or version")

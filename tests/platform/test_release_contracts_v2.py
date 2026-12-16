@@ -7,7 +7,7 @@ from scripts import release_contracts_v2 as c
 from scripts.release_contracts_v2 import ContractError
 from scripts.release_lock import ReleaseLockError, validate_lock
 from tests.platform.fr01_fixtures import (
-    SRC, h, lock_bytes, make_baseline, make_init, make_lock_v2, make_receipt, baseline_digest,
+    SRC, h, lock_bytes, make_baseline, make_init, make_lock_v2, make_receipt, baseline_digest, receipt_bytes,
 )
 from tests.platform.test_release_lock import COMPOSE, make_lock, render
 
@@ -54,8 +54,10 @@ def test_fixture_files_validate_and_match_builders():
     c.validate_baseline(baseline)
     receipt = c.parse_document((FIXTURES / "rollback-receipt-v2.json").read_bytes(), max_bytes=c.MAX_RECEIPT_BYTES)
     c.validate_receipt(receipt, lock_raw=lock_raw, lock=lock, baseline_sha256=baseline_digest(baseline))
+    receipt_raw = (FIXTURES / "rollback-receipt-v2.json").read_bytes()
     c.validate_initialization(json.loads((FIXTURES / "first-release-initialization-v1.json").read_text()),
-                              now="2026-12-21T00:00:00Z", baseline_sha256=baseline_digest(), source_sha=SRC)
+                              now="2026-12-21T13:00:00Z", baseline_sha256=baseline_digest(), source_sha=SRC,
+                              lock_raw=lock_raw, receipt_raw=receipt_raw)
 
 
 try:
@@ -283,31 +285,80 @@ def test_receipt_authenticated_predecessor_requires_predecessor_binding():
     fails("FR01_BINDING_MISMATCH", c.validate_receipt, rc2)
 
 
-# ------------------------------------------------------- initialization approval
-def test_initialization_valid_and_bound():
-    c.validate_initialization(make_init(), now="2026-12-21T00:00:00Z",
-                              baseline_sha256=baseline_digest(), source_sha=SRC)
+# ------------------------------------------------- initialization authorization
+NOW = "2026-12-21T13:00:00Z"
+
+
+def init_ctx():
+    lock = make_lock_v2(); lock_raw = lock_bytes(lock)
+    receipt = make_receipt(lock_raw, lock); receipt_raw = receipt_bytes(receipt)
+    return lock, lock_raw, receipt, receipt_raw, make_init(lock_raw, receipt_raw)
+
+
+def check_init(init, lock_raw, receipt_raw):
+    c.validate_initialization(init, now=NOW, baseline_sha256=baseline_digest(), source_sha=SRC,
+                              lock_raw=lock_raw, receipt_raw=receipt_raw)
+
+
+def test_initialization_valid_and_bound_after_receipt():
+    _, lock_raw, _, receipt_raw, init = init_ctx()
+    check_init(init, lock_raw, receipt_raw)
+    assert init["purpose"] == "first-release-initialization"
 
 
 @pytest.mark.parametrize("mutation,code", [
     (lambda i: i.update(version="1.0.1"), "FR01_APPROVAL_INVALID"),
+    (lambda i: i.update(purpose="release-publication"), "FR01_APPROVAL_INVALID"),
+    (lambda i: i.pop("purpose"), "FR01_SCHEMA_SHAPE"),
+    (lambda i: i.pop("lock_sha256"), "FR01_SCHEMA_SHAPE"),
+    (lambda i: i.pop("receipt_sha256"), "FR01_SCHEMA_SHAPE"),
+    (lambda i: i.pop("owner"), "FR01_SCHEMA_SHAPE"),
+    (lambda i: i.pop("approval_identity"), "FR01_SCHEMA_SHAPE"),
+    (lambda i: i["owner"].pop("authentication_subject_sha256"), "FR01_SCHEMA_SHAPE"),
     (lambda i: i["eligibility"].update(no_authenticated_release_exists=False), "FR01_APPROVAL_INVALID"),
-    (lambda i: i.update(expires_at="2026-12-20T12:00:00Z"), "FR01_APPROVAL_INVALID"),
+    (lambda i: i.update(expires_at=i["issued_at"]), "FR01_APPROVAL_INVALID"),
+    (lambda i: i.update(expires_at="2026-12-23T12:00:00Z"), "FR01_APPROVAL_INVALID"),
     (lambda i: i.update(single_use_nonce="short"), "FR01_FIELD_INVALID"),
     (lambda i: i.update(approved_source_sha="b" * 40), "FR01_BINDING_MISMATCH"),
     (lambda i: i.update(baseline_manifest_sha256="b" * 64), "FR01_BINDING_MISMATCH"),
-    (lambda i: i.update(lock_sha256="c" * 64), "FR01_SCHEMA_SHAPE"),
-    (lambda i: i.pop("approver"), "FR01_SCHEMA_SHAPE"),
+    (lambda i: i.update(lock_sha256="b" * 64), "FR01_BINDING_MISMATCH"),
+    (lambda i: i.update(receipt_sha256="b" * 64), "FR01_BINDING_MISMATCH"),
+    (lambda i: i.update(receipt_sha256=i["lock_sha256"]), "FR01_DIGEST_CONFUSION"),
+    (lambda i: i.update(extra="x"), "FR01_SCHEMA_SHAPE"),
 ])
 def test_initialization_negatives(mutation, code):
-    i = make_init(); mutation(i)
-    fails(code, c.validate_initialization, i, now="2026-12-21T00:00:00Z",
-          baseline_sha256=baseline_digest(), source_sha=SRC)
+    _, lock_raw, _, receipt_raw, init = init_ctx(); mutation(init)
+    fails(code, c.validate_initialization, init, now=NOW, baseline_sha256=baseline_digest(),
+          source_sha=SRC, lock_raw=lock_raw, receipt_raw=receipt_raw)
 
 
-def test_initialization_expired_or_not_yet_valid():
-    fails("FR01_APPROVAL_INVALID", c.validate_initialization, make_init(), now="2027-01-01T00:00:00Z")
-    fails("FR01_APPROVAL_INVALID", c.validate_initialization, make_init(), now="2026-12-19T00:00:00Z")
+def test_initialization_rejects_reserialized_lock_or_receipt_and_stale_time():
+    lock, lock_raw, receipt, receipt_raw, init = init_ctx()
+    fails("FR01_BINDING_MISMATCH", c.validate_initialization, init, lock_raw=json.dumps(lock).encode())
+    fails("FR01_BINDING_MISMATCH", c.validate_initialization, init, receipt_raw=json.dumps(receipt).encode())
+    fails("FR01_APPROVAL_INVALID", c.validate_initialization, init, now="2026-12-23T00:00:00Z")
+    fails("FR01_APPROVAL_INVALID", c.validate_initialization, init, now="2026-12-20T00:00:00Z")
+
+
+@pytest.mark.parametrize("disposition", ["rejected", "suspended"])
+def test_initialization_requires_accepted_receipt(disposition):
+    lock = make_lock_v2(); lock_raw = lock_bytes(lock)
+    receipt = make_receipt(lock_raw, lock); receipt["disposition"] = disposition
+    receipt_raw = receipt_bytes(receipt)
+    fails("FR01_DISPOSITION_INVALID", c.validate_initialization, make_init(lock_raw, receipt_raw),
+          receipt_raw=receipt_raw)
+
+
+def test_initialization_receipt_must_bind_same_lock_and_baseline():
+    lock = make_lock_v2(); lock_raw = lock_bytes(lock)
+    other = make_lock_v2(); other["compose_sha256"] = "9" * 64; other_raw = lock_bytes(other)
+    receipt_raw = receipt_bytes(make_receipt(other_raw, other))
+    fails("FR01_BINDING_MISMATCH", c.validate_initialization, make_init(lock_raw, receipt_raw),
+          receipt_raw=receipt_raw)
+    wrong_baseline = make_lock_v2(rollback={"target_type": "initial-operational-baseline",
+                                            "baseline_manifest_sha256": "8" * 64})
+    wb_raw = lock_bytes(wrong_baseline); rb_raw = receipt_bytes(make_receipt(wb_raw, wrong_baseline))
+    fails("FR01_BINDING_MISMATCH", c.validate_initialization, make_init(wb_raw, rb_raw), receipt_raw=rb_raw)
 
 
 def test_error_codes_are_documented():

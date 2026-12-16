@@ -57,7 +57,7 @@ def make_lock_v2(version="1.0.0", rollback=None):
 
 
 def lock_bytes(lock):
-    return (json.dumps(lock, indent=2) + "\n").encode()
+    return (json.dumps(lock, indent=2, sort_keys=True) + "\n").encode()
 
 
 def make_receipt(lock_raw, lock):
@@ -76,13 +76,25 @@ def make_receipt(lock_raw, lock):
     }
 
 
-def make_init():
+def make_init(lock_raw=None, receipt_raw=None):
+    if lock_raw is None:
+        lock = make_lock_v2(); lock_raw = lock_bytes(lock)
+        receipt_raw = receipt_bytes(make_receipt(lock_raw, lock))
     return {
         "schema_version": "foxden.first-release-initialization.v1",
         "repository": "ItsFoxxin/Fox_Den_Media", "version": "1.0.0",
+        "purpose": "first-release-initialization",
         "approved_source_sha": SRC, "baseline_manifest_sha256": baseline_digest(),
+        "lock_sha256": hashlib.sha256(lock_raw).hexdigest(),
+        "receipt_sha256": hashlib.sha256(receipt_raw).hexdigest(),
         "eligibility": {"no_authenticated_release_exists": True,
                         "release_inventory_commitment_sha256": h("inventory")},
-        "approver": "owner-one", "approved_at": "2026-12-20T12:00:00Z",
-        "expires_at": "2026-12-27T12:00:00Z", "single_use_nonce": h("nonce"),
+        "owner": {"login": "owner-one", "authentication_subject_sha256": h("owner-auth")},
+        "approval_identity": "init-approval-0001",
+        "issued_at": "2026-12-21T12:00:00Z",
+        "expires_at": "2026-12-22T12:00:00Z", "single_use_nonce": h("nonce"),
     }
+
+
+def receipt_bytes(receipt):
+    return (json.dumps(receipt, indent=2, sort_keys=True) + "\n").encode()

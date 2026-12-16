@@ -1,20 +1,20 @@
 {
-  "schema_version": "foxden.rollback-receipt.v2",
-  "repository": "ItsFoxxin/Fox_Den_Media",
-  "version": "1.0.0",
-  "source_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-  "lock_sha256": "8daae88a4af8b97c79835408dcdbeec533b6bc34fe9d300019b6e9b2613e5ccb",
-  "rollback_target": {
-    "target_type": "initial-operational-baseline",
-    "baseline_manifest_sha256": "b08c5f9c81616b84ffb2f8d54ca7df168fd90b0ad894d112e50ec1cd3ed351a2"
+  "authenticated_by": {
+    "attestation_subject_sha256": "a9491f4c1bf7b0cffbadcba2db8f028e4b3f2867cb59e1f3a0bc1968f3c51242",
+    "run_attempt": 1,
+    "run_id": 99,
+    "workflow": ".github/workflows/release-acceptance.yml"
   },
   "baseline_manifest_sha256": "b08c5f9c81616b84ffb2f8d54ca7df168fd90b0ad894d112e50ec1cd3ed351a2",
   "disposition": "accepted",
-  "authenticated_by": {
-    "workflow": ".github/workflows/release-acceptance.yml",
-    "run_id": 99,
-    "run_attempt": 1,
-    "attestation_subject_sha256": "a9491f4c1bf7b0cffbadcba2db8f028e4b3f2867cb59e1f3a0bc1968f3c51242"
+  "issued_at": "2026-12-21T09:00:00Z",
+  "lock_sha256": "979771f8107428684c6325063e671338d159cfc2d23cd09b7e52083bd3d4f1aa",
+  "repository": "ItsFoxxin/Fox_Den_Media",
+  "rollback_target": {
+    "baseline_manifest_sha256": "b08c5f9c81616b84ffb2f8d54ca7df168fd90b0ad894d112e50ec1cd3ed351a2",
+    "target_type": "initial-operational-baseline"
   },
-  "issued_at": "2026-12-21T09:00:00Z"
+  "schema_version": "foxden.rollback-receipt.v2",
+  "source_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "version": "1.0.0"
 }

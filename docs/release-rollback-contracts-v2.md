@@ -64,9 +64,10 @@ whitespace, UTF-8 without ASCII escaping, integers only. Baseline digest = SHA-2
 ## Evidence dependency order (no circular commitments)
 
 1. Finalize baseline. 2. Commit its digest. 3. Construct candidate lock (binds the digest).
-4. Hash the exact lock bytes. 5. Authenticate the receipt binding baseline and lock.
-6. Produce signed R4 evidence. 7. Obtain separate R5 authorization.
-The initialization approval (below) precedes step 3 and therefore never binds the lock.
+4. Hash the exact lock bytes. 5. Authenticate the acceptance receipt binding baseline and lock.
+6. Hash the exact receipt bytes; the owner issues the purpose-bound initialization authorization binding
+baseline, lock and receipt digests. 7. Produce signed R4 evidence. 8. Obtain the separate fresh F-03/R5 authorization.
+Each object commits only to earlier ones; nothing is circular.
 
 ## Rollback acceptance receipt v2
 
@@ -75,14 +76,26 @@ Binds repository, version, source SHA, exact lock-bytes digest, the lock's rollb
 disposition, and the authenticating workflow/run/attempt plus attestation subject digest.
 Authentication itself (attestation verification) is a later work package.
 
-## First-release initialization approval v1
+## First-release initialization authorization v1
 
-Owner approval that `1.0.0` may initialize without an authenticated predecessor. Binds repository,
-version `1.0.0`, approved source SHA and baseline digest; carries eligibility
-(`no_authenticated_release_exists` plus a release-inventory commitment), approver, validity window
-(`approved_at` < `expires_at`) and a single-use nonce. It is not a release, publication or deployment authorization.
-*Reading note:* the FR-01 brief was truncated after "binding repository, version, approved source, baseline"; the
-eligibility, window and nonce fields are this implementation's reading and are for the Coordinator to confirm.
+The **final, purpose-bound owner GO** that `1.0.0` may initialize without an authenticated predecessor.
+It is issued **after** the accepted receipt and binds: repository, version `1.0.0`, `purpose`
+(`first-release-initialization`), approved source SHA, finalized baseline digest, exact candidate-lock bytes
+digest, exact receipt bytes digest, eligibility (`no_authenticated_release_exists` plus a release-inventory
+commitment), authenticated owner (login plus an authentication-subject digest), approval identity, `issued_at`,
+`expires_at` (positive window, at most 24 hours; provisional bound) and a single-use nonce. Baseline, lock and
+receipt digests must be distinct. When given the receipt, the validator also requires it to be `accepted`,
+to bind the same lock, source, version and baseline. Verification of the owner authentication itself and nonce
+consumption belong to FR-06. It is not a release, publication or deployment authorization: a separate fresh
+F-03 run/attempt approval still follows.
+
+An earlier eligibility/preflight authorization, if ever useful, would be a different object and never this GO.
+
+## Discriminators
+
+`rollback.target_type` is the single discriminator for rollback targets in every FR-02..FR-07 consumer
+(the Architect's illustrative `kind` is not used). The image `recovery.method` field is a separate discriminator
+for baseline image recovery only.
 
 ## Vocabulary
 
@@ -106,7 +119,7 @@ Dispositions: `accepted` (only value R4 evidence may consume), `rejected`, `susp
 | `FR01_BINDING_MISMATCH` | Documents bind different repo/source/lock/baseline |
 | `FR01_DIGEST_CONFUSION` | Configuration ID reused as a manifest/archive digest |
 | `FR01_EVIDENCE_INCOMPLETE` | Unverified, missing, duplicated or non-independent evidence |
-| `FR01_APPROVAL_INVALID` | Initialization approval ineligible, expired or wrong version |
+| `FR01_APPROVAL_INVALID` | Initialization authorization ineligible, wrong purpose/version, stale or outside the freshness bound |
 | `FR01_DISPOSITION_INVALID` | Unknown disposition |
 
 ## Bounded parsing
