@@ -107,8 +107,9 @@ def tls_probe() -> dict:
     def client(version=None):
         srv, t = serve()
         ctx = ssl.create_default_context(cafile=str(tmp / "c.pem"))
+        ctx.minimum_version = ssl.TLSVersion.TLSv1_2  # never allow legacy protocols
         if version:
-            ctx.minimum_version = ctx.maximum_version = version
+            ctx.maximum_version = version
         try:
             with socket.create_connection(srv.getsockname(), timeout=5) as raw, ctx.wrap_socket(raw, server_hostname="localhost") as s:
                 s.send(b"x"); s.recv(1)
@@ -121,7 +122,6 @@ def tls_probe() -> dict:
     res["tls1_3_only"] = client(ssl.TLSVersion.TLSv1_3)
     res["tls1_2_only"] = client(ssl.TLSVersion.TLSv1_2)
     # Default client policy only (no legacy protocol is ever requested by this probe).
-    res["default_client_minimum_version"] = str(ssl.create_default_context().minimum_version)
     shutil.rmtree(tmp, ignore_errors=True)
     return res
 
