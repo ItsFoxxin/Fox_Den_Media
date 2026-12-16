@@ -104,11 +104,9 @@ def tls_probe() -> dict:
         t = threading.Thread(target=loop, daemon=True); t.start()
         return srv, t
 
-    def client(version=None, verify=True):
+    def client(version=None):
         srv, t = serve()
-        ctx = ssl.create_default_context(cafile=str(tmp / "c.pem")) if verify else ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-        if not verify:
-            ctx.check_hostname = False; ctx.verify_mode = ssl.CERT_NONE
+        ctx = ssl.create_default_context(cafile=str(tmp / "c.pem"))
         if version:
             ctx.minimum_version = ctx.maximum_version = version
         try:
@@ -122,10 +120,8 @@ def tls_probe() -> dict:
     res["default_verified"] = client()
     res["tls1_3_only"] = client(ssl.TLSVersion.TLSv1_3)
     res["tls1_2_only"] = client(ssl.TLSVersion.TLSv1_2)
-    try:
-        res["tls1_1_only"] = client(ssl.TLSVersion.TLSv1_1, verify=False)
-    except Exception as exc:
-        res["tls1_1_only"] = f"unsupported {type(exc).__name__}"
+    # Default client policy only (no legacy protocol is ever requested by this probe).
+    res["default_client_minimum_version"] = str(ssl.create_default_context().minimum_version)
     shutil.rmtree(tmp, ignore_errors=True)
     return res
 
