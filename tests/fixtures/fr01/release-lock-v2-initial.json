@@ -1,0 +1,84 @@
+{
+  "schema_version": 2,
+  "version": "1.0.0",
+  "source_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "compose_sha256": "02c84d7d69834a3a6e5a0b465b7f29d5ec5be628704de6f213602cb4a72f9b2c",
+  "platform": "linux/amd64",
+  "profiles": [
+    "music",
+    "media",
+    "managed",
+    "browser",
+    "jellyfin"
+  ],
+  "services": {
+    "download-browser": "browser",
+    "gluetun": "gluetun",
+    "ingress": "nginx",
+    "jellyfin": "jellyfin",
+    "media": "media",
+    "music": "music",
+    "music-worker": "music",
+    "portal": "portal",
+    "qbittorrent": "qbittorrent"
+  },
+  "images": {
+    "gluetun": {
+      "ref": "docker.io/qmcgaw/gluetun@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "platform": "linux/amd64",
+      "platform_digest": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+      "source_sha": null
+    },
+    "music": {
+      "ref": "ghcr.io/itsfoxxin/fox-den-media-music@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "platform": "linux/amd64",
+      "platform_digest": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+      "source_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    "portal": {
+      "ref": "ghcr.io/itsfoxxin/fox-den-media-portal@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "platform": "linux/amd64",
+      "platform_digest": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+      "source_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    "media": {
+      "ref": "ghcr.io/itsfoxxin/fox-den-media-media@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "platform": "linux/amd64",
+      "platform_digest": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+      "source_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    "jellyfin": {
+      "ref": "docker.io/jellyfin/jellyfin@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "platform": "linux/amd64",
+      "platform_digest": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+      "source_sha": null
+    },
+    "qbittorrent": {
+      "ref": "lscr.io/linuxserver/qbittorrent@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "platform": "linux/amd64",
+      "platform_digest": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+      "source_sha": null
+    },
+    "browser": {
+      "ref": "docker.io/jlesage/firefox@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "platform": "linux/amd64",
+      "platform_digest": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+      "source_sha": null
+    },
+    "nginx": {
+      "ref": "docker.io/library/nginx@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "platform": "linux/amd64",
+      "platform_digest": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+      "source_sha": null
+    }
+  },
+  "rollback": {
+    "target_type": "initial-operational-baseline",
+    "baseline_manifest_sha256": "b08c5f9c81616b84ffb2f8d54ca7df168fd90b0ad894d112e50ec1cd3ed351a2"
+  },
+  "publisher": {
+    "workflow": "ghcr-candidates.yml",
+    "run_id": 12345,
+    "source_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  }
+}

@@ -1,0 +1,15 @@
+{
+  "schema_version": "foxden.first-release-initialization.v1",
+  "repository": "ItsFoxxin/Fox_Den_Media",
+  "version": "1.0.0",
+  "approved_source_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "baseline_manifest_sha256": "b08c5f9c81616b84ffb2f8d54ca7df168fd90b0ad894d112e50ec1cd3ed351a2",
+  "eligibility": {
+    "no_authenticated_release_exists": true,
+    "release_inventory_commitment_sha256": "b11a85b296a90afc460430434a504e7acb04b064575b7277724688af0e59d189"
+  },
+  "approver": "owner-one",
+  "approved_at": "2026-12-20T12:00:00Z",
+  "expires_at": "2026-12-27T12:00:00Z",
+  "single_use_nonce": "78377b525757b494427f89014f97d79928f3938d14eb51e20fb5dec9834eb304"
+}

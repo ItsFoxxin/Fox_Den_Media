@@ -1,0 +1,78 @@
+{
+  "schema_version": "foxden.operational-baseline.v1",
+  "repository": "ItsFoxxin/Fox_Den_Media",
+  "release_version": "1.0.0",
+  "canonicalization": "foxden-canonical-json-v1",
+  "deployment": {
+    "identity_commitment_sha256": "689f6a627384c7dcb2dcc1487e540223e77bdf9dcd0d8be8a326eda65b0ce9a4",
+    "profiles": [
+      "jellyfin",
+      "music"
+    ],
+    "platform": "linux/amd64"
+  },
+  "source": {
+    "state": "unknown"
+  },
+  "images": {
+    "portal": {
+      "config_id": "sha256:87ddfa60e6a3ed476c42834061eb8b56453b91530a2dad37b7aacd5ccd61caac",
+      "recovery": {
+        "method": "registry-digest",
+        "manifest_ref": "ghcr.io/itsfoxxin/fox-den-media-portal@sha256:b19f8f745fb063baae0b8d53b8af350f175109580a366f1e796cf54108b5c0e6"
+      }
+    },
+    "jellyfin": {
+      "config_id": "sha256:b52910b3bc4fe3da6aec4e80f8a71418e4c293dfc59639aaa9946b839c0f8c1d",
+      "recovery": {
+        "method": "local-archive",
+        "archive_sha256": "908def31a5859c19e181e84130f38ec465b274aace236c08d64e868f3f6741e7",
+        "load_verified": true
+      }
+    }
+  },
+  "effective_configuration": {
+    "compose_effective_sha256": "db669af634b75c7f298400f3b6c2aa8ba54998bac83e23d10ab4eaadc4b50ccf",
+    "environment_shape_sha256": "b77349bf1fa9b26d45d545d7d64dad96737e9cfbb3cbb5f5d10fb77b0fcc44ad"
+  },
+  "datasets": [
+    {
+      "name": "jellyfin-config",
+      "protection": "in-backup",
+      "backup_commitment_sha256": "da3ecf58095a5b24753e6c8b0ee0451dae58f72288889846239669c7f7d28e75"
+    },
+    {
+      "name": "music-library",
+      "protection": "independent-reference",
+      "backup_commitment_sha256": "75e7a56a890f3b1a085c89ff77a4b51874d9142343c8c2e1d297cfc85b0f30cc"
+    }
+  ],
+  "evidence": {
+    "b04_metadata": {
+      "status": "verified",
+      "commitment_sha256": "d7cc153d138ee1d1122c5f551a59d596d3e86656ee81b6300f9e3fe97548af41"
+    },
+    "b05_isolation": {
+      "status": "verified",
+      "commitment_sha256": "4b48589fe11619ca57b727f38410cf6f5763e7b81df1a73aebefe99cf1b3b913"
+    },
+    "effective_access": {
+      "status": "verified",
+      "commitment_sha256": "9e16e2d9cdb3b113fefc4bc8c3c48538152b7eccc8d7a119591847a70a639743"
+    },
+    "isolated_restore_runtime": {
+      "status": "verified",
+      "commitment_sha256": "45c28ab94cb13019ff4ee6df10bd474e288b319d00625a5a08d82f4d610ee238"
+    }
+  },
+  "independent_review": {
+    "reviewer": "reviewer-one",
+    "reviewed_at": "2026-12-20T10:00:00Z",
+    "commitment_sha256": "c97ace4c8fef2cee8fa0f3c9f52aab18dbd4f42438afe362ffb8f75ce4c04b84"
+  },
+  "owner_acceptance": {
+    "owner": "owner-one",
+    "accepted_at": "2026-12-20T11:00:00Z",
+    "commitment_sha256": "4c1029697ee358715d3a14a2add817c4b01651440de808371f78165ac90dc581"
+  }
+}
