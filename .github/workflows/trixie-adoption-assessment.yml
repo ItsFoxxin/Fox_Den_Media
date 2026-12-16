@@ -252,8 +252,8 @@ jobs:
         run: |
           set -uo pipefail
           docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges --tmpfs "/tmp:rw,size=512m" -e HOME=/tmp \
-            --entrypoint python -v "$PWD/apps/portal/tests:/tests:ro" -w /app "pt:${{ matrix.variant }}" \
-            -m pytest /tests -p no:cacheprovider -q -rfE 2>&1 | tee "$RUNNER_TEMP/portal.log"
+            --entrypoint python -v "$PWD:/repo:ro" -w /repo/apps/portal -e PYTHONPATH=/repo/apps/media:/repo/apps/portal/src "pt:${{ matrix.variant }}" \
+            -m pytest -c pyproject.toml tests -p no:cacheprovider -q -rfE 2>&1 | tee "$RUNNER_TEMP/portal.log"
           rc=${PIPESTATUS[0]}
           echo "SUITE_EXIT_CODE[portal/${{ matrix.variant }}]=$rc"
 
@@ -283,5 +283,6 @@ jobs:
             pkg="${spec%%:*}"; pat="${spec#*:}"
             echo "-- $pkg ($pat)"; apt-get changelog "$pkg" 2>&1 | grep -n -E "$pat" | head -8 || true
           done
+          for p in apt passwd libc6; do echo "-- top of $p changelog"; apt-get changelog "$p" 2>&1 | sed -n 1,14p; done
           PROV
           docker run --rm --user 0 --entrypoint bash -v "$RUNNER_TEMP/prov.sh:/prov.sh:ro" ap:trixie /prov.sh 2>&1 | tee "$RUNNER_TEMP/prov.log"
