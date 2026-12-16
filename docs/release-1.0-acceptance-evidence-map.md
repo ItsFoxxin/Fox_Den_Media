@@ -11,7 +11,7 @@
 | Item | Verified current integration state (2026-11-12 UTC) |
 | --- | --- |
 | Repository / target | [`ItsFoxxin/Fox_Den_Media`](https://github.com/ItsFoxxin/Fox_Den_Media), integration branch `dev`; PR #90 remains a separate, documentation-only branch |
-| **Current candidate, NOT an accepted source freeze** | [`4f30b01e1b4762d2c51a420187bf96501a44bda8`](https://github.com/ItsFoxxin/Fox_Den_Media/commit/4f30b01e1b4762d2c51a420187bf96501a44bda8), root `VERSION=0.12.0` (observed `dev` head 2026-12-11); an **unaccepted operational candidate**, not a 1.0.0 tested deployment. It contains the merged recovery-isolation chain (#134, #138, #137) but not the B05-3 Compose verifier (#139, open), so a rehearsal against it lacks effective-model verification |
+| **Current candidate, NOT an accepted source freeze** | [`8f4078e8a891c27b956ea79bd6e9ca997eab0f48`](https://github.com/ItsFoxxin/Fox_Den_Media/commit/8f4078e8a891c27b956ea79bd6e9ca997eab0f48), root `VERSION=0.12.0` (observed `dev` head 2026-12-16); an **unaccepted operational candidate**, not a 1.0.0 tested deployment. It contains the merged recovery-isolation chain (#134, #138, #137) and the B05-3 Compose verification and plan-only teardown tooling (#139); outbound network isolation remains **not established** |
 | **Future actual rehearsal freeze — PENDING** | `EXACT_OWNER_APPROVED_TEST_SHA`, matching `VERSION`, Compose profiles, architecture, exact upstream and locally built test image identities, configuration ID, source/target state snapshot and approval ID: **NOT SET**. Operator must freeze and re-review at A1/A2, regardless of the observed 0.12.0 candidate |
 | Historical source represented by the original PR #90 | [`9d770faa5427551f76dac504c9e069887d52aba9`](https://github.com/ItsFoxxin/Fox_Den_Media/commit/9d770faa5427551f76dac504c9e069887d52aba9), `0.9.6`; **superseded as a current-code inventory**, retained only for provenance. Historical CI is not portable to a later rehearsal |
 | Protected/stable source | `main` was still `0.9.1` at verification; no approved 1.0.0 source promotion |
@@ -351,7 +351,7 @@ execution owner:** expressly assigned NAS operator only after A0–A3 approvals.
 The documentation Worker has not accessed any NAS, test project, credential,
 VPN tunnel, state copy, browser session or production service.
 
-**Current integration result (2026-12-11): `0.12.0` unaccepted candidate (earlier record 2026-11-12 was `0.9.9`);
+**Current integration result (2026-12-16): `0.12.0` unaccepted candidate (earlier record 2026-11-12 was `0.9.9`);
 1.0.0 NO-GO. A0 inventory: NOT PERFORMED. All new isolated NAS runtime
 cases: NOT TESTED. Owner acceptance: NOT GRANTED. No live R3/R4/R5 release
 publication or production operation is claimed.**

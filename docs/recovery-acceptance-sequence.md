@@ -1,6 +1,6 @@
 # Recovery acceptance sequence (owner-run, documentation only)
 
-**Status:** prepared 2026-12-10, reconciled 2026-12-11 against observed `dev` `4f30b01e1b4762d2c51a420187bf96501a44bda8` (0.12.0) and the head of open PR #139. **Nothing here has been run.**
+**Status:** prepared 2026-12-10, reconciled 2026-12-16 against observed `dev` `8f4078e8a891c27b956ea79bd6e9ca997eab0f48` (0.12.0), which contains #134, #138, #137 and #139. **Nothing here has been run.**
 No NAS, credential, backup, Restic repository or production service was touched in preparing it. Operational acceptance is
 **not granted** by this document or by any tool report it mentions.
 
@@ -10,17 +10,20 @@ the frozen source, the step is **BLOCKED**, not improvised.
 
 ## 0. Prerequisites (verify against the frozen SHA at A01 of [NAS acceptance](nas-current-dev-acceptance.md))
 
-The commands in steps 4-8 exist only after these changes are merged into the frozen source. At the time of writing #134, #138 and #137 were merged into `dev`; #139 was an open PR, so its flags were checked against that branch, not `dev`:
+The commands in steps 4-8 exist only after these changes are merged into the frozen source. At the time of writing all four were merged into `dev`, and the flags below were checked against the merged `scripts/` argparse. Re-check against the frozen SHA:
 
 | Needed for | Change | State when written |
 |---|---|---|
 | `prepare-rehearsal` isolation (allow-listed env, unique project name, no inherited production values) | #134 (B05-2 PATCH-A) | merged to `dev` (0.11.2) |
 | `--production-env` overlap refusal on `restore-rehearsal` / `rollback-rehearsal` | #138 (B05-2 PATCH-B) | merged to `dev` |
 | `--verify-service-access` effective-access probe on Restic `restore` | #137 (WP-B04-3) | merged to `dev` (0.12.0) |
-| Effective Compose model verification, `combine-evidence` and plan-only `teardown-plan` (`scripts/rehearsal_compose.py`) | #139 (B05-3) | open draft; a step using it is BLOCKED unless it is in the frozen source |
+| Effective Compose model verification, `combine-evidence` and plan-only `teardown-plan` (`scripts/rehearsal_compose.py`) | #139 (B05-3) | merged to `dev` (0.12.0); a step using it is BLOCKED if it is absent from the frozen source |
 
 Re-read each flag with `--help` on the frozen checkout before use. A flag absent from `--help` means that package is not in the
 source and the step is blocked.
+
+All commands in this document, including `rehearsal_compose.py` verify, `combine-evidence` and `teardown-plan`, are **run by hand,
+one at a time, by the owner or the approved operator**; no step triggers the next, and none is scheduled.
 
 ## 1. Approvals and freeze (A0-A3)
 
@@ -74,7 +77,7 @@ Here `--env` is the **production** environment file: it names the paths, project
 from; values are not inherited. Review the generated `rehearsal.env` and report (project name, operation id, dropped keys,
 credential classification, overlap result) before continuing.
 
-## 6. Verify the effective Compose model (requires #139)
+## 6. Verify the effective Compose model (#139)
 
 ```bash
 python -B scripts/rehearsal_compose.py --project-name foxden-rehearsal-SUFFIX --env-file /ABS/PRIVATE/rehearsal.env \
@@ -119,8 +122,8 @@ does not match the project name and operation id, and its Compose step never inc
 (`docker compose -p PROJECT --env-file ENV -f FILE [--profile P] down`, no `-v`, `--rmi` or prune) so that `down` sees the same
 model as `up`. Exit 0 plan ready; 1 refused; 2 input error; 3 ready but no production declaration. Carrying out the plan is a manual
 owner step limited to the rehearsal project: run the printed `down` command only, no `prune`, no recursive
-`chown`/`chmod`, and remove only the unique rehearsal root after reading its marker. If #139 is not in the frozen source,
-this step is **BLOCKED** (the library function `teardown_plan` exists in `scripts/rehearsal_isolation.py` but has no CLI there).
+`chown`/`chmod`, and remove only the unique rehearsal root after reading its marker. If `teardown-plan` is absent from the frozen source,
+this step is **BLOCKED**.
 
 ## 9. Evidence record (one per rehearsal, private)
 
