@@ -1,0 +1,53 @@
+name: Experiment 150 FFmpeg librist reduction (evidence only, DO NOT MERGE)
+
+# EXPERIMENT for issue #150 / parent #76. Prints evidence to the job log; nothing is published, pushed or deployed.
+on:
+  workflow_dispatch:
+  pull_request:
+    branches: [dev]
+    paths:
+      - 'scripts/experiment_150/**'
+      - '.github/workflows/experiment-150-ffmpeg-reduction.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: experiment-150-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  evidence:
+    name: ${{ matrix.suite }} baseline vs librist-free candidate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - suite: bookworm
+            base: python:3.12.15-slim-bookworm
+          - suite: trixie
+            # Same index digest pinned by the Trixie assessment PR #146.
+            base: python:3.12.16-slim-trixie@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with: {persist-credentials: false}
+      - name: Install pinned Trivy
+        run: bash scripts/install_trivy.sh "$RUNNER_TEMP/trivy-bin" && echo "$RUNNER_TEMP/trivy-bin" >> "$GITHUB_PATH"
+      - name: Build, probe, test and scan (baseline and candidate share one scanner DB)
+        env:
+          TRIVY_CACHE_DIR: ${{ runner.temp }}/trivy-cache
+        run: |
+          set -euo pipefail
+          trivy image --download-db-only >/dev/null 2>&1 || trivy image --download-db-only
+          bash scripts/experiment_150/run_evidence.sh "${{ matrix.suite }}" "${{ matrix.base }}" "$RUNNER_TEMP/exp150-${{ matrix.suite }}" 2>&1 | tee "$RUNNER_TEMP/evidence-${{ matrix.suite }}.log"
+      - name: Evidence summary
+        if: always()
+        run: |
+          {
+            echo "## ${{ matrix.suite }} (source ${GITHUB_SHA})"
+            echo '```'
+            sed -n '/same-DB Trivy comparison/,$p' "$RUNNER_TEMP/evidence-${{ matrix.suite }}.log" | cut -c1-400
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
