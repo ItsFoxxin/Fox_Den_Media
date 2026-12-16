@@ -126,7 +126,7 @@ jobs:
       - name: Run the suite in the image (no network, read-only root, caps dropped)
         run: |
           set -uo pipefail
-          common=(--rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges --tmpfs /tmp:rw,size=512m -e HOME=/tmp)
+          common=(--rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges --tmpfs "/tmp:rw,size=512m" -e HOME=/tmp)
           if [ "${{ matrix.app }}" = music ]; then
             docker run "${common[@]}" --entrypoint python -v "$PWD/apps/music/backend:/work:ro" -w /work "tt:${{ matrix.variant }}" \
               -m pytest -c pyproject.toml tests -p no:cacheprovider -q -rfE 2>&1 | tee "$RUNNER_TEMP/suite.log"
@@ -166,7 +166,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/fx" "$RUNNER_TEMP/out" && chmod 0777 "$RUNNER_TEMP/fx" "$RUNNER_TEMP/out"
-          common=(--rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges --tmpfs /tmp:rw,size=256m -e HOME=/tmp --entrypoint python)
+          common=(--rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges --tmpfs "/tmp:rw,size=256m" -e HOME=/tmp --entrypoint python)
           docker run "${common[@]}" -v "$PWD/scripts/trixie_runtime_probe.py:/p.py:ro" -v "$RUNNER_TEMP/fx:/fx" probe:bookworm /p.py generate /fx
           for v in bookworm trixie; do
             docker run "${common[@]}" -v "$PWD/scripts/trixie_runtime_probe.py:/p.py:ro" -v "$RUNNER_TEMP/fx:/fx:ro" -v "$RUNNER_TEMP/out:/out" probe:$v /p.py probe /fx "/out/$v.json"
