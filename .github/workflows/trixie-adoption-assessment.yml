@@ -225,3 +225,63 @@ jobs:
           grep -rIn -i -E 'bookworm|trixie|deb12u|deb13u' --exclude-dir=.git --exclude=trixie-adoption-assessment.yml --exclude=CHANGELOG.md . | cut -c1-170
           echo "--- Dependabot docker entries"
           grep -n -B1 -A12 'package-ecosystem: "docker"' .github/dependabot.yml
+
+  portal-in-image:
+    name: Portal application suite inside the Media image (${{ matrix.variant }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [bookworm-dev, trixie]
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with: {persist-credentials: false, fetch-depth: 0}
+      - name: Build the Media image (it carries the Media app and the image's FFmpeg) plus a Portal test layer
+        run: |
+          set -euo pipefail
+          git fetch --no-tags origin dev
+          if [ "${{ matrix.variant }}" = trixie ]; then cp apps/media/Dockerfile "$RUNNER_TEMP/Dockerfile"; else git show origin/dev:apps/media/Dockerfile > "$RUNNER_TEMP/Dockerfile"; fi
+          grep -m1 '^FROM ' "$RUNNER_TEMP/Dockerfile"
+          docker build --pull --file "$RUNNER_TEMP/Dockerfile" --tag "pm:${{ matrix.variant }}" .
+          mkdir -p "$RUNNER_TEMP/ctx" && cp -r apps/portal "$RUNNER_TEMP/ctx/portal"
+          printf 'FROM pm:${{ matrix.variant }}\nUSER root\nCOPY portal /portal\nRUN pip install --no-cache-dir "/portal[test]" PyYAML==6.0.3\nUSER foxden\n' > "$RUNNER_TEMP/ctx/Dockerfile"
+          docker build --tag "pt:${{ matrix.variant }}" "$RUNNER_TEMP/ctx"
+          docker run --rm --entrypoint sh "pt:${{ matrix.variant }}" -c '. /etc/os-release; echo "$PRETTY_NAME"; python --version; ffmpeg -version | head -1; id'
+      - name: Run the Portal suite in the image (no network, read-only root, caps dropped)
+        run: |
+          set -uo pipefail
+          docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges --tmpfs "/tmp:rw,size=512m" -e HOME=/tmp \
+            --entrypoint python -v "$PWD/apps/portal/tests:/tests:ro" -w /app "pt:${{ matrix.variant }}" \
+            -m pytest /tests -p no:cacheprovider -q -rfE 2>&1 | tee "$RUNNER_TEMP/portal.log"
+          rc=${PIPESTATUS[0]}
+          echo "SUITE_EXIT_CODE[portal/${{ matrix.variant }}]=$rc"
+
+  apt-provenance:
+    name: Signed APT provenance and fix evidence in the Trixie image
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with: {persist-credentials: false}
+      - name: Build the Trixie Media image (the superset package set) and inspect signed APT data as root in a throwaway container
+        run: |
+          set -uo pipefail
+          docker build --pull --file apps/media/Dockerfile --tag ap:trixie .
+          cat > "$RUNNER_TEMP/prov.sh" <<'PROV'
+          set -u
+          . /etc/os-release; echo "$PRETTY_NAME"
+          echo "== keyring"; dpkg -s debian-archive-keyring | grep -E '^(Package|Version):'
+          echo "== sources"; cat /etc/apt/sources.list.d/* 2>/dev/null; cat /etc/apt/sources.list 2>/dev/null
+          echo "== apt-get update (signed Release verification is mandatory; any warning below is a finding)"
+          apt-get update 2>&1 | tail -15
+          for p in apt libapt-pkg7.0 libpam0g libpam-modules libpam-modules-bin libpam-runtime zlib1g libzstd1 openssl libssl3t64 openssl-provider-legacy libc6 libc-bin login.defs passwd util-linux bsdutils mount libuuid1 libblkid1 libmount1 libsmartcols1; do
+            printf '== %s: ' "$p"; apt-cache policy "$p" | sed -n '2,3p' | tr '\n' ' '; echo
+          done
+          echo "== changelog evidence (packages are the installed/candidate ones; CVE lines are literal matches)"
+          for spec in "apt:CVE-2026|DLA-4880|Acquire::Retries|CVE-2025" "libpam0g:CVE-2025-6020" "zlib1g:CVE-2026-85091|CVE-2023-45853" "libzstd1:CVE-2026-124851" "openssl:CVE-2026-84782|CVE-2026-107494|CVE-2026-124709" "libc6:CVE-2026-136270" "passwd:CVE-2026-150246" "util-linux:CVE-2026-53613|CVE-2026-76642|CVE-2026-78408"; do
+            pkg="${spec%%:*}"; pat="${spec#*:}"
+            echo "-- $pkg ($pat)"; apt-get changelog "$pkg" 2>&1 | grep -n -E "$pat" | head -8 || true
+          done
+          PROV
+          docker run --rm --user 0 --entrypoint bash -v "$RUNNER_TEMP/prov.sh:/prov.sh:ro" ap:trixie /prov.sh 2>&1 | tee "$RUNNER_TEMP/prov.log"
