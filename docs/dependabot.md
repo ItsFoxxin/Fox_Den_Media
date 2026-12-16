@@ -78,7 +78,10 @@ may contain checks still running or GitHub scheduling delays.
 - Docker's tag parsing treats the numeric Python image tag as a SemVer-like
   version. Confirm future Dependabot output continues proposing 3.12 patches
   without proposing cross-minor changes; investigate update-job logs on a
-  surprising result. Pinned OS suffix `-slim-bookworm` remains reviewed.
+  surprising result. Pinned OS suffix `-slim-trixie` remains reviewed: a Dependabot Docker PR must keep the
+  `-slim-trixie` suffix and the `@sha256` digest, and must pass `scripts/check_release_base_images.py`
+  (whose accepted tag is a reviewed constant) before merge; a PR that changes the suffix, Python minor
+  or Debian suite is a base-image change, not a routine bump.
 
 ## Processing dependency pull requests
 
