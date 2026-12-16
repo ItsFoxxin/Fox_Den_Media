@@ -1,0 +1,227 @@
+name: Trixie adoption assessment (Issue 76, experimental, advisory)
+
+on:
+  pull_request:
+    branches: [dev]
+    paths:
+      - .github/workflows/trixie-adoption-assessment.yml
+      - scripts/trixie_assessment_report.py
+      - scripts/trixie_runtime_probe.py
+      - scripts/trixie_identity_analysis.py
+  workflow_dispatch:
+
+# EXPERIMENT ONLY. Trixie adoption, publication and merge are NOT authorized. Read-only
+# permissions, no secrets, no registry login or push, no deployment, no NAS access.
+# Every result is printed to the job log so it can be read without artifact downloads.
+permissions:
+  contents: read
+
+concurrency:
+  group: trixie-assessment-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  scan:
+    name: Same-database scan, Bookworm dev vs Trixie (${{ matrix.component }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {component: portal, context: apps/portal, dockerfile: apps/portal/Dockerfile}
+          - {component: music, context: apps/music/backend, dockerfile: apps/music/backend/Dockerfile}
+          - {component: media, context: ., dockerfile: apps/media/Dockerfile}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with: {persist-credentials: false, fetch-depth: 0}
+      - name: Install checksum-verified Trivy
+        run: |
+          bash scripts/install_trivy.sh "$RUNNER_TEMP/trivy-bin"
+          echo "$RUNNER_TEMP/trivy-bin" >> "$GITHUB_PATH"
+      - name: Build baseline (current dev Dockerfile) and Trixie images
+        run: |
+          set -euo pipefail
+          mkdir -p evidence
+          git fetch --no-tags origin dev
+          git show "origin/dev:${{ matrix.dockerfile }}" > evidence/Dockerfile.baseline
+          printf 'dev=%s\nhead=%s\n' "$(git rev-parse origin/dev)" "$(git rev-parse HEAD)" | tee evidence/sources.txt
+          for v in baseline trixie; do
+            df="${{ matrix.dockerfile }}"; [ "$v" = baseline ] && df=evidence/Dockerfile.baseline
+            start=$(date +%s)
+            docker build --pull --file "$df" --tag "ta-$v-${{ matrix.component }}:$GITHUB_SHA" "${{ matrix.context }}"
+            echo "build_seconds[$v]=$(( $(date +%s) - start ))"
+            docker image inspect --format "$v id={{.Id}} size_bytes={{.Size}} os={{.Os}}/{{.Architecture}} user={{.Config.User}}" "ta-$v-${{ matrix.component }}:$GITHUB_SHA"
+            docker run --rm --entrypoint sh "ta-$v-${{ matrix.component }}:$GITHUB_SHA" -c '. /etc/os-release; echo "$PRETTY_NAME"; id; dpkg -l | wc -l' 
+          done
+          grep -m1 '^FROM ' "${{ matrix.dockerfile }}"
+          base_ref="$(sed -n 's/^FROM \(.*\)$/\1/p' "${{ matrix.dockerfile }}" | head -1)"
+          docker buildx imagetools inspect "$base_ref" | sed -n '1,8p'
+          echo "--- current registry digest of the Trixie tag (is the pin still the latest?)"
+          docker buildx imagetools inspect python:3.12.16-slim-trixie | sed -n '1,4p'
+          echo "--- current registry digest of the Bookworm base used by dev"
+          docker buildx imagetools inspect "$(sed -n 's/^FROM \(.*\)$/\1/p' evidence/Dockerfile.baseline | head -1)" | sed -n '1,4p'
+      - name: Package inventory and diff
+        run: |
+          set -euo pipefail
+          for v in baseline trixie; do
+            docker run --rm --entrypoint dpkg-query "ta-$v-${{ matrix.component }}:$GITHUB_SHA" -W -f='${Package} ${Version}\n' | sort > "evidence/$v-dpkg.txt"
+          done
+          wc -l evidence/*-dpkg.txt
+          echo "--- key packages, Trixie"
+          grep -E '^(ffmpeg|libavcodec[0-9]*|libavformat[0-9]*|libaom[0-9]*|libsqlite3-0|zlib1g|libxml2[a-z0-9.]*|libexpat1|libzstd1|libssl3[a-z0-9]*|openssl|libmbedcrypto[0-9]*|libmbedtls[0-9]*|libc6|libglib2.0-0[a-z0-9]*|util-linux|libpam0g|librist[0-9]*|libtiff6|libjxl[0-9.]*|libgnutls30[a-z0-9]*|libkrb5-3|libcjson1|perl-base|systemd|libsystemd0) ' evidence/trixie-dpkg.txt || true
+          echo "--- key packages, Bookworm baseline"
+          grep -E '^(ffmpeg|libavcodec[0-9]*|libavformat[0-9]*|libaom[0-9]*|libsqlite3-0|zlib1g|libxml2[a-z0-9.]*|libexpat1|libzstd1|libssl3[a-z0-9]*|openssl|libmbedcrypto[0-9]*|libmbedtls[0-9]*|libc6|libglib2.0-0[a-z0-9]*|util-linux|libpam0g|librist[0-9]*|libtiff6|libjxl[0-9.]*|libgnutls30[a-z0-9]*|libkrb5-3|libcjson1|perl-base|systemd|libsystemd0) ' evidence/baseline-dpkg.txt || true
+      - name: Scan both images with identical Trivy and database, print results
+        run: |
+          set -euo pipefail
+          for v in baseline trixie; do
+            trivy image --scanners vuln --format json --exit-code 0 --output "evidence/$v.vulnerabilities.json" "ta-$v-${{ matrix.component }}:$GITHUB_SHA"
+          done
+          trivy version
+          python -I scripts/trixie_identity_analysis.py --self-test
+          python -I scripts/trixie_assessment_report.py --component "${{ matrix.component }}" \
+            --baseline evidence/baseline.vulnerabilities.json --candidate evidence/trixie.vulnerabilities.json | tee evidence/report.txt
+          python -I scripts/trixie_identity_analysis.py --baseline evidence/baseline.vulnerabilities.json \
+            --candidate evidence/trixie.vulnerabilities.json --component "${{ matrix.component }}" --output-dir evidence > /dev/null
+          head -30 evidence/identity-analysis.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: trixie-assessment-scan-${{ matrix.component }}-${{ github.run_id }}
+          path: evidence/
+          retention-days: 21
+
+  app-tests:
+    name: Application suite inside image (${{ matrix.app }}, ${{ matrix.variant }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        app: [music, media]
+        variant: [bookworm-dev, bookworm-3.12.16, trixie]
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with: {persist-credentials: false, fetch-depth: 0}
+      - name: Select Dockerfile
+        run: |
+          set -euo pipefail
+          git fetch --no-tags origin dev
+          if [ "${{ matrix.app }}" = music ]; then df=apps/music/backend/Dockerfile; ctx=apps/music/backend; else df=apps/media/Dockerfile; ctx=.; fi
+          case "${{ matrix.variant }}" in
+            trixie) cp "$df" "$RUNNER_TEMP/Dockerfile" ;;
+            bookworm-dev) git show "origin/dev:$df" > "$RUNNER_TEMP/Dockerfile" ;;
+            bookworm-3.12.16) git show "origin/dev:$df" | sed 's/python:3.12.15-slim-bookworm/python:3.12.16-slim-bookworm/' > "$RUNNER_TEMP/Dockerfile" ;;
+          esac
+          echo "DF=$RUNNER_TEMP/Dockerfile" >> "$GITHUB_ENV"; echo "CTX=$ctx" >> "$GITHUB_ENV"
+          grep -m1 '^FROM ' "$RUNNER_TEMP/Dockerfile"
+      - name: Build runtime image and a test layer (pytest only; no source change)
+        run: |
+          set -euo pipefail
+          docker build --pull --file "$DF" --tag "rt:${{ matrix.variant }}" "$CTX"
+          printf 'FROM rt:${{ matrix.variant }}\nUSER root\nRUN pip install --no-cache-dir pytest==9.1.1 PyYAML==6.0.3\nUSER foxden\n' > "$RUNNER_TEMP/Dockerfile.test"
+          docker build --file "$RUNNER_TEMP/Dockerfile.test" --tag "tt:${{ matrix.variant }}" "$RUNNER_TEMP"
+          docker run --rm --entrypoint sh "tt:${{ matrix.variant }}" -c '. /etc/os-release; echo "$PRETTY_NAME"; python --version; ffmpeg -version | head -1; id'
+      - name: Run the suite in the image (no network, read-only root, caps dropped)
+        run: |
+          set -uo pipefail
+          common=(--rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges --tmpfs /tmp:rw,size=512m -e HOME=/tmp)
+          if [ "${{ matrix.app }}" = music ]; then
+            docker run "${common[@]}" --entrypoint python -v "$PWD/apps/music/backend:/work:ro" -w /work "tt:${{ matrix.variant }}" \
+              -m pytest -c pyproject.toml tests -p no:cacheprovider -q -rfE 2>&1 | tee "$RUNNER_TEMP/suite.log"
+          else
+            docker run "${common[@]}" --entrypoint python -v "$PWD/apps/media/tests:/tests:ro" -w /app "tt:${{ matrix.variant }}" \
+              -m pytest /tests -p no:cacheprovider -q -rfE 2>&1 | tee "$RUNNER_TEMP/suite.log"
+          fi
+          rc=${PIPESTATUS[0]}
+          echo "SUITE_EXIT_CODE[${{ matrix.app }}/${{ matrix.variant }}]=$rc"
+          tail -5 "$RUNNER_TEMP/suite.log" >> "$GITHUB_STEP_SUMMARY"
+          echo "Recorded; a non-zero code is evidence, compare with the other variants."
+      - name: Media real-decode checks with the image's FFmpeg (Media only)
+        if: matrix.app == 'media'
+        run: |
+          set -uo pipefail
+          docker run --rm --network none --read-only --cap-drop ALL --tmpfs /tmp:rw,size=256m -e HOME=/tmp --entrypoint sh "tt:${{ matrix.variant }}" -c '
+            set -e; cd /tmp
+            ffmpeg -hide_banner -loglevel error -f lavfi -i testsrc=duration=1:size=160x120:rate=10 -f lavfi -i sine=duration=1 -c:v libx264 -pix_fmt yuv420p -c:a aac -shortest t.mp4
+            ffprobe -v error -protocol_whitelist file -format_whitelist mov,mp4,m4a,3gp,3g2,mj2,matroska,webm -show_format -show_streams -of json t.mp4 | python -c "import json,sys; j=json.load(sys.stdin); print(sorted(j), [s[\"codec_name\"] for s in j[\"streams\"]])"
+            ffmpeg -nostdin -v error -xerror -protocol_whitelist file -format_whitelist mov,mp4,m4a,3gp,3g2,mj2,matroska,webm -i t.mp4 -f null - && echo FULL_DECODE_OK'
+
+  codec-runtime:
+    name: Codec, metadata, SQLite and TLS probe, Bookworm vs Trixie (Music image)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with: {persist-credentials: false, fetch-depth: 0}
+      - name: Build both Music images
+        run: |
+          set -euo pipefail
+          git fetch --no-tags origin dev
+          git show origin/dev:apps/music/backend/Dockerfile > "$RUNNER_TEMP/Dockerfile.bookworm"
+          docker build --pull --file "$RUNNER_TEMP/Dockerfile.bookworm" --tag probe:bookworm apps/music/backend
+          docker build --pull --file apps/music/backend/Dockerfile --tag probe:trixie apps/music/backend
+      - name: Generate synthetic fixtures once (Bookworm FFmpeg) and probe both images on the same bytes
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/fx" "$RUNNER_TEMP/out" && chmod 0777 "$RUNNER_TEMP/fx" "$RUNNER_TEMP/out"
+          common=(--rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges --tmpfs /tmp:rw,size=256m -e HOME=/tmp --entrypoint python)
+          docker run "${common[@]}" -v "$PWD/scripts/trixie_runtime_probe.py:/p.py:ro" -v "$RUNNER_TEMP/fx:/fx" probe:bookworm /p.py generate /fx
+          for v in bookworm trixie; do
+            docker run "${common[@]}" -v "$PWD/scripts/trixie_runtime_probe.py:/p.py:ro" -v "$RUNNER_TEMP/fx:/fx:ro" -v "$RUNNER_TEMP/out:/out" probe:$v /p.py probe /fx "/out/$v.json"
+          done
+          python3 - "$RUNNER_TEMP/out" <<'PY'
+          import json, sys
+          from pathlib import Path
+          d = Path(sys.argv[1])
+          a, b = (json.loads((d / f"{n}.json").read_text()) for n in ("bookworm", "trixie"))
+          def walk(x, y, path=""):
+              if isinstance(x, dict) and isinstance(y, dict):
+                  for k in sorted(set(x) | set(y)):
+                      if k not in x: yield f"{path}/{k}: only Trixie = {y[k]!r}"
+                      elif k not in y: yield f"{path}/{k}: only Bookworm = {x[k]!r}"
+                      else: yield from walk(x[k], y[k], f"{path}/{k}")
+              elif isinstance(x, list) and isinstance(y, list) and len(x) == len(y):
+                  for i, (p, q) in enumerate(zip(x, y)): yield from walk(p, q, f"{path}[{i}]")
+              elif x != y:
+                  yield f"{path}: Bookworm={x!r} Trixie={y!r}"
+          diffs = list(walk(a, b))
+          print("RUNTIME + CODEC DIFFERENCES (Bookworm vs Trixie):", len(diffs))
+          for line in diffs: print("  " + line)
+          print("--- Trixie runtime"); print(json.dumps(b["runtime"], indent=1, sort_keys=True))
+          print("--- Bookworm runtime"); print(json.dumps(a["runtime"], indent=1, sort_keys=True))
+          bad = [(n, f) for n, f in b["files"].items() if f["full_decode_rc"] != 0 or (isinstance(f["mutagen"], str) and f["mutagen"].startswith("ERR"))]
+          print("Trixie files failing decode or Mutagen:", bad)
+          PY
+      - name: Rewrap and re-tag as the Music pipeline does (Trixie vs Bookworm)
+        run: |
+          set -uo pipefail
+          for v in bookworm trixie; do
+            echo "== $v"
+            docker run --rm --network none --read-only --cap-drop ALL --tmpfs /tmp:rw,size=256m -e HOME=/tmp --entrypoint sh -v "$RUNNER_TEMP/fx:/fx:ro" probe:$v -c '
+              set -e; cd /tmp
+              ffmpeg -hide_banner -loglevel error -i /fx/t.m4a -map 0:a:0 -c:a copy -movflags +faststart r.m4a
+              python - <<PY
+          from mutagen.mp4 import MP4
+          m = MP4("/tmp/r.m4a"); m["\xa9nam"] = ["Rewritten é"]; m.save(); print("MP4 retag", MP4("/tmp/r.m4a")["\xa9nam"], round(m.info.length,1))
+          from mutagen.flac import FLAC
+          import shutil; shutil.copy("/fx/t.flac", "/tmp/r.flac"); f = FLAC("/tmp/r.flac"); f["title"] = "FLAC retag"; f.save(); print("FLAC retag", FLAC("/tmp/r.flac")["title"])
+          PY'
+          done
+
+  release-assumptions:
+    name: Release verification assumptions that name Bookworm
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with: {persist-credentials: false}
+      - name: Run the existing base-image checker against the Trixie Dockerfiles (expected to reject)
+        run: |
+          set +e
+          python -I scripts/check_release_base_images.py; echo "check_release_base_images exit code: $?"
+          echo "--- every reference in the repository naming Bookworm or Trixie"
+          grep -rIn -i -E 'bookworm|trixie|deb12u|deb13u' --exclude-dir=.git --exclude=trixie-adoption-assessment.yml --exclude=CHANGELOG.md . | cut -c1-170
+          echo "--- Dependabot docker entries"
+          grep -n -B1 -A12 'package-ecosystem: "docker"' .github/dependabot.yml
