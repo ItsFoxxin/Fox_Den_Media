@@ -126,7 +126,9 @@ def run_tls() -> None:
             def __init__(self, *a, **k): super().__init__(*a, directory=str(tmp / "www"), **k)
             def log_message(self, *a): pass
         srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
-        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER); ctx.load_cert_chain(tmp / "c.pem", tmp / "k.pem")
+        ctx = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
+        ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+        ctx.load_cert_chain(tmp / "c.pem", tmp / "k.pem")
         srv.socket = ctx.wrap_socket(srv.socket, server_side=True)
         threading.Thread(target=srv.serve_forever, daemon=True).start()
         url = f"https://localhost:{srv.server_address[1]}/x.flac"
