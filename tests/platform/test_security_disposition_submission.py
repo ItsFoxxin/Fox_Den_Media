@@ -471,3 +471,19 @@ def test_submission_script_holds_no_keys_or_network():
     for forbidden in ("urllib", "requests", "subprocess", "GH_TOKEN", "sign(",
                       "private_bytes", "Ed25519PrivateKey", "generate("):
         assert forbidden not in source, forbidden
+
+
+def test_cryptography_is_installed_once_before_every_python_step_that_needs_it():
+    steps = load(WORKFLOW)["jobs"]["submit"]["steps"]
+    runs = [s.get("run", "") for s in steps]
+    installs = [i for i, r in enumerate(runs) if "pip install cryptography==50.0.2" in r]
+    assert len(installs) == 1
+    # Every step that runs repository Python (all import the verifier or ledger
+    # reader, which need cryptography) must come after the install.
+    users = [i for i, r in enumerate(runs)
+             if re.search(r"python -m scripts\.|python scripts/|\bpython -c\b", r)
+             and "check-gh-version" not in r]
+    assert users and all(i > installs[0] for i in users if "gh --version" not in runs[i])
+    first_module = min(i for i, r in enumerate(runs) if "python -m scripts." in r)
+    assert installs[0] < first_module
+    assert "pip install" not in "".join(runs[installs[0] + 1:])
