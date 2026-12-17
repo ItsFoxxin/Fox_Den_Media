@@ -27,7 +27,7 @@ Source: `research/review/independent-review-pr148-head-862fcaf-2026-12-17.md`.
 | C3 | Malformed input escaped as bare `TypeError`/`ValueError`; impossible dates accepted | Type guards, calendar-valid timestamps, `_safe` net; mutation test over every field of all four fixtures with 11 wrong-typed values | `test_c3_*` |
 | C4 | `verify_lock_bytes` accepted a schema-1 lock for 1.0.0 (typed-target bypass) | Dispatcher rejects schema 1 when `version == "1.0.0"`; the v1 verifier itself is unchanged | `test_v1_lock_for_1_0_0_is_rejected_by_dispatcher_only` |
 
-## 3. Authorization equivalence matrix (owner_decision reuse)
+## 3. Authorization equivalence matrix (owner_decision reuse; closed by owner decision)
 
 Traced: `owner_decision` in `scripts/r4_release_ready.py` (definition L81-106; used at L475-481 for
 `FOX_DEN_SOURCE_PROMOTION_CONFIRMED <src>` and `FOX_DEN_ROLLBACK_VERIFIED <src> <prev-lock> <report-sha>`),
@@ -53,20 +53,11 @@ command**. Characterization tests: `test_owner_decision_*` in `tests/platform/te
 (schema, validator, fixtures and tests unchanged in intent). Precise remaining gaps: **8, 9, 10** (plus the minor
 version-binding point in 3).
 
-Conditional path the owner approved: the separate signed document and consumed nonce may be dropped by the consumer
-PR (FR-06) **only if** it extends `owner_decision` for the init token with checks that already exist in F-03's
-`validate_authorization_v2` (reuse, not a new subsystem), and proves them with tests:
-
-- token `FOX_DEN_FIRST_RELEASE_INIT_CONFIRMED 1.0.0 <source> <baseline> <lock> <receipt> run=<r4_run>.<attempt> expires=<UTC>`;
-- reject edited comments (`updated_at == created_at`) and detect deleted/changed previously observed tokens (F-03 `observed` pattern);
-- `created_at` strictly after the acceptance run completion and after the accepted receipt's `issued_at` (gap 8);
-- `created < expires <= created + 24h`, `created <= now < expires` (gap 9);
-- bound to one R4 run and attempt, so a token cannot be reused in another run or context (gap 10). Global single use
-  is replaced by run binding plus expiry plus exact lock/receipt digests plus the immutable 1.0.0 tag, as the reviewer noted;
-- the existing exact-match, owner and OWNER-association checks; the token must not contain `FOXDEN_RELEASE_V2`.
-
-Until that is demonstrated, `first-release-initialization-v1` stays the normative field set and test oracle for
-the token's content. F-03 publication approval remains separate, mandatory, fresh and run-bound.
+**Owner decision (2026-12-17, PR #148 comment): the signed first-release initialization document is retained as the
+normative FR-06 authorization contract.** It is not replaced by `owner_decision`, and FR-06 is not expanded to pursue
+equivalence. The comparison above is kept only as the record of why. FR-06 must preserve independent-acceptance
+ordering (issued after the accepted receipt), the 24-hour maximum, exact bindings and replay protection (single-use
+nonce, whose consumption mechanism FR-06 owns). F-03 publication approval remains separate, mandatory, fresh and run-bound.
 
 ## 4. FR-02 coverage reconciliation (baseline commitments)
 
@@ -101,7 +92,7 @@ Touch points verified by the independent review (all currently schema 1 and the 
 - `scripts/verify_security_dispositions.py` (L578-581 `validate_lock_coverage`; SEC-SUB #147 compatibility lives here, not in #147);
 - the `scripts/release_lock.py` CLI calls in `trivy-digest-security.yml`, `release-publish.yml`, `ghcr-verify.yml`: switch to one shared dispatcher helper, no copied validators;
 - let `acceptance/rollback-report.json` carry the v2 receipt (dispatch on `schema_version`) so the attested download loop is unchanged; for the initial target the owner rollback token's second field is the baseline digest;
-- FR-06 init authorization per section 3; FR-07 tests extend `test_r4_integrated_v2_consumer.py` / `test_r4_workflow_integration.py` with a v2 initial-target bundle and negatives (v1 for 1.0.0, mismatched baseline, non-accepted disposition, stale or foreign owner, replay, cross-context).
+- FR-06 consumes the signed initialization document per section 3 (nonce consumption included); FR-07 tests extend `test_r4_integrated_v2_consumer.py` / `test_r4_workflow_integration.py` with a v2 initial-target bundle and negatives (v1 for 1.0.0, mismatched baseline, non-accepted disposition, stale or foreign owner, replay, cross-context).
 - Deferred post-1.0: predecessor liveness for `authenticated-release`, receipt tooling, nonce ledger.
 
 ## 6. Independent acceptance producer (Issue #144) dependencies
