@@ -1,0 +1,352 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/ItsFoxxin/Fox_Den_Media/blob/dev/docs/operational-baseline-v1.schema.json",
+  "title": "Fox Den Media operational recovery baseline v1 (public-safe commitments)",
+  "description": "Public-safe structural form. Digest commitments reference private operational evidence that is NOT stored here; a digest alone does not prove acceptance. Baseline digest = SHA-256 of foxden-canonical-json-v1 bytes (sorted keys, no whitespace, UTF-8, integers only).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "repository",
+    "release_version",
+    "canonicalization",
+    "deployment",
+    "source",
+    "images",
+    "effective_configuration",
+    "datasets",
+    "evidence",
+    "independent_review",
+    "owner_acceptance"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "foxden.operational-baseline.v1"
+    },
+    "repository": {
+      "const": "ItsFoxxin/Fox_Den_Media"
+    },
+    "release_version": {
+      "const": "1.0.0"
+    },
+    "canonicalization": {
+      "const": "foxden-canonical-json-v1"
+    },
+    "deployment": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "identity_commitment_sha256",
+        "profiles",
+        "platform"
+      ],
+      "properties": {
+        "identity_commitment_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "profiles": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "enum": [
+              "music",
+              "media",
+              "browser",
+              "jellyfin",
+              "managed"
+            ]
+          }
+        },
+        "platform": {
+          "const": "linux/amd64"
+        }
+      }
+    },
+    "source": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "state",
+            "source_sha",
+            "provenance_commitment_sha256"
+          ],
+          "properties": {
+            "state": {
+              "const": "known"
+            },
+            "source_sha": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{40}$"
+            },
+            "provenance_commitment_sha256": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "state"
+          ],
+          "properties": {
+            "state": {
+              "const": "unknown"
+            }
+          }
+        }
+      ]
+    },
+    "images": {
+      "type": "object",
+      "minProperties": 1,
+      "propertyNames": {
+        "enum": [
+          "nginx",
+          "portal",
+          "music",
+          "media",
+          "browser",
+          "jellyfin",
+          "gluetun",
+          "qbittorrent"
+        ]
+      },
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "config_id",
+          "recovery"
+        ],
+        "properties": {
+          "config_id": {
+            "type": "string",
+            "pattern": "^sha256:[0-9a-f]{64}$",
+            "description": "Docker image configuration ID. Never an OCI manifest digest."
+          },
+          "recovery": {
+            "oneOf": [
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "method",
+                  "manifest_ref"
+                ],
+                "properties": {
+                  "method": {
+                    "const": "registry-digest"
+                  },
+                  "manifest_ref": {
+                    "type": "string",
+                    "pattern": "^[a-z0-9./_-]+@sha256:[0-9a-f]{64}$"
+                  }
+                }
+              },
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "method",
+                  "archive_sha256",
+                  "load_verified"
+                ],
+                "properties": {
+                  "method": {
+                    "const": "local-archive"
+                  },
+                  "archive_sha256": {
+                    "type": "string",
+                    "pattern": "^[0-9a-f]{64}$"
+                  },
+                  "load_verified": {
+                    "const": true
+                  }
+                }
+              }
+            ]
+          }
+        }
+      }
+    },
+    "effective_configuration": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "compose_effective_sha256",
+        "environment_shape_sha256"
+      ],
+      "properties": {
+        "compose_effective_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "environment_shape_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        }
+      }
+    },
+    "datasets": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "name",
+          "protection",
+          "backup_commitment_sha256"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9._-]{0,62}$"
+          },
+          "protection": {
+            "enum": [
+              "in-backup",
+              "independent-reference"
+            ]
+          },
+          "backup_commitment_sha256": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          }
+        }
+      }
+    },
+    "evidence": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "b04_metadata",
+        "b05_isolation",
+        "effective_access",
+        "isolated_restore_runtime"
+      ],
+      "properties": {
+        "b04_metadata": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "status",
+            "commitment_sha256"
+          ],
+          "properties": {
+            "status": {
+              "const": "verified"
+            },
+            "commitment_sha256": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$"
+            }
+          }
+        },
+        "b05_isolation": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "status",
+            "commitment_sha256"
+          ],
+          "properties": {
+            "status": {
+              "const": "verified"
+            },
+            "commitment_sha256": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$"
+            }
+          }
+        },
+        "effective_access": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "status",
+            "commitment_sha256"
+          ],
+          "properties": {
+            "status": {
+              "const": "verified"
+            },
+            "commitment_sha256": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$"
+            }
+          }
+        },
+        "isolated_restore_runtime": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "status",
+            "commitment_sha256"
+          ],
+          "properties": {
+            "status": {
+              "const": "verified"
+            },
+            "commitment_sha256": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$"
+            }
+          }
+        }
+      }
+    },
+    "independent_review": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "reviewer",
+        "reviewed_at",
+        "commitment_sha256"
+      ],
+      "properties": {
+        "reviewer": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9-]{0,38}$"
+        },
+        "reviewed_at": {
+          "type": "string",
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"
+        },
+        "commitment_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        }
+      }
+    },
+    "owner_acceptance": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "owner",
+        "accepted_at",
+        "commitment_sha256"
+      ],
+      "properties": {
+        "owner": {
+          "type": "string",
+          "pattern": "^[Ii][Tt][Ss][Ff][Oo][Xx][Xx][Ii][Nn]$",
+          "description": "Pinned (case-insensitive) to the repository owner."
+        },
+        "accepted_at": {
+          "type": "string",
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"
+        },
+        "commitment_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        }
+      }
+    }
+  }
+}

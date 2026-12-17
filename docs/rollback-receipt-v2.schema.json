@@ -1,0 +1,127 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/ItsFoxxin/Fox_Den_Media/blob/dev/docs/rollback-receipt-v2.schema.json",
+  "title": "Fox Den Media rollback acceptance receipt v2",
+  "description": "Authenticated by an artifact attestation whose subject is the digest of this file's exact bytes. That digest is verified externally and is NEVER a field inside the receipt (it would be self-referential). Binds the finalized baseline (first release) or predecessor lock, and the exact candidate lock bytes.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "repository",
+    "version",
+    "source_sha",
+    "lock_sha256",
+    "rollback_target",
+    "baseline_manifest_sha256",
+    "disposition",
+    "authenticated_by",
+    "issued_at"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "foxden.rollback-receipt.v2"
+    },
+    "repository": {
+      "const": "ItsFoxxin/Fox_Den_Media"
+    },
+    "version": {
+      "type": "string",
+      "pattern": "^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)$"
+    },
+    "source_sha": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{40}$"
+    },
+    "lock_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "rollback_target": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "target_type",
+            "baseline_manifest_sha256"
+          ],
+          "properties": {
+            "target_type": {
+              "const": "initial-operational-baseline"
+            },
+            "baseline_manifest_sha256": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "target_type",
+            "version",
+            "lock_sha256"
+          ],
+          "properties": {
+            "target_type": {
+              "const": "authenticated-release"
+            },
+            "version": {
+              "type": "string",
+              "pattern": "^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)$"
+            },
+            "lock_sha256": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$"
+            }
+          }
+        }
+      ]
+    },
+    "baseline_manifest_sha256": {
+      "anyOf": [
+        {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "disposition": {
+      "enum": [
+        "accepted",
+        "rejected",
+        "suspended"
+      ]
+    },
+    "authenticated_by": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "workflow",
+        "run_id",
+        "run_attempt"
+      ],
+      "properties": {
+        "workflow": {
+          "const": ".github/workflows/release-acceptance.yml"
+        },
+        "run_id": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "run_attempt": {
+          "type": "integer",
+          "minimum": 1
+        }
+      }
+    },
+    "issued_at": {
+      "type": "string",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"
+    }
+  }
+}

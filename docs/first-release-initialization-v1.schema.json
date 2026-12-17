@@ -1,0 +1,106 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/ItsFoxxin/Fox_Den_Media/blob/dev/docs/first-release-initialization-v1.schema.json",
+  "title": "Fox Den Media first-release initialization authorization v1 (final owner GO)",
+  "description": "Purpose-bound owner authorization that 1.0.0 may initialize without an authenticated predecessor. Created AFTER the accepted rollback receipt; binds repository, version, approved source, baseline, exact lock bytes and exact receipt bytes. Maximum validity window 24 hours (enforced by the validator). Not a release, publication or deployment authorization; the separate fresh F-03 run/attempt approval still follows. An earlier eligibility/preflight authorization is a distinct object and is never this GO.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "repository",
+    "version",
+    "purpose",
+    "approved_source_sha",
+    "baseline_manifest_sha256",
+    "lock_sha256",
+    "receipt_sha256",
+    "eligibility",
+    "owner",
+    "approval_identity",
+    "issued_at",
+    "expires_at",
+    "single_use_nonce"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "foxden.first-release-initialization.v1"
+    },
+    "repository": {
+      "const": "ItsFoxxin/Fox_Den_Media"
+    },
+    "version": {
+      "const": "1.0.0"
+    },
+    "purpose": {
+      "const": "first-release-initialization"
+    },
+    "approved_source_sha": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{40}$"
+    },
+    "baseline_manifest_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "lock_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "receipt_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "eligibility": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "no_authenticated_release_exists",
+        "release_inventory_commitment_sha256"
+      ],
+      "properties": {
+        "no_authenticated_release_exists": {
+          "const": true
+        },
+        "release_inventory_commitment_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        }
+      }
+    },
+    "owner": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "login",
+        "identity_commitment_sha256"
+      ],
+      "properties": {
+        "login": {
+          "type": "string",
+          "pattern": "^[Ii][Tt][Ss][Ff][Oo][Xx][Xx][Ii][Nn]$",
+          "description": "Pinned (case-insensitive) to the repository owner."
+        },
+        "identity_commitment_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        }
+      }
+    },
+    "approval_identity": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9._-]{0,62}$"
+    },
+    "issued_at": {
+      "type": "string",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"
+    },
+    "expires_at": {
+      "type": "string",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"
+    },
+    "single_use_nonce": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    }
+  }
+}
