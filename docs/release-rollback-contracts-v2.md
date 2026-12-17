@@ -8,6 +8,7 @@ Contracts: [release-lock-v2](release-lock-v2.schema.json),
 [operational-baseline-v1](operational-baseline-v1.schema.json),
 [rollback-receipt-v2](rollback-receipt-v2.schema.json),
 [first-release-initialization-v1](first-release-initialization-v1.schema.json).
+Authorization equivalence, FR-02 reconciliation and the consolidated plan: [release-rollback-v2-consumer-plan.md](release-rollback-v2-consumer-plan.md).
 Reference validators: `scripts/release_contracts_v2.py`; tests:
 `tests/platform/test_release_contracts_v2.py`; synthetic fixtures: `tests/fixtures/fr01/`.
 

@@ -515,3 +515,63 @@ def test_no_document_embeds_its_own_exact_byte_digest():
     with pytest.raises(ContractError):  # a self-referential field is rejected as unexpected
         c.validate_receipt({**receipt, "authenticated_by": {**receipt["authenticated_by"],
                             "attestation_subject_sha256": "a" * 64}})
+
+
+# ------------------------------------------------------------------ Part B evidence
+# Characterization of the EXISTING `owner_decision` (scripts/r4_release_ready.py). These pin what
+# it proves today so that docs/release-rollback-v2-consumer-plan.md stays honest. The "gap" tests
+# assert CURRENT behaviour; a consumer PR that hardens owner_decision must flip them deliberately.
+from scripts.r4_release_ready import owner_decision  # noqa: E402
+
+TOKEN_PREFIX = "FOX_DEN_FIRST_RELEASE_INIT_CONFIRMED"
+
+
+def _token(src=SRC, baseline="b" * 64, lock="c" * 64, receipt="d" * 64):
+    return f"{TOKEN_PREFIX} 1.0.0 {src} {baseline} {lock} {receipt}"
+
+
+def _comment(body, ident=1, login="ItsFoxxin", assoc="OWNER", created="2026-12-21T12:00:00Z", updated=None):
+    return {"id": ident, "user": {"login": login}, "author_association": assoc, "body": body,
+            "created_at": created, "updated_at": updated or created}
+
+
+ISSUE = {"number": 7, "state": "open", "pull_request": None}
+
+
+def test_owner_decision_proves_owner_purpose_and_exact_binding():
+    token = _token()
+    assert owner_decision(ISSUE, [_comment(token)], 7, token)["approved_by"] == "ItsFoxxin"
+    for wrong in (_comment(token, login="someone-else"), _comment(token, assoc="CONTRIBUTOR")):
+        with pytest.raises(Exception):
+            owner_decision(ISSUE, [wrong], 7, token)
+    # purpose, source, baseline, lock and receipt are all inside the exact-match body
+    for changed in (_token().replace(TOKEN_PREFIX, "FOX_DEN_SOURCE_PROMOTION_CONFIRMED"),
+                    _token(src="e" * 40), _token(baseline="e" * 64), _token(lock="e" * 64), _token(receipt="e" * 64)):
+        with pytest.raises(Exception):
+            owner_decision(ISSUE, [_comment(changed)], 7, token)
+    with pytest.raises(Exception):  # closed issue / pull request are refused
+        owner_decision({**ISSUE, "state": "closed"}, [_comment(token)], 7, token)
+    with pytest.raises(Exception):
+        owner_decision({**ISSUE, "pull_request": {}}, [_comment(token)], 7, token)
+
+
+def test_owner_decision_known_gaps_stale_edited_replayed_unordered():
+    token = _token()
+    ancient = _comment(token, created="2020-01-01T00:00:00Z")
+    edited = _comment(token, created="2026-12-21T12:00:00Z", updated="2026-12-22T12:00:00Z")
+    for comment in (ancient, edited):  # GAP: no expiry, no 24h cap, no edit detection
+        assert owner_decision(ISSUE, [comment], 7, token)["decision"] == "approved"
+    # GAP: no run/attempt or context binding: the same comment is accepted again in any later run
+    first = owner_decision(ISSUE, [_comment(token)], 7, token)
+    assert owner_decision(ISSUE, [_comment(token)], 7, token) == first
+    # GAP: approval time is returned but never ordered against receipt/acceptance completion
+    assert first["approved_at"] == "2026-12-21T12:00:00Z"
+    assert "approved_at" not in token
+
+
+def test_f03_directives_are_inert_for_owner_decision_and_initialization_token_is_inert_for_f03():
+    from scripts.release_publication import DIRECTIVE_MARKER
+    assert DIRECTIVE_MARKER not in _token()  # F-03 ignores comments without its marker
+    f03 = "APPROVE_FOXDEN_RELEASE_V2 v1.0.0 run=1.1 intent=sha256:" + "a" * 64
+    with pytest.raises(Exception):
+        owner_decision(ISSUE, [_comment(f03)], 7, _token())  # exact-match only: no cross-context reuse
