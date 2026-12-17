@@ -487,3 +487,81 @@ def test_cryptography_is_installed_once_before_every_python_step_that_needs_it()
     first_module = min(i for i, r in enumerate(runs) if "python -m scripts." in r)
     assert installs[0] < first_module
     assert "pip install" not in "".join(runs[installs[0] + 1:])
+
+
+# --- exact bytes, malformed documents, run provenance ----------------------
+
+def test_non_canonical_original_bytes_survive_unpack_and_receipt_hashes_them(tmp_path):
+    case = base.case_factory(tmp_path)
+    files = bundle_files(case)
+    pretty = json.dumps(json.loads(files["dispositions.json"]), indent=4).encode() + b"\r\n"
+    files["dispositions.json"] = pretty  # whitespace differs, canonical hash does not
+    out, digest = submit(case, tmp_path, files)
+    assert (out / "dispositions.json").read_bytes() == pretty
+    result = sub.receipt(out, bundle_sha256=digest, source_sha=base.SOURCE,
+                         r3_run_id=101, scan_run_id=202, producer_actor=PRODUCER,
+                         actor=ACTOR, run_id=9, run_attempt=1)
+    assert result["dispositions_raw_sha256"] == "sha256:" + hashlib.sha256(pretty).hexdigest()
+    assert result["disposition_document_sha256"] == v.canonical_digest(case["doc"])
+    assert preverify(case, out)["decision"] == "pass"
+
+
+@pytest.mark.parametrize("mutate", [
+    lambda b: b"\xef\xbb\xbf" + b,                      # BOM
+    lambda b: b[:-1] + b',"records":[]}',               # duplicate key
+    lambda b: b.replace(b'"schema_version": 1', b'"schema_version": 1.0', 1)
+    if b'"schema_version": 1' in b else b.replace(b'"schema_version":1', b'"schema_version":1.0', 1),
+    lambda b: b"[]",
+    lambda b: b"\xff\xfe",
+])
+def test_malformed_document_bytes_are_refused_before_attestation(tmp_path, mutate):
+    case = base.case_factory(tmp_path)
+    files = bundle_files(case)
+    files["dispositions.json"] = mutate(files["dispositions.json"])
+    with pytest.raises(sub.SubmissionError):
+        submit(case, tmp_path, files)
+
+
+def test_malformed_signatures_file_is_refused(tmp_path):
+    case = base.case_factory(tmp_path)
+    files = bundle_files(case)
+    files["signatures.json"] = b'{"schema_version":1,"schema_version":1}'
+    with pytest.raises(sub.SubmissionError):
+        submit(case, tmp_path, files)
+
+
+def test_tampered_signature_is_caught_by_review_verifier(tmp_path):
+    case = base.case_factory(tmp_path)
+    sigs = copy.deepcopy(case["signatures"])
+    raw = bytearray(base64.b64decode(sigs["signatures"][0]["signature_base64"]))
+    raw[0] ^= 1
+    sigs["signatures"][0]["signature_base64"] = base64.b64encode(bytes(raw)).decode()
+    case["signatures"] = sigs
+    out, _ = submit(case, tmp_path)
+    with pytest.raises(v.DispositionError, match="Invalid or unauthorized"):
+        preverify(case, out)
+
+
+def test_workflow_requires_exact_run_provenance_for_r3_and_scan():
+    text = WORKFLOW.read_text()
+    for needle in ('.head_sha == $sha', '.head_branch == "main"',
+                   '.event == "workflow_dispatch"', '.path == $wf',
+                   '.status == "completed" and .conclusion == "success"',
+                   '.repository.full_name == $repo',
+                   ".github/workflows/ghcr-candidates.yml",
+                   ".github/workflows/trivy-digest-security.yml",
+                   "deployment_branch_policy.protected_branches == true",
+                   'type == "required_reviewers"', '.protected == true'):
+        assert needle in text, needle
+    # Same gates as stage B, minus the submission run itself.
+    review = REVIEW.read_text()
+    for needle in ('.head_sha == $sha', '.head_branch == "main"', '.path == $wf'):
+        assert needle in review
+
+
+def test_workflow_never_logs_evidence_or_enables_tracing():
+    text = WORKFLOW.read_text()
+    for forbidden in ("cat review", "cat security", "jq . ", "base64 --decode |",
+                      "echo \"$TRUST", "ACTIONS_STEP_DEBUG", "ACTIONS_RUNNER_DEBUG"):
+        assert forbidden not in text, forbidden
+    assert "continue-on-error" not in text
