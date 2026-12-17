@@ -15,6 +15,7 @@ import inspect
 import json
 import re
 import time
+from pathlib import Path
 from typing import Any
 
 from scripts.release_lock import (
@@ -491,3 +492,85 @@ def validate_initialization(data: Any, *, now: str, baseline_sha256: str, source
     receipt = parse_document(receipt_raw, max_bytes=MAX_RECEIPT_BYTES)
     validate_receipt(receipt, lock_raw=lock_raw, lock=lock, baseline_sha256=root["baseline_manifest_sha256"])
     ensure(receipt["disposition"] == "accepted", "FR01_DISPOSITION_INVALID", "receipt is not accepted")
+
+
+# ------------------------------------------------------------ consumer interface (FR-03)
+@_safe
+def rollback_binding(lock: Any) -> tuple[str, ...]:
+    """Single shared accessor for consumers (R4, R5, SEC-SUB): never index `lock["rollback"]` directly.
+
+    Returns ("initial-operational-baseline", baseline_manifest_sha256) or
+    ("authenticated-release", version, lock_sha256). The lock must already be validated."""
+    ensure(type(lock) is dict and type(lock.get("rollback")) is dict, "FR01_SCHEMA_SHAPE", "no rollback target")
+    target = lock["rollback"]
+    validate_rollback_target(target, candidate_version=lock.get("version"))
+    if target["target_type"] == TARGET_INITIAL:
+        return (TARGET_INITIAL, target["baseline_manifest_sha256"])
+    return (TARGET_AUTH, target["version"], target["lock_sha256"])
+
+
+def _read(path: Path, limit: int) -> bytes:
+    try:
+        raw = path.read_bytes()
+    except OSError:
+        raise ContractError("FR01_INPUT_ENCODING", "cannot read input file") from None
+    ensure(len(raw) <= limit, "FR01_INPUT_TOO_LARGE", "document exceeds size limit")
+    return raw
+
+
+def main(argv: list[str] | None = None) -> int:
+    """CLI for workflow steps. `lock` mirrors scripts/release_lock.py's arguments and exit codes
+    (0 valid, 1 rejected) but dispatches on schema_version; the other subcommands are for FR-04..FR-06."""
+    import argparse
+    parser = argparse.ArgumentParser(description=__doc__)
+    sub = parser.add_subparsers(dest="command", required=True)
+    lock_p = sub.add_parser("lock")
+    lock_p.add_argument("lock", type=Path)
+    lock_p.add_argument("--compose", type=Path, required=True)
+    lock_p.add_argument("--rendered", type=Path, required=True)
+    lock_p.add_argument("--source-sha", required=True)
+    base_p = sub.add_parser("baseline")
+    base_p.add_argument("baseline", type=Path)
+    rec_p = sub.add_parser("receipt")
+    rec_p.add_argument("receipt", type=Path)
+    rec_p.add_argument("--lock", type=Path, required=True)
+    rec_p.add_argument("--baseline-sha256")
+    init_p = sub.add_parser("init")
+    init_p.add_argument("init", type=Path)
+    init_p.add_argument("--lock", type=Path, required=True)
+    init_p.add_argument("--receipt", type=Path, required=True)
+    init_p.add_argument("--baseline-sha256", required=True)
+    init_p.add_argument("--source-sha", required=True)
+    init_p.add_argument("--now", required=True, help="UTC time supplied by the caller (never read from a document)")
+    args = parser.parse_args(argv)
+    try:
+        if args.command == "lock":
+            lock_raw = _read(args.lock, MAX_LOCK_BYTES)
+            rendered = json.loads(_read(args.rendered, 4 * MAX_BASELINE_BYTES).decode("utf-8"))
+            data = verify_lock_bytes(lock_raw, compose=_read(args.compose, 1 << 20),
+                                     rendered=rendered, expected_source=args.source_sha)
+            print(f"R2 lock structurally valid: schema {data['schema_version']} {data['version']} {data['source_sha']}")
+        elif args.command == "baseline":
+            data = parse_document(_read(args.baseline, MAX_BASELINE_BYTES), max_bytes=MAX_BASELINE_BYTES)
+            validate_baseline(data)
+            print(baseline_digest(data))
+        elif args.command == "receipt":
+            raw = _read(args.lock, MAX_LOCK_BYTES)
+            lock = verify_lock_bytes(raw)
+            receipt = parse_document(_read(args.receipt, MAX_RECEIPT_BYTES), max_bytes=MAX_RECEIPT_BYTES)
+            validate_receipt(receipt, lock_raw=raw, lock=lock, baseline_sha256=args.baseline_sha256)
+            print(f"receipt valid: {receipt['disposition']}")
+        else:
+            init = parse_document(_read(args.init, MAX_INIT_BYTES), max_bytes=MAX_INIT_BYTES)
+            validate_initialization(init, now=args.now, baseline_sha256=args.baseline_sha256,
+                                    source_sha=args.source_sha, lock_raw=_read(args.lock, MAX_LOCK_BYTES),
+                                    receipt_raw=_read(args.receipt, MAX_RECEIPT_BYTES))
+            print("initialization authorization valid")
+    except (ReleaseLockError, ValueError, UnicodeDecodeError) as exc:  # sanitized codes only
+        code = exc.code if isinstance(exc, ContractError) else "FR01_INPUT_SYNTAX"
+        parser.exit(1, f"FR-01 rejected: {code}\n")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

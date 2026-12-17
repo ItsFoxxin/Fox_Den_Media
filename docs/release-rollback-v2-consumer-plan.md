@@ -61,6 +61,8 @@ nonce, whose consumption mechanism FR-06 owns). F-03 publication approval remain
 
 ## 4. FR-02 coverage reconciliation (baseline commitments)
 
+**Superseded by [release-baseline-fr02-reconciliation.md](release-baseline-fr02-reconciliation.md), which maps each field to the real report schemas (pinned by tests); consumer touch points and dependency order are in [release-contract-fr03-consumer-interfaces.md](release-contract-fr03-consumer-interfaces.md).** The table below is the earlier unverified reading.
+
 No script emits the baseline manifest; it is authored by the owner-assisted acceptance process and checked by
 `validate_baseline`. Sources below are my reading of existing tooling and are **UNVERIFIED against real reports**; field
 mapping is for independent review. Commitments are SHA-256 over private evidence that stays outside the repository.

@@ -575,3 +575,35 @@ def test_f03_directives_are_inert_for_owner_decision_and_initialization_token_is
     f03 = "APPROVE_FOXDEN_RELEASE_V2 v1.0.0 run=1.1 intent=sha256:" + "a" * 64
     with pytest.raises(Exception):
         owner_decision(ISSUE, [_comment(f03)], 7, _token())  # exact-match only: no cross-context reuse
+
+
+def test_expiry_boundaries_and_24h_cap():
+    _, lock_raw, _, receipt_raw, init = init_ctx()
+    args = dict(baseline_sha256=baseline_digest(), source_sha=SRC, lock_raw=lock_raw, receipt_raw=receipt_raw)
+    c.validate_initialization(init, now=init["issued_at"], **args)            # inclusive start
+    c.validate_initialization(init, now="2026-12-22T11:59:59Z", **args)       # last valid second
+    fails("FR01_APPROVAL_INVALID", c.validate_initialization, init, now=init["expires_at"], **args)  # exclusive end
+    fails("FR01_APPROVAL_INVALID", c.validate_initialization, init, now="2026-12-21T11:59:59Z", **args)
+    exactly = {**init, "expires_at": "2026-12-22T12:00:00Z"}                    # exactly 24h
+    c.validate_initialization(exactly, now=NOW, **args)
+    over = {**init, "expires_at": "2026-12-22T12:00:01Z"}                       # 24h + 1s
+    fails("FR01_APPROVAL_INVALID", c.validate_initialization, over, now=NOW, **args)
+
+
+def test_authorization_is_not_transferable_between_artifact_sets():
+    """Substitution / cross-context: one valid authorization never validates another lock or receipt."""
+    lock_a = make_lock_v2(); raw_a = lock_bytes(lock_a)
+    rec_a = receipt_bytes(make_receipt(raw_a, lock_a))
+    init_a = make_init(raw_a, rec_a)
+    lock_b = make_lock_v2(); lock_b["compose_sha256"] = "7" * 64; raw_b = lock_bytes(lock_b)
+    rec_b = receipt_bytes(make_receipt(raw_b, lock_b))
+    args = dict(now=NOW, baseline_sha256=baseline_digest(), source_sha=SRC)
+    c.validate_initialization(init_a, lock_raw=raw_a, receipt_raw=rec_a, **args)
+    for lock_raw, receipt_raw in ((raw_b, rec_b), (raw_a, rec_b), (raw_b, rec_a)):
+        fails("FR01_BINDING_MISMATCH", c.validate_initialization, init_a, lock_raw=lock_raw,
+              receipt_raw=receipt_raw, **args)
+    # Same artifacts, different nonce/approval identity: both validate structurally (replay is a
+    # consumption-store concern owned by FR-06; the document supplies the single-use key).
+    other = {**init_a, "single_use_nonce": h("other"), "approval_identity": "init-approval-0002"}
+    c.validate_initialization(other, lock_raw=raw_a, receipt_raw=rec_a, **args)
+    assert other["single_use_nonce"] != init_a["single_use_nonce"]
