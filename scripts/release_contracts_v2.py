@@ -492,6 +492,9 @@ def validate_initialization(data: Any, *, now: str, baseline_sha256: str, source
     receipt = parse_document(receipt_raw, max_bytes=MAX_RECEIPT_BYTES)
     validate_receipt(receipt, lock_raw=lock_raw, lock=lock, baseline_sha256=root["baseline_manifest_sha256"])
     ensure(receipt["disposition"] == "accepted", "FR01_DISPOSITION_INVALID", "receipt is not accepted")
+    # Acceptance ordering: the owner GO is issued strictly AFTER the independent receipt, never before or with it.
+    ensure(receipt["issued_at"] < root["issued_at"], "FR01_APPROVAL_INVALID",
+           "authorization does not follow the accepted receipt")
 
 
 # ------------------------------------------------------------ consumer interface (FR-03)

@@ -607,3 +607,14 @@ def test_authorization_is_not_transferable_between_artifact_sets():
     other = {**init_a, "single_use_nonce": h("other"), "approval_identity": "init-approval-0002"}
     c.validate_initialization(other, lock_raw=raw_a, receipt_raw=rec_a, **args)
     assert other["single_use_nonce"] != init_a["single_use_nonce"]
+
+
+@pytest.mark.parametrize("issued", ["2026-12-21T09:00:00Z", "2026-12-21T08:59:59Z"])
+def test_authorization_must_follow_the_accepted_receipt(issued):
+    lock = make_lock_v2(); lock_raw = lock_bytes(lock)
+    receipt = make_receipt(lock_raw, lock); receipt["issued_at"] = "2026-12-21T09:00:00Z"
+    receipt_raw = receipt_bytes(receipt)
+    init = make_init(lock_raw, receipt_raw); init["issued_at"] = issued
+    init["expires_at"] = "2026-12-22T08:00:00Z"
+    fails("FR01_APPROVAL_INVALID", c.validate_initialization, init, now="2026-12-21T10:00:00Z",
+          baseline_sha256=baseline_digest(), source_sha=SRC, lock_raw=lock_raw, receipt_raw=receipt_raw)

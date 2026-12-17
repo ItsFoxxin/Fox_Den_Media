@@ -92,7 +92,7 @@ commitment), authenticated owner (login plus an owner-identity commitment, not a
 receipt digests must be distinct. The validator has **no optional binding inputs** (fail closed): it requires `now`, baseline digest,
 source SHA, the exact lock bytes and the exact receipt bytes, and verifies the whole chain: the lock is schema v2 with an
 `initial-operational-baseline` target equal to the authorization's baseline, same version and source; the receipt binds that
-same lock bytes and baseline, its rollback target equals the lock's, and its disposition is `accepted`. The owner login is pinned
+same lock bytes and baseline, its rollback target equals the lock's, and its disposition is `accepted`. The authorization's `issued_at` must be strictly later than the receipt's `issued_at` (acceptance ordering). The owner login is pinned
 (case-insensitively) to the repository owner, here and in the baseline's owner acceptance. Verification of the owner authentication itself and nonce
 consumption belong to FR-06. An FR-06 consumer may realize the authorization through the existing `owner_decision` token mechanism instead
 of a signed document with a consumed nonce only if it demonstrates equivalence (owner identity, purpose, exact
