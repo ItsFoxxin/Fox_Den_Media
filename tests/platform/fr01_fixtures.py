@@ -35,7 +35,7 @@ def make_baseline():
                      ("b04_metadata", "b05_isolation", "effective_access", "isolated_restore_runtime")},
         "independent_review": {"reviewer": "reviewer-one", "reviewed_at": "2026-12-20T10:00:00Z",
                                "commitment_sha256": h("review")},
-        "owner_acceptance": {"owner": "owner-one", "accepted_at": "2026-12-20T11:00:00Z",
+        "owner_acceptance": {"owner": "ItsFoxxin", "accepted_at": "2026-12-20T11:00:00Z",
                              "commitment_sha256": h("owner")},
     }
 
@@ -89,7 +89,7 @@ def make_init(lock_raw=None, receipt_raw=None):
         "receipt_sha256": hashlib.sha256(receipt_raw).hexdigest(),
         "eligibility": {"no_authenticated_release_exists": True,
                         "release_inventory_commitment_sha256": h("inventory")},
-        "owner": {"login": "owner-one", "identity_commitment_sha256": h("owner-auth")},
+        "owner": {"login": "ItsFoxxin", "identity_commitment_sha256": h("owner-auth")},
         "approval_identity": "init-approval-0001",
         "issued_at": "2026-12-21T12:00:00Z",
         "expires_at": "2026-12-22T12:00:00Z", "single_use_nonce": h("nonce"),

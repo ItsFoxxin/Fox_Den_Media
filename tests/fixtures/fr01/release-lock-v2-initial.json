@@ -64,7 +64,7 @@
     "workflow": "ghcr-candidates.yml"
   },
   "rollback": {
-    "baseline_manifest_sha256": "b08c5f9c81616b84ffb2f8d54ca7df168fd90b0ad894d112e50ec1cd3ed351a2",
+    "baseline_manifest_sha256": "fa3a5ffaa68085ff9354125e71dc98d1a78842935ec729d9c52f0edee7b6568b",
     "target_type": "initial-operational-baseline"
   },
   "schema_version": 2,

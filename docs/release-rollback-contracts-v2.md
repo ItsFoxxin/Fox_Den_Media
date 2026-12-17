@@ -30,7 +30,8 @@ one typed target (extra, missing or mixed fields rejected):
 | `authenticated-release` | every version except `1.0.0` | `version` (strictly lower), `lock_sha256` |
 
 Digests are 64-character lowercase hexadecimal SHA-256. `1.0.0` has no authenticated
-predecessor (no release or tag exists), so an `authenticated-release` target for it is rejected.
+predecessor (no release or tag exists), so an `authenticated-release` target for it is rejected, and the dispatcher
+also rejects a schema-1 lock for `1.0.0` (v1 requires a predecessor) so the typed target cannot be bypassed.
 A lock is always hashed over its **exact original bytes**, never a re-serialization.
 
 ## Historical compatibility
@@ -86,10 +87,16 @@ It is issued **after** the accepted receipt and binds: repository, version `1.0.
 (`first-release-initialization`), approved source SHA, finalized baseline digest, exact candidate-lock bytes
 digest, exact receipt bytes digest, eligibility (`no_authenticated_release_exists` plus a release-inventory
 commitment), authenticated owner (login plus an owner-identity commitment, not a digest of this document), approval identity, `issued_at`,
-`expires_at` (positive window, at most 24 hours; provisional bound) and a single-use nonce. Baseline, lock and
-receipt digests must be distinct. When given the receipt, the validator also requires it to be `accepted`,
-to bind the same lock, source, version and baseline. Verification of the owner authentication itself and nonce
-consumption belong to FR-06. It is not a release, publication or deployment authorization: a separate fresh
+`expires_at` (positive window, at most 24 hours; the owner approved 24h as the maximum on 2026-12-17, matching the F-03 `MAX_APPROVAL_LIFETIME`) and a single-use nonce. Baseline, lock and
+receipt digests must be distinct. The validator has **no optional binding inputs** (fail closed): it requires `now`, baseline digest,
+source SHA, the exact lock bytes and the exact receipt bytes, and verifies the whole chain: the lock is schema v2 with an
+`initial-operational-baseline` target equal to the authorization's baseline, same version and source; the receipt binds that
+same lock bytes and baseline, its rollback target equals the lock's, and its disposition is `accepted`. The owner login is pinned
+(case-insensitively) to the repository owner, here and in the baseline's owner acceptance. Verification of the owner authentication itself and nonce
+consumption belong to FR-06. An FR-06 consumer may realize the authorization through the existing `owner_decision` token mechanism instead
+of a signed document with a consumed nonce only if it demonstrates equivalence (owner identity, purpose, exact
+repo/version/source/baseline/lock/accepted-receipt binding, freshness, replay protection); otherwise this stronger contract stands.
+The equivalence demonstration belongs to that consumer PR, not to FR-01. It is not a release, publication or deployment authorization: a separate fresh
 F-03 run/attempt approval still follows.
 
 An earlier eligibility/preflight authorization, if ever useful, would be a different object and never this GO.
@@ -130,7 +137,8 @@ Dispositions: `accepted` (only value R4 evidence may consume), `rejected`, `susp
 Untrusted documents go through `parse_document`: byte caps (lock 64 KiB, baseline 256 KiB,
 receipt 32 KiB, approval 16 KiB), strict UTF-8, no BOM, duplicate keys rejected at every depth,
 no NaN/Infinity/floats, depth <= 8, <= 512 items per array/object, strings <= 1024, integers < 2^53,
-object root. Errors are sanitized and never echo document content.
+object root. Errors are sanitized and never echo document content; malformed values (wrong types, impossible calendar dates) surface as
+`ContractError`, never as bare `TypeError`/`ValueError`.
 
 ## Authenticated predecessor requirements (subsequent releases)
 

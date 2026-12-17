@@ -9,9 +9,12 @@ never reached from this module; an invalid v2 document never falls back to v1.
 """
 from __future__ import annotations
 
+import functools
 import hashlib
+import inspect
 import json
 import re
+import time
 from typing import Any
 
 from scripts.release_lock import (
@@ -58,6 +61,7 @@ REF = re.compile(r"([a-z0-9./_-]+)@sha256:([0-9a-f]{64})\Z")
 TIMESTAMP = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z\Z")
 TOKEN = re.compile(r"[a-z0-9][a-z0-9._-]{0,62}\Z")
 ACTOR = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}\Z")
+REPOSITORY_OWNER = "ItsFoxxin"  # == REPOSITORY.split("/")[0]; owner identity is pinned, never free-form
 
 LOCK_V2_KEYS = V1_ROOT_KEYS  # same root key set; only schema_version/rollback change
 TARGET_KEYS = {TARGET_INITIAL: {"target_type", "baseline_manifest_sha256"},
@@ -84,7 +88,8 @@ class ContractError(ReleaseLockError):
     """Stable machine-readable `code` (see ERROR_CODES) plus a sanitized message."""
 
     def __init__(self, code: str, message: str):
-        assert code in ERROR_CODES
+        if code not in ERROR_CODES:  # explicit, survives python -O
+            code = "FR01_SCHEMA_SHAPE"
         super().__init__(f"{code}: {message}")
         self.code = code
 
@@ -185,12 +190,44 @@ def _vkey(version: str) -> tuple[int, ...]:
 
 def _time(value: Any, label: str) -> str:
     _re(value, TIMESTAMP, label)
+    try:  # regex-valid is not calendar-valid (2026-02-30, month 13, hour 99)
+        time.strptime(value, "%Y-%m-%dT%H:%M:%SZ")
+    except (ValueError, OverflowError):
+        raise ContractError("FR01_FIELD_INVALID", f"invalid {label}") from None
     return value
 
 
+def _owner(value: Any, label: str) -> str:
+    _re(value, ACTOR, label)
+    ensure(value.casefold() == REPOSITORY_OWNER.casefold(), "FR01_APPROVAL_INVALID",
+           f"{label} is not the repository owner")
+    return value
+
+
+def _safe(function):
+    """Safety net: malformed input must surface as a sanitized ContractError, never a
+    bare TypeError/ValueError/KeyError (which could echo document values)."""
+    signature = inspect.signature(function)
+
+    @functools.wraps(function)
+    def wrapper(*args: Any, **kwargs: Any):
+        signature.bind(*args, **kwargs)  # a caller omitting a required binding is a programming error
+        try:
+            return function(*args, **kwargs)
+        except ContractError:
+            raise
+        except ReleaseLockError as exc:
+            raise ContractError("FR01_FIELD_INVALID", str(exc)) from None
+        except (TypeError, ValueError, KeyError, AttributeError, IndexError, OverflowError):
+            raise ContractError("FR01_SCHEMA_SHAPE", "malformed document") from None
+    return wrapper
+
+
 # --------------------------------------------------------------- rollback target
+@_safe
 def validate_rollback_target(target: Any, *, candidate_version: str) -> None:
-    ensure(type(target) is dict and target.get("target_type") in TARGET_KEYS,
+    ensure(type(target) is dict and type(target.get("target_type")) is str and
+           target["target_type"] in TARGET_KEYS,
            "FR01_ROLLBACK_TARGET", "unknown rollback target type")
     kind = target["target_type"]
     _keys(target, TARGET_KEYS[kind], "rollback target")
@@ -208,6 +245,7 @@ def validate_rollback_target(target: Any, *, candidate_version: str) -> None:
 
 
 # ------------------------------------------------------------------ release lock
+@_safe
 def validate_lock_v2(data: Any, *, compose: bytes | None = None, rendered: dict | None = None,
                      expected_source: str | None = None) -> None:
     """Strict v2 validation. Image/service/profile/platform/publisher rules are the
@@ -229,12 +267,17 @@ def validate_lock_v2(data: Any, *, compose: bytes | None = None, rendered: dict 
         raise ContractError("FR01_FIELD_INVALID", str(exc)) from None
 
 
+@_safe
 def verify_lock_bytes(raw: bytes, **kwargs: Any) -> dict[str, Any]:
     """Dispatch on schema_version. v1 -> historical verifier, unchanged. v2 -> strict
     v2 only. Anything else, or any v2 failure, is rejected: there is NO fallback."""
     data = parse_document(raw, max_bytes=MAX_LOCK_BYTES)
     version = data.get("schema_version")
     if type(version) is int and version == 1:
+        # 1.0.0 has no authenticated predecessor, so a v1 lock (which requires one) would
+        # bypass the typed v2 rollback target. Historical v1 locks for other versions remain valid.
+        ensure(data.get("version") != INITIAL_RELEASE, "FR01_ROLLBACK_TARGET",
+               "1.0.0 requires a schema v2 lock")
         try:
             validate_lock(data, **kwargs)
         except ReleaseLockError as exc:
@@ -247,6 +290,7 @@ def verify_lock_bytes(raw: bytes, **kwargs: Any) -> dict[str, Any]:
 
 
 # --------------------------------------------------------------------- baseline
+@_safe
 def validate_baseline(data: Any) -> None:
     root = _keys(data, BASELINE_KEYS, "baseline")
     ensure(root["schema_version"] == BASELINE_SCHEMA, "FR01_SCHEMA_UNKNOWN", "unknown baseline schema")
@@ -259,8 +303,9 @@ def validate_baseline(data: Any) -> None:
     dep = _keys(root["deployment"], {"identity_commitment_sha256", "profiles", "platform"}, "deployment")
     _re(dep["identity_commitment_sha256"], SHA256, "deployment identity commitment")
     profiles = dep["profiles"]
-    ensure(type(profiles) is list and profiles == sorted(set(profiles)) and
-           set(profiles) <= set(PROFILES), "FR01_FIELD_INVALID", "profiles must be sorted, unique, known")
+    ensure(type(profiles) is list and all(type(p) is str for p in profiles) and
+           profiles == sorted(set(profiles)) and set(profiles) <= set(PROFILES),
+           "FR01_FIELD_INVALID", "profiles must be sorted, unique, known")
     ensure("browser" not in profiles or "music" in profiles, "FR01_FIELD_INVALID",
            "browser requires music")
     ensure(dep["platform"] == "linux/amd64", "FR01_FIELD_INVALID", "unsupported platform")
@@ -306,7 +351,7 @@ def validate_baseline(data: Any) -> None:
     _re(review["reviewer"], ACTOR, "reviewer"); _time(review["reviewed_at"], "review time")
     _re(review["commitment_sha256"], SHA256, "review commitment")
     owner = _keys(root["owner_acceptance"], {"owner", "accepted_at", "commitment_sha256"}, "owner")
-    _re(owner["owner"], ACTOR, "owner"); _time(owner["accepted_at"], "acceptance time")
+    _owner(owner["owner"], "owner"); _time(owner["accepted_at"], "acceptance time")
     _re(owner["commitment_sha256"], SHA256, "owner commitment")
     ensure(review["reviewer"].lower() != owner["owner"].lower(), "FR01_EVIDENCE_INCOMPLETE",
            "review must be independent of the owner acceptance")
@@ -345,6 +390,7 @@ def _validate_baseline_image(image: Any) -> None:
 
 
 # ---------------------------------------------------------------------- receipt
+@_safe
 def validate_receipt(data: Any, *, lock_raw: bytes | None = None,
                      lock: dict | None = None, baseline_sha256: str | None = None) -> None:
     root = _keys(data, RECEIPT_KEYS, "receipt")
@@ -389,15 +435,14 @@ def _epoch(stamp: str) -> int:
     return calendar.timegm(time.strptime(stamp, "%Y-%m-%dT%H:%M:%SZ"))
 
 
-def validate_initialization(data: Any, *, now: str | None = None,
-                            baseline_sha256: str | None = None,
-                            source_sha: str | None = None,
-                            lock_raw: bytes | None = None,
-                            receipt_raw: bytes | None = None) -> None:
+@_safe
+def validate_initialization(data: Any, *, now: str, baseline_sha256: str, source_sha: str,
+                            lock_raw: bytes, receipt_raw: bytes) -> None:
     """Final, purpose-bound owner initialization GO. It sits AFTER the accepted receipt
     in the acyclic order (baseline -> lock -> lock digest -> receipt -> this -> separate
-    fresh F-03 approval). Any earlier eligibility/preflight authorization is a different
-    object and is never this GO. `now` is required for a freshness decision by callers."""
+    fresh F-03 run/attempt approval). Any earlier eligibility/preflight authorization is a
+    different object and is never this GO. Every binding input is REQUIRED (fail closed):
+    freshness (`now`), baseline, source, exact lock bytes and exact receipt bytes."""
     root = _keys(data, INIT_KEYS, "initialization authorization")
     ensure(root["schema_version"] == INIT_SCHEMA, "FR01_SCHEMA_UNKNOWN", "unknown authorization schema")
     ensure(root["repository"] == REPOSITORY, "FR01_BINDING_MISMATCH", "wrong repository")
@@ -412,7 +457,7 @@ def validate_initialization(data: Any, *, now: str | None = None,
            "first-release eligibility not established")
     _re(elig["release_inventory_commitment_sha256"], SHA256, "inventory commitment")
     owner = _keys(root["owner"], OWNER_KEYS, "owner")
-    _re(owner["login"], ACTOR, "owner login")
+    _owner(owner["login"], "owner login")
     _re(owner["identity_commitment_sha256"], SHA256, "owner identity commitment")
     _re(root["approval_identity"], TOKEN, "approval identity")
     _time(root["issued_at"], "issue time"); _time(root["expires_at"], "expiry")
@@ -421,26 +466,28 @@ def validate_initialization(data: Any, *, now: str | None = None,
            "approval window must be positive and within the freshness bound")
     ensure(len({root["baseline_manifest_sha256"], root["lock_sha256"], root["receipt_sha256"]}) == 3,
            "FR01_DIGEST_CONFUSION", "baseline, lock and receipt digests must be distinct")
-    if now is not None:
-        ensure(root["issued_at"] <= now < root["expires_at"], "FR01_APPROVAL_INVALID",
-               "authorization not currently valid")
-    if baseline_sha256 is not None:
-        ensure(root["baseline_manifest_sha256"] == baseline_sha256, "FR01_BINDING_MISMATCH",
-               "authorization binds a different baseline")
-    if source_sha is not None:
-        ensure(root["approved_source_sha"] == source_sha, "FR01_BINDING_MISMATCH",
-               "authorization binds a different source")
-    if lock_raw is not None:
-        ensure(exact_bytes_digest(lock_raw) == root["lock_sha256"], "FR01_BINDING_MISMATCH",
-               "authorization does not bind the exact lock bytes")
-    if receipt_raw is not None:
-        ensure(exact_bytes_digest(receipt_raw) == root["receipt_sha256"], "FR01_BINDING_MISMATCH",
-               "authorization does not bind the exact receipt bytes")
-        receipt = parse_document(receipt_raw, max_bytes=MAX_RECEIPT_BYTES)
-        validate_receipt(receipt, baseline_sha256=root["baseline_manifest_sha256"])
-        ensure(receipt["disposition"] == "accepted", "FR01_DISPOSITION_INVALID",
-               "receipt is not accepted")
-        ensure(receipt["lock_sha256"] == root["lock_sha256"] and
-               receipt["source_sha"] == root["approved_source_sha"] and
-               receipt["version"] == root["version"], "FR01_BINDING_MISMATCH",
-               "receipt binds a different lock, source or version")
+    ensure(type(now) is str, "FR01_APPROVAL_INVALID", "current time is required")
+    _time(now, "current time")
+    ensure(root["issued_at"] <= now < root["expires_at"], "FR01_APPROVAL_INVALID",
+           "authorization not currently valid")
+    ensure(root["baseline_manifest_sha256"] == baseline_sha256, "FR01_BINDING_MISMATCH",
+           "authorization binds a different baseline")
+    ensure(root["approved_source_sha"] == source_sha, "FR01_BINDING_MISMATCH",
+           "authorization binds a different source")
+    ensure(exact_bytes_digest(lock_raw) == root["lock_sha256"], "FR01_BINDING_MISMATCH",
+           "authorization does not bind the exact lock bytes")
+    ensure(exact_bytes_digest(receipt_raw) == root["receipt_sha256"], "FR01_BINDING_MISMATCH",
+           "authorization does not bind the exact receipt bytes")
+    # Close the chain: authorization -> lock -> baseline, and receipt -> same lock/baseline.
+    lock = parse_document(lock_raw, max_bytes=MAX_LOCK_BYTES)
+    ensure(type(lock.get("schema_version")) is int and lock["schema_version"] == LOCK_V2_SCHEMA,
+           "FR01_SCHEMA_UNKNOWN", "initialization requires a schema v2 lock")
+    validate_lock_v2(lock)
+    ensure(lock["version"] == root["version"] and lock["source_sha"] == root["approved_source_sha"],
+           "FR01_BINDING_MISMATCH", "lock binds a different version or source")
+    ensure(lock["rollback"]["target_type"] == TARGET_INITIAL and
+           lock["rollback"]["baseline_manifest_sha256"] == root["baseline_manifest_sha256"],
+           "FR01_BINDING_MISMATCH", "lock rollback target does not bind the baseline")
+    receipt = parse_document(receipt_raw, max_bytes=MAX_RECEIPT_BYTES)
+    validate_receipt(receipt, lock_raw=lock_raw, lock=lock, baseline_sha256=root["baseline_manifest_sha256"])
+    ensure(receipt["disposition"] == "accepted", "FR01_DISPOSITION_INVALID", "receipt is not accepted")
