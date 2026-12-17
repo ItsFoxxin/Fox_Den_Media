@@ -55,12 +55,22 @@ job-specific `packages: write` token. It has no deployment credentials.
    re-run with force, retag or silently rebuild.
 5. Immediately disable the authorization variables after the authorized run.
 
-**Build reproducibility prerequisite:** all three Dockerfiles still reference
-mutable `python:3.12.13-slim-bookworm`. The updated R3 preflight now demands
-one identical independently reviewed immutable
-`python:3.12.15-slim-bookworm@sha256:<64-hex-digest>` in all three files.
-No base digest was fabricated and the Dockerfiles were not modified. R3
-publication remains blocked until the owner reviews and pins the real digest.
+**Build reproducibility prerequisite:** all three first-party Dockerfiles must
+reference one identical independently reviewed immutable
+`python:3.12.16-slim-trixie@sha256:<64-hex-digest>` (Debian 13 Trixie, Issue
+#152, parent #76). The R3 preflight (`scripts/check_release_base_images.py`)
+rejects mutable tags, malformed or different digests, Bookworm and any other
+Python version or Debian variant, `--platform` overrides, registry-prefixed
+references and extra stages. The reviewed digest is
+`sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016`
+(linux/amd64 manifest `sha256:4a68d3169325c47e1bafbb86425220f03fbdff6f079a419e8d39407183288217`,
+Docker Official Image `python:3.12.16-slim-trixie`). Packages come from the
+signed Debian repositories (`Signed-By` debian-archive-keyring); the
+Dockerfiles upgrade only the named security packages with fail-closed
+`dpkg --compare-versions` minimums. Changing the Python version, the Debian
+suite or the digest requires a new review and a matching update of the
+preflight constant and its tests. Bookworm evidence, digests and
+vulnerability dispositions do not transfer to Trixie images.
 
 The publisher records image, source SHA, linux/amd64 manifest digest, GitHub
 run ID and BuildKit provenance/SBOM. It also creates a GitHub-signed image

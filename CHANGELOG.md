@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.13.0 - 2026-12-16
+
+### Changed
+
+- Refs #152 (parent #76): Adopt Debian 13 Trixie as the base of the Portal, Music and Media images: `python:3.12.16-slim-trixie@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016` (one reviewed digest, replacing the unpinned `python:3.12.15-slim-bookworm`). The signed-APT fail-closed `--only-upgrade` guards are re-expressed for Trixie package names and versions (OpenSSL 3.5.10-1~deb13u1, libzstd1 1.5.7+dfsg-1+deb13u1, zlib1g, PAM, glibc 2.41-12+deb13u6 for CVE-2026-136270, shadow `login.defs`/`passwd` 1:4.17.5-0+deb13u1 for CVE-2026-150246, util-linux 2.41.5, apt 3.0.4); a stale mirror fails the build. Non-root UID/GID 10001, filesystem permissions and entrypoints are unchanged. FFmpeg moves from 5.1.9 to 7.1.6, SQLite from 3.40.1 to 3.46.1 and OpenSSL from 3.0.22 to 3.5.10.
+- `scripts/check_release_base_images.py` (R3 preflight) now requires the exact `python:3.12.16-slim-trixie@sha256:<digest>` form in all three Dockerfiles and rejects Bookworm, other Python versions or Debian variants, mutable tags, malformed or differing digests, platform overrides and extra stages; regression tests and the three docs that named Bookworm are updated.
+
+### Security impact
+
+- Same-database comparison (Trivy 0.76.2, DB 2026-12-16 19:08:46Z) on the experimental evidence PR #146: Portal critical/high 2/77 to 0/49; Music and Media 19/538 to 3/77, measured on these final Dockerfiles (run 49927239075 of PR #146). Three critical identities remain without a fixed version (CVE-2026-115490 and CVE-2026-116375 under `libmbedcrypto16`, CVE-2026-6653 libxml2) and require formal disposition; Bookworm dispositions and digests do not transfer. This change grants no exception and publishes nothing.
+
+### Validation and rollback
+
+- CI image builds, in-image application suites, the monorepo gate and the release-verifier tests on the PR; see PR for exact-head results. Real NAS media, external TLS peers and Jellyfin/qBittorrent compatibility remain owner-assisted acceptance items.
+- Roll back by reverting this change (restores the previous Dockerfiles, verifier and docs). PR #151 (0.12.1, Bookworm shadow guard) should not merge first; its Bookworm guard is superseded by the Trixie `login.defs`/`passwd` guard only after this change has been reviewed and integrated.
+
 ## 0.12.0 - 2026-12-11
 
 ### Added
