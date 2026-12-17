@@ -9,12 +9,12 @@
 
 ### Security impact
 
-- Same-database comparison (Trivy 0.76.2, DB 2026-12-16 19:08:46Z) on the experimental evidence PR #146: Portal critical/high 2/77 to 0/53; Music and Media 19/538 to 3/81. Three critical identities remain without a fixed version (CVE-2026-115490 and CVE-2026-116375 under `libmbedcrypto16`, CVE-2026-6653 libxml2) and require formal disposition; Bookworm dispositions and digests do not transfer. This change grants no exception and publishes nothing.
+- Same-database comparison (Trivy 0.76.2, DB 2026-12-16 19:08:46Z) on the experimental evidence PR #146: Portal critical/high 2/77 to 0/49; Music and Media 19/538 to 3/77, measured on these final Dockerfiles (run 49927239075 of PR #146). Three critical identities remain without a fixed version (CVE-2026-115490 and CVE-2026-116375 under `libmbedcrypto16`, CVE-2026-6653 libxml2) and require formal disposition; Bookworm dispositions and digests do not transfer. This change grants no exception and publishes nothing.
 
 ### Validation and rollback
 
 - CI image builds, in-image application suites, the monorepo gate and the release-verifier tests on the PR; see PR for exact-head results. Real NAS media, external TLS peers and Jellyfin/qBittorrent compatibility remain owner-assisted acceptance items.
-- Roll back by reverting this change (restores the previous Dockerfiles, verifier and docs). PR #151 (0.12.1, Bookworm shadow guard) is an integration dependency: if it merges first, its Bookworm guard is superseded here by the Trixie `login.defs`/`passwd` guard.
+- Roll back by reverting this change (restores the previous Dockerfiles, verifier and docs). PR #151 (0.12.1, Bookworm shadow guard) should not merge first; its Bookworm guard is superseded by the Trixie `login.defs`/`passwd` guard only after this change has been reviewed and integrated.
 
 ## 0.12.0 - 2026-12-11
 
