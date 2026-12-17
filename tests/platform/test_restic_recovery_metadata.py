@@ -316,6 +316,171 @@ def manifest_of(h: Harness, snapshot_id: str) -> dict:
     return json.loads(raw)
 
 
+def round_trip_feature(h: Harness, destination: Path) -> tuple[dict, dict, Path]:
+    """Back up and restore one independently prepared metadata feature."""
+    evidence = h.backup()
+    snapshot_id = evidence["snapshot"]["id"]
+    manifest = manifest_of(h, snapshot_id)
+    restored = h.restore(snapshot_id, destination)
+    assert restored["restore_status"] == "files-verified"
+    assert restored["metadata_fidelity"] in ("verified", "verified-with-declared-limits")
+    assert restored["metadata_verification"]["layer2"]["media-config"]["mismatches"] == []
+    base = destination / str(h.data / "media-config").lstrip("/")
+    return manifest["metadata"]["media-config"]["entries"], restored, base
+
+
+def skip_unavailable(feature: str, exc: OSError) -> None:
+    pytest.skip(f"not-exercised: {feature} is unavailable on the scratch filesystem (errno={exc.errno})")
+
+
+@real
+def test_real_hard_links_round_trip_without_requiring_acl(h_factory, tmp_path) -> None:
+    h = h_factory()
+    base = h.data / "media-config"
+    original = base / "hardlink-original.bin"
+    linked = base / "hardlink-linked.bin"
+    original.write_bytes(b"same inode")
+    try:
+        os.link(original, linked)
+    except OSError as exc:
+        skip_unavailable("hard links", exc)
+
+    record, _, restored = round_trip_feature(h, tmp_path / "dest")
+    assert record[original.name]["link_group"] == record[linked.name]["link_group"]
+    assert record[original.name]["link_group"] is not None
+    assert (restored / original.name).stat().st_ino == (restored / linked.name).stat().st_ino
+
+
+@real
+def test_real_binary_and_empty_user_xattrs_round_trip_without_requiring_acl(h_factory, tmp_path) -> None:
+    h = h_factory()
+    source = h.data / "media-config" / "user-xattrs.bin"
+    source.write_bytes(b"x")
+    binary = b"hello\n\xff\x00"
+    try:
+        os.setxattr(source, "user.binary", binary)
+        os.setxattr(source, "user.empty", b"")
+    except OSError as exc:
+        skip_unavailable("binary and empty user xattrs", exc)
+
+    record, _, restored = round_trip_feature(h, tmp_path / "dest")
+    assert record[source.name]["xattrs"] == {"user.binary": binary.hex(), "user.empty": ""}
+    assert os.getxattr(restored / source.name, "user.binary") == binary
+    assert os.getxattr(restored / source.name, "user.empty") == b""
+
+
+@real
+def test_real_special_mode_bits_round_trip_without_requiring_acl(h_factory, tmp_path) -> None:
+    h = h_factory()
+    base = h.data / "media-config"
+    special_dir = base / "setgid-dir"
+    sticky_dir = base / "sticky-dir"
+    special_dir.mkdir()
+    sticky_dir.mkdir()
+    special_file = special_dir / "setuid.bin"
+    special_file.write_bytes(b"special")
+    expected = {special_dir: 0o2770, sticky_dir: 0o1777, special_file: 0o4755}
+    for path, mode in expected.items():
+        chmod(path, mode)
+        if stat.S_IMODE(path.stat().st_mode) != mode:
+            pytest.skip(f"not-exercised: special mode {mode:o} is unavailable on the scratch filesystem")
+
+    record, _, restored = round_trip_feature(h, tmp_path / "dest")
+    for source, mode in expected.items():
+        relative = source.relative_to(base).as_posix()
+        assert record[relative]["mode"] == mode
+        assert stat.S_IMODE((restored / relative).stat().st_mode) == mode
+
+
+@real
+def test_real_nanosecond_timestamps_round_trip_without_requiring_acl(h_factory, tmp_path) -> None:
+    h = h_factory()
+    base = h.data / "media-config"
+    directory = base / "nanoseconds"
+    directory.mkdir()
+    source = directory / "stamp.bin"
+    source.write_bytes(b"timestamp")
+    file_stamp = STAMP + 7
+    directory_stamp = STAMP + 11
+    os.utime(source, ns=(STAMP, file_stamp))
+    os.utime(directory, ns=(STAMP, directory_stamp))
+    if source.stat().st_mtime_ns != file_stamp or directory.stat().st_mtime_ns != directory_stamp:
+        pytest.skip("not-exercised: scratch filesystem does not retain the requested nanosecond timestamps")
+
+    record, _, restored = round_trip_feature(h, tmp_path / "dest")
+    assert record["nanoseconds/stamp.bin"]["mtime_ns"] == file_stamp
+    assert record["nanoseconds"]["mtime_ns"] == directory_stamp
+    assert (restored / "nanoseconds" / "stamp.bin").stat().st_mtime_ns == file_stamp
+    assert (restored / "nanoseconds").stat().st_mtime_ns == directory_stamp
+
+
+@real
+def test_real_empty_directory_round_trip_without_requiring_acl(h_factory, tmp_path) -> None:
+    h = h_factory()
+    empty = h.data / "media-config" / "independent-empty"
+    empty.mkdir()
+
+    record, _, restored = round_trip_feature(h, tmp_path / "dest")
+    assert record[empty.name]["type"] == "dir"
+    restored_empty = restored / empty.name
+    assert restored_empty.is_dir() and list(restored_empty.iterdir()) == []
+
+
+@real
+@pytest.mark.parametrize(("name", "attribute", "record_field", "target_kind"), [
+    ("access", rmeta.ACL_ACCESS, "acl_access", "file"),
+    ("default", rmeta.ACL_DEFAULT, "acl_default", "directory"),
+])
+def test_real_posix_acl_round_trip_is_independent_of_other_features(
+        h_factory, tmp_path, name, attribute, record_field, target_kind) -> None:
+    h = h_factory()
+    target = h.data / "media-config" / f"acl-{name}"
+    if target_kind == "directory":
+        target.mkdir()
+    else:
+        target.write_bytes(b"acl")
+    try:
+        os.setxattr(target, attribute, rmeta.PROBE_ACL)
+    except OSError as exc:
+        skip_unavailable(f"POSIX {name} ACLs", exc)
+
+    record, _, restored = round_trip_feature(h, tmp_path / "dest")
+    assert record[target.name][record_field] == rmeta.PROBE_ACL.hex()
+    assert os.getxattr(restored / target.name, attribute) == rmeta.PROBE_ACL
+
+
+@real
+@needs_root
+def test_real_numeric_ownership_round_trip_is_independent_of_privileged_xattrs(h_factory, tmp_path) -> None:
+    h = h_factory()
+    source = h.data / "media-config" / "numeric-owner.bin"
+    source.write_bytes(b"owner")
+    os.chown(source, 1234, 5678)
+
+    record, restored_evidence, restored = round_trip_feature(h, tmp_path / "dest")
+    assert (record[source.name]["uid"], record[source.name]["gid"]) == (1234, 5678)
+    details = (restored / source.name).stat()
+    assert (details.st_uid, details.st_gid) == (1234, 5678)
+    assert restored_evidence["ownership_applied"] is True
+
+
+@real
+@needs_root
+def test_real_privileged_xattr_round_trip_is_independent_of_numeric_ownership(h_factory, tmp_path) -> None:
+    h = h_factory()
+    source = h.data / "media-config" / "privileged-xattr.bin"
+    source.write_bytes(b"privileged xattr")
+    value = b"trusted\x00value\xff"
+    try:
+        os.setxattr(source, "trusted.foxden-test", value)
+    except OSError as exc:
+        skip_unavailable("trusted.* xattrs", exc)
+
+    record, _, restored = round_trip_feature(h, tmp_path / "dest")
+    assert record[source.name]["priv_xattrs"]["trusted.foxden-test"] == value.hex()
+    assert os.getxattr(restored / source.name, "trusted.foxden-test") == value
+
+
 @real
 def test_real_backup_records_v2_metadata_and_verifies_layer_one(h_factory) -> None:
     h = h_factory()
