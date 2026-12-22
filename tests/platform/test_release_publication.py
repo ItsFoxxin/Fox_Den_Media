@@ -2618,7 +2618,7 @@ class EnvironmentVerificationTests(unittest.TestCase):
     PROTECTION_TOKEN = "synthetic-protection-check-credential"
     RULESET = {"target": "tag", "enforcement": "active", "bypass_actors": [],
                "current_user_can_bypass": "never",
-               "conditions": {"ref_name": {"include": ["refs/tags/v*"], "exclude": []}},
+               "conditions": {"ref_name": {"include": ["refs/tags/v*", "refs/tags/foxden-init-nonce/*"], "exclude": []}},
                "rules": [{"type": "deletion"}, {"type": "update"},
                          {"type": "non_fast_forward"}]}
 

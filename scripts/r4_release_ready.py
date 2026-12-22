@@ -107,6 +107,27 @@ def owner_decision(issue: dict, comments: list, issue_number: int,
             "comment_id": ident, "approved_at": timestamp}
 
 
+def _nonce_read(path: str):
+    """Read-only GitHub lookup for the nonce ref. 404 -> absent; any other failure fails closed."""
+    import os
+    import urllib.error
+    import urllib.request
+    token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
+    require(bool(token), "Missing GitHub token to check the initialization nonce")
+    request = urllib.request.Request("https://api.github.com/" + path, headers={
+        "Accept": "application/vnd.github+json", "Authorization": "Bearer " + token,
+        "X-GitHub-Api-Version": "2022-11-28"})
+    try:
+        with urllib.request.urlopen(request, timeout=25) as response:
+            return json.load(response)
+    except urllib.error.HTTPError as err:
+        if err.code == 404:
+            return None
+        raise ReleaseEvidenceError("Initialization nonce lookup failed") from None
+    except (urllib.error.URLError, OSError, ValueError):
+        raise ReleaseEvidenceError("Initialization nonce lookup failed") from None
+
+
 def validate_rollback(receipt_raw: bytes, lock_raw: bytes, lock: dict, source: str,
                       acceptance_run: int) -> dict:
     """`rollback-report.json` is the independently attested schema-v2 receipt, bound to the exact
@@ -426,7 +447,7 @@ def assemble_bundle(*, source: str, r3_id: int, r4_id: int,
                     issue_path: Path, comments_path: Path, alerts_dir: Path,
                     compose_path: Path, policy_path: Path,
                     output: Path, owner_state_output: Path | None = None,
-                    now: str | None = None) -> dict:
+                    now: str | None = None, nonce_store=None) -> dict:
     """Create files only after validating genuine independent input subjects.
 
     ``owner_state_output`` receives the verified owner lifecycle state for the
@@ -490,7 +511,8 @@ def assemble_bundle(*, source: str, r3_id: int, r4_id: int,
         comments=comments, lock_raw=lock_raw, receipt_raw=receipt_raw,
         baseline_sha256=contracts.rollback_binding(lock)[1], source_sha=source, now=now,
         key_policy=read_json(key_policy_path),
-        lifecycle_sequence=owner_state["lifecycle_sequence"])
+        lifecycle_sequence=owner_state["lifecycle_sequence"],
+        store=nonce_store or init_authorization.ReadOnlyNonceStore(_nonce_read))
     init_document, init_signature = init_authorization.extract_from_comments(comments)
     native_alerts = {kind: read_json(alerts_dir / (kind + ".json"))
                      for kind in ("code-scanning", "dependabot", "secret-scanning")}

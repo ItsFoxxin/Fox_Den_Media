@@ -182,6 +182,17 @@ class GitRefNonceStore:
             raise
 
 
+class ReadOnlyNonceStore(GitRefNonceStore):
+    """R4: may only read. Consumption is R5's job; R4 merely refuses an already-consumed nonce."""
+
+    def __init__(self, read: Callable[[str], Any]) -> None:
+        super().__init__(c.REPOSITORY, read, self._refuse)
+
+    @staticmethod
+    def _refuse(path: str, body: dict) -> Any:
+        raise PermissionError("R4 never writes the nonce store")
+
+
 # ------------------------------------------------------------------ orchestration
 @c._safe
 def verify_first_release(*, comments: Any = None, document_raw: bytes | None = None,

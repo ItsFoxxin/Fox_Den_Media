@@ -1765,7 +1765,7 @@ def validate_publication_environment(env: object, policies: object) -> None:
             "Publication environment is not restricted to main only")
 
 
-def validate_tag_ruleset(rulesets: object) -> None:
+def validate_tag_ruleset(rulesets: object, pattern: str = "refs/tags/v*") -> None:
     require(isinstance(rulesets, list), "Release tag rulesets are unavailable")
     hidden = False
     for ruleset in rulesets:
@@ -1776,7 +1776,7 @@ def validate_tag_ruleset(rulesets: object) -> None:
         types = {r.get("type") for r in ruleset.get("rules") or []
                  if isinstance(r, dict)}
         include = ref_name.get("include") or []
-        covers = (("refs/tags/v*" in include or "~ALL" in include)
+        covers = ((pattern in include or "~ALL" in include)
                   and ref_name.get("exclude") == []
                   and {"deletion", "update"} <= types)
         if covers and "bypass_actors" not in ruleset:
@@ -1794,9 +1794,27 @@ def validate_tag_ruleset(rulesets: object) -> None:
             "protection-check credential lacks write access to the ruleset, so "
             "an empty bypass list cannot be proven (omitted is not empty)")
     raise ReleaseBlocked("No active release tag ruleset restricts update and "
-                         "deletion of refs/tags/v* without exclusion or bypass "
+                         "deletion of " + pattern + " without exclusion or bypass "
                          "(bypass actors are visible only to tokens with write "
                          "access to the ruleset)")
+
+
+NONCE_PATTERN = init_authorization.NONCE_REF_PREFIX + "*"
+
+
+def validate_nonce_ruleset(rulesets: object) -> None:
+    """Consumed initialization nonces must not be deletable/updatable (that would re-enable replay),
+    and creation by the job token must stay allowed (the post-publication consume is a creation)."""
+    validate_tag_ruleset(rulesets, NONCE_PATTERN)
+    for ruleset in rulesets:  # type: ignore[union-attr]
+        if not isinstance(ruleset, dict) or ruleset.get("enforcement") != "active" \
+                or ruleset.get("target") != "tag":
+            continue
+        include = ((ruleset.get("conditions") or {}).get("ref_name") or {}).get("include") or []
+        types = {r.get("type") for r in ruleset.get("rules") or [] if isinstance(r, dict)}
+        if (NONCE_PATTERN in include or "~ALL" in include) and "creation" in types:
+            raise ReleaseBlocked("A tag ruleset restricts creation of " + NONCE_PATTERN +
+                                 ": the initialization nonce could not be consumed")
 
 
 def validate_immutable_releases(doc: object) -> None:
@@ -1853,6 +1871,7 @@ def verify_environment() -> None:
             path = base + "rulesets/" + str(item["id"])
         detailed.append(api(path, token=token))
     validate_tag_ruleset(detailed)
+    validate_nonce_ruleset(detailed)
     validate_immutable_releases(api(base + "immutable-releases", token=token))
 
 
@@ -2089,6 +2108,21 @@ def verify_initialization_at_publish(root: Path, source_sha: str, lifecycle: dic
         raise ReleaseBlocked("First-release initialization refused: " + exc.code) from None
 
 
+def consume_initialization_nonce(store, authorization: dict, source_sha: str) -> None:
+    # Post-publication bookkeeping, not a release mutation: it is not part of the owner-approved F-03
+    # intent, but it re-verifies the full protection environment first and fails with an explicit message.
+    try:
+        verify_environment()
+        store.consume(authorization["nonce"], source_sha=source_sha)
+    except init_authorization.NonceReplay:
+        raise ReleaseBlocked("Initialization nonce was consumed concurrently") from None
+    except Exception as exc:  # noqa: BLE001 - never a raw error after a successful publication
+        raise ReleaseBlocked(
+            "Release published but the initialization nonce was NOT consumed (" + type(exc).__name__ +
+            "): do not re-run publication; the owner must reconcile the nonce ref "
+            + init_authorization.NONCE_REF_PREFIX + "<nonce> manually") from None
+
+
 def publish_command(args, summary: dict, store: init_authorization.NonceStore | None = None) -> None:
     run_id, attempt = run_identity()
     require(args.approval_issue > 0, "Approval issue required for publication")
@@ -2118,10 +2152,7 @@ def publish_command(args, summary: dict, store: init_authorization.NonceStore | 
                              assets_dir=args.assets_dir)
     # Single use: consumed only after the publication it authorized succeeded, so a failed attempt
     # can be retried inside the same 24 h window; the immutable 1.0.0 tag bounds any later replay.
-    try:
-        store.consume(authorization["nonce"], source_sha=args.source_sha)
-    except init_authorization.NonceReplay:
-        raise ReleaseBlocked("Initialization nonce was consumed concurrently") from None
+    consume_initialization_nonce(store, authorization, args.source_sha)
     print("R5 publication reconciled; writes: " + (", ".join(writes) or "none"))
 
 
