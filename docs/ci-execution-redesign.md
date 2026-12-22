@@ -199,8 +199,8 @@ on:
 ```
 
 Monorepo also has `merge_group: {types: [checks_requested]}`; CodeQL
-does not. Dependency Review is a **separate PR-only advisory workflow**
-with `pull_request.branches: [dev, main]` and `warn-only: true`.
+does not. Dependency Review is a **separate PR-only workflow**
+with `pull_request.branches: [dev, main]`; it was `warn-only: true` when this design was written and is `warn-only: false` since Issue #70 (still not a required check).
 GitHub `pull_request.branches` means **target/base** branch, not
 the source branch.
 
