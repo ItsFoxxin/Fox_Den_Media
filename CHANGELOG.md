@@ -1,5 +1,54 @@
 # Changelog
 
+## 0.13.0 - 2026-12-16
+
+### Changed
+
+- Refs #152 (parent #76): Adopt Debian 13 Trixie as the base of the Portal, Music and Media images: `python:3.12.16-slim-trixie@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016` (one reviewed digest, replacing the unpinned `python:3.12.15-slim-bookworm`). The signed-APT fail-closed `--only-upgrade` guards are re-expressed for Trixie package names and versions (OpenSSL 3.5.10-1~deb13u1, libzstd1 1.5.7+dfsg-1+deb13u1, zlib1g, PAM, glibc 2.41-12+deb13u6 for CVE-2026-136270, shadow `login.defs`/`passwd` 1:4.17.5-0+deb13u1 for CVE-2026-150246, util-linux 2.41.5, apt 3.0.4); a stale mirror fails the build. Non-root UID/GID 10001, filesystem permissions and entrypoints are unchanged. FFmpeg moves from 5.1.9 to 7.1.6, SQLite from 3.40.1 to 3.46.1 and OpenSSL from 3.0.22 to 3.5.10.
+- `scripts/check_release_base_images.py` (R3 preflight) now requires the exact `python:3.12.16-slim-trixie@sha256:<digest>` form in all three Dockerfiles and rejects Bookworm, other Python versions or Debian variants, mutable tags, malformed or differing digests, platform overrides and extra stages; regression tests and the three docs that named Bookworm are updated.
+
+### Security impact
+
+- Same-database comparison (Trivy 0.76.2, DB 2026-12-16 19:08:46Z) on the experimental evidence PR #146: Portal critical/high 2/77 to 0/49; Music and Media 19/538 to 3/77, measured on these final Dockerfiles (run 49927239075 of PR #146). Three critical identities remain without a fixed version (CVE-2026-115490 and CVE-2026-116375 under `libmbedcrypto16`, CVE-2026-6653 libxml2) and require formal disposition; Bookworm dispositions and digests do not transfer. This change grants no exception and publishes nothing.
+
+### Validation and rollback
+
+- CI image builds, in-image application suites, the monorepo gate and the release-verifier tests on the PR; see PR for exact-head results. Real NAS media, external TLS peers and Jellyfin/qBittorrent compatibility remain owner-assisted acceptance items.
+- Roll back by reverting this change (restores the previous Dockerfiles, verifier and docs). PR #151 (0.12.1, Bookworm shadow guard) should not merge first; its Bookworm guard is superseded by the Trixie `login.defs`/`passwd` guard only after this change has been reviewed and integrated.
+
+## 0.12.0 - 2026-12-11
+
+### Added
+
+- Refs #113 (WP-B04-3): Effective service UID/GID access verification of a restored tree. New `scripts/recovery_access_probe.py` derives its contract from `host_permissions.py` and, per declared service identity, forks a child that drops privilege irreversibly and performs read-only `open`/`access` checks on the restored leaf inodes (no writes, repairs or command execution). `restic_recovery.py restore --privileged-restore --env FILE --verify-service-access` records the result as `effective_access` evidence: `mismatch` and `over-permissive` fail the restore with the evidence and destination preserved; undeclared identities, unrestored datasets, collisions and missing privilege are reported `unverified`, `not-applicable` or `not-exercised` and never count as verified. The flag is off by default, requires root and `--env`, and the new modules are part of the root-protected code set. In-tree ancestor traversal is recorded as information only and supplementary groups are modelled as empty. The result never grants operational or NAS acceptance.
+
+### Validation and rollback
+
+- Synthetic tests (`tests/platform/test_recovery_access_probe.py`, `tests/platform/test_recovery_access_integration.py`) run as root in the migration job against disposable data and genuine Restic; they are not NAS acceptance, and UGOS/Samba layers, a real `group_add` deployment and Restic versions beyond the CI runner's are unexercised.
+- Roll back through a separately reviewed source revision; without the flag a restore is unchanged and no runtime image, NAS state or production service changes.
+
+## 0.11.3 - 2026-12-10
+
+### Fixed
+
+- Fixes #136: `restore-rehearsal` and `rollback-rehearsal` checked only that the destination was empty. They now refuse symlinked path components and destinations that equal, contain or sit inside production role paths, the backup directory or the report path. `--execute` requires `--production-env` (the production env file, read-only use) and refuses a production env that declares no role paths; a dry run only warns. Reports gain an `isolation` block that never claims `isolation_verified` or operational acceptance. The NAS acceptance documents now show `--production-env` on the restore and rollback commands.
+
+### Validation and rollback
+
+- Synthetic tests in `tests/platform/test_rehearsal_isolation_restore.py` cover the overlap, symlink, missing-declaration and CLI cases. They are not operational NAS acceptance.
+- Roll back through a separately reviewed source revision; no runtime image, NAS state or production service changes.
+
+## 0.11.2 - 2026-12-10
+
+### Fixed
+
+- Fixes #135: `prepare-rehearsal` built the rehearsal environment by copying the production environment, kept a restored production WireGuard key under the rehearsal root, and always used one Compose project name. It now builds the environment from an allow-list, replaces external-network credentials with synthetic values (with a leak check that must be able to run), uses a unique validated project name, and checks destination, archive directory, environment output and report paths against production before writing. New flags: `--project-name`, `--operation-id`. Behaviour changes: secrets-directory entries whose names are not on the classified list are refused (including in older archives), `--execute` is refused when the production secrets directory is unavailable so the leak check cannot run, an existing output environment file is no longer overwritten, and any symlink in the destination path is refused.
+
+### Validation and rollback
+
+- Synthetic integration tests replay the reproduction cases (13 of the original 14 fail against the previous implementation); no Docker, NAS or real credentials were used. `isolation_verified` stays false until the effective Compose model verifier exists; operational acceptance is not granted.
+- Roll back through a separately reviewed source revision; no runtime image, NAS state or production service changes.
+
 ## 0.11.1 - 2026-12-09
 
 ### Fixed
