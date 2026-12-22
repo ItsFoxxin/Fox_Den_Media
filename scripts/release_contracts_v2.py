@@ -59,7 +59,7 @@ SHA1 = re.compile(r"[0-9a-f]{40}\Z")
 CONFIG_ID = re.compile(r"sha256:[0-9a-f]{64}\Z")
 VERSION = re.compile(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\Z")
 REF = re.compile(r"([a-z0-9./_-]+)@sha256:([0-9a-f]{64})\Z")
-TIMESTAMP = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z\Z")
+TIMESTAMP = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-5][0-9]Z\Z")  # seconds 00-59: no leap seconds
 TOKEN = re.compile(r"[a-z0-9][a-z0-9._-]{0,62}\Z")
 ACTOR = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}\Z")
 REPOSITORY_OWNER = "ItsFoxxin"  # == REPOSITORY.split("/")[0]; owner identity is pinned, never free-form
@@ -156,6 +156,41 @@ def parse_document(raw: bytes, *, max_bytes: int) -> dict[str, Any]:
     return data
 
 
+MAX_RENDERED_BYTES = 1 << 20
+MAX_RENDERED_DEPTH = 32
+
+
+def _depth(value: Any, depth: int = 1) -> None:
+    ensure(depth <= MAX_RENDERED_DEPTH, "FR01_LIMIT_EXCEEDED", "nesting too deep")
+    if isinstance(value, dict):
+        for item in value.values():
+            _depth(item, depth + 1)
+    elif isinstance(value, list):
+        for item in value:
+            _depth(item, depth + 1)
+
+
+def parse_rendered(raw: bytes) -> dict[str, Any]:
+    """Bounded strict parser for the private build-free rendered Compose JSON: size cap, strict UTF-8,
+    duplicate keys and NaN/Infinity rejected, deep nesting rejected with a stable code (never a
+    traceback). Floats are allowed (Compose may render `cpus: 0.5`); item/string limits do not apply."""
+    ensure(type(raw) is bytes and len(raw) <= MAX_RENDERED_BYTES, "FR01_INPUT_TOO_LARGE",
+           "rendered Compose exceeds size limit")
+    try:
+        text = raw.decode("utf-8", errors="strict")
+    except UnicodeDecodeError:
+        raise ContractError("FR01_INPUT_ENCODING", "not valid UTF-8") from None
+    try:
+        data = json.loads(text, object_pairs_hook=_pairs, parse_constant=_constant)
+    except ContractError:
+        raise
+    except (ValueError, RecursionError):
+        raise ContractError("FR01_INPUT_SYNTAX", "not valid JSON") from None
+    ensure(type(data) is dict, "FR01_SCHEMA_SHAPE", "root must be an object")
+    _depth(data)
+    return data
+
+
 def canonical_bytes(data: Any) -> bytes:
     """foxden-canonical-json-v1: sorted keys, no whitespace, UTF-8 without escaping
     non-ASCII, integers only. Used ONLY for operational-baseline commitments.
@@ -192,7 +227,9 @@ def _vkey(version: str) -> tuple[int, ...]:
 def _time(value: Any, label: str) -> str:
     _re(value, TIMESTAMP, label)
     try:  # regex-valid is not calendar-valid (2026-02-30, month 13, hour 99)
-        time.strptime(value, "%Y-%m-%dT%H:%M:%SZ")
+        parsed = time.strptime(value, "%Y-%m-%dT%H:%M:%SZ")
+        if parsed.tm_sec > 59:  # defense in depth beside the regex
+            raise ValueError("leap second")
     except (ValueError, OverflowError):
         raise ContractError("FR01_FIELD_INVALID", f"invalid {label}") from None
     return value
@@ -465,8 +502,9 @@ def validate_initialization(data: Any, *, now: str, baseline_sha256: str, source
     window = _epoch(root["expires_at"]) - _epoch(root["issued_at"])
     ensure(0 < window <= MAX_APPROVAL_WINDOW_SECONDS, "FR01_APPROVAL_INVALID",
            "approval window must be positive and within the freshness bound")
-    ensure(len({root["baseline_manifest_sha256"], root["lock_sha256"], root["receipt_sha256"]}) == 3,
-           "FR01_DIGEST_CONFUSION", "baseline, lock and receipt digests must be distinct")
+    ensure(len({root["baseline_manifest_sha256"], root["lock_sha256"], root["receipt_sha256"],
+                root["single_use_nonce"]}) == 4,
+           "FR01_DIGEST_CONFUSION", "baseline, lock, receipt digests and nonce must be distinct")
     ensure(type(now) is str, "FR01_APPROVAL_INVALID", "current time is required")
     _time(now, "current time")
     ensure(root["issued_at"] <= now < root["expires_at"], "FR01_APPROVAL_INVALID",
@@ -549,7 +587,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.command == "lock":
             lock_raw = _read(args.lock, MAX_LOCK_BYTES)
-            rendered = json.loads(_read(args.rendered, 4 * MAX_BASELINE_BYTES).decode("utf-8"))
+            rendered = parse_rendered(_read(args.rendered, MAX_RENDERED_BYTES))
             data = verify_lock_bytes(lock_raw, compose=_read(args.compose, 1 << 20),
                                      rendered=rendered, expected_source=args.source_sha)
             print(f"R2 lock structurally valid: schema {data['schema_version']} {data['version']} {data['source_sha']}")
@@ -569,7 +607,7 @@ def main(argv: list[str] | None = None) -> int:
                                     source_sha=args.source_sha, lock_raw=_read(args.lock, MAX_LOCK_BYTES),
                                     receipt_raw=_read(args.receipt, MAX_RECEIPT_BYTES))
             print("initialization authorization valid")
-    except (ReleaseLockError, ValueError, UnicodeDecodeError) as exc:  # sanitized codes only
+    except (ReleaseLockError, ValueError, UnicodeDecodeError, RecursionError) as exc:  # sanitized codes only
         code = exc.code if isinstance(exc, ContractError) else "FR01_INPUT_SYNTAX"
         parser.exit(1, f"FR-01 rejected: {code}\n")
     return 0

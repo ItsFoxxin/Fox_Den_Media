@@ -618,3 +618,69 @@ def test_authorization_must_follow_the_accepted_receipt(issued):
     init["expires_at"] = "2026-12-22T08:00:00Z"
     fails("FR01_APPROVAL_INVALID", c.validate_initialization, init, now="2026-12-21T10:00:00Z",
           baseline_sha256=baseline_digest(), source_sha=SRC, lock_raw=lock_raw, receipt_raw=receipt_raw)
+
+
+# -------------------------------------------------- review M1 (leap seconds), M2 (rendered parser)
+LEAP = ["2026-12-31T23:59:60Z", "2026-12-31T23:59:61Z"]
+
+
+@pytest.mark.parametrize("stamp", LEAP)
+def test_m1_leap_seconds_rejected_in_every_timestamp_field(stamp):
+    b = make_baseline(); b["independent_review"]["reviewed_at"] = stamp
+    fails("FR01_FIELD_INVALID", c.validate_baseline, b)
+    b = make_baseline(); b["owner_acceptance"]["accepted_at"] = stamp
+    fails("FR01_FIELD_INVALID", c.validate_baseline, b)
+    lock, lock_raw, receipt, receipt_raw, init = init_ctx()
+    r = {**receipt, "issued_at": stamp}
+    fails("FR01_FIELD_INVALID", c.validate_receipt, r)
+    args = dict(baseline_sha256=baseline_digest(), source_sha=SRC, lock_raw=lock_raw, receipt_raw=receipt_raw)
+    fails("FR01_FIELD_INVALID", c.validate_initialization, {**init, "issued_at": stamp}, now=NOW, **args)
+    fails("FR01_FIELD_INVALID", c.validate_initialization, {**init, "expires_at": stamp}, now=NOW, **args)
+    fails("FR01_FIELD_INVALID", c.validate_initialization, init, now=stamp, **args)
+
+
+def test_m1_schemas_exclude_leap_seconds():
+    pattern = json.loads(json.dumps(schema("rollback-receipt-v2.schema.json")))["properties"]["issued_at"]["pattern"]
+    import re
+    assert re.fullmatch(pattern, "2026-12-21T09:00:59Z") and not re.fullmatch(pattern, "2026-12-21T09:00:60Z")
+    for name in ("operational-baseline-v1.schema.json", "first-release-initialization-v1.schema.json"):
+        assert "[0-5][0-9]Z" in (ROOT / "docs" / name).read_text()
+        assert "[0-9]{2}:[0-9]{2}:[0-9]{2}Z$" not in (ROOT / "docs" / name).read_text()
+
+
+@pytest.mark.parametrize("raw,code", [
+    (b'{"a":' + b'[' * 100000 + b']' * 100000 + b'}', "FR01_INPUT_SYNTAX"),
+    (b'{"a":' + b'[' * 40 + b']' * 40 + b'}', "FR01_LIMIT_EXCEEDED"),
+    (b'{"a":1,"a":2}', "FR01_DUPLICATE_KEY"),
+    (b'{"a":NaN}', "FR01_NON_FINITE_NUMBER"),
+    (b'{"a":"\xff"}', "FR01_INPUT_ENCODING"),
+    (b'[1]', "FR01_SCHEMA_SHAPE"),
+    (b'x' * (c.MAX_RENDERED_BYTES + 1), "FR01_INPUT_TOO_LARGE"),
+])
+def test_m2_rendered_parser_is_bounded_and_coded(raw, code):
+    fails(code, c.parse_rendered, raw)
+    assert c.parse_rendered(b'{"services":{"a":{"cpus":0.5}}}')["services"]["a"]["cpus"] == 0.5
+
+
+def test_m2_cli_lock_rendered_deep_nesting_has_stable_code_and_no_traceback(tmp_path, capsys):
+    from tests.platform.test_fr01_consumer_interfaces import _write
+    p = _write(tmp_path)
+    p["rendered"].write_bytes(b'{"services":' + b'[' * 50000 + b']' * 50000 + b'}')
+    with pytest.raises(SystemExit) as info:
+        c.main(["lock", str(p["lock"]), "--compose", str(p["compose"]), "--rendered", str(p["rendered"]),
+                "--source-sha", SRC])
+    assert info.value.code == 1
+    err = capsys.readouterr().err
+    assert "FR01_INPUT_SYNTAX" in err and "Traceback" not in err and "[[[" not in err
+    p["rendered"].write_bytes(b'{"services":{},"services":{}}')
+    with pytest.raises(SystemExit):
+        c.main(["lock", str(p["lock"]), "--compose", str(p["compose"]), "--rendered", str(p["rendered"]),
+                "--source-sha", SRC])
+    assert "FR01_DUPLICATE_KEY" in capsys.readouterr().err
+
+
+def test_n1_nonce_must_differ_from_bound_digests():
+    _, lock_raw, _, receipt_raw, init = init_ctx()
+    init["single_use_nonce"] = init["lock_sha256"]
+    fails("FR01_DIGEST_CONFUSION", c.validate_initialization, init, now=NOW, baseline_sha256=baseline_digest(),
+          source_sha=SRC, lock_raw=lock_raw, receipt_raw=receipt_raw)

@@ -138,7 +138,7 @@ Dispositions: `accepted` (only value R4 evidence may consume), `rejected`, `susp
 Untrusted documents go through `parse_document`: byte caps (lock 64 KiB, baseline 256 KiB,
 receipt 32 KiB, approval 16 KiB), strict UTF-8, no BOM, duplicate keys rejected at every depth,
 no NaN/Infinity/floats, depth <= 8, <= 512 items per array/object, strings <= 1024, integers < 2^53,
-object root. Errors are sanitized and never echo document content; malformed values (wrong types, impossible calendar dates) surface as
+object root; timestamps are calendar-valid with seconds 00-59 (no leap seconds, so lexical comparison equals time order). The CLI parses the rendered Compose JSON with `parse_rendered` (size cap, duplicate keys, NaN, depth <= 32, deep nesting reported as `FR01_INPUT_SYNTAX`). Errors are sanitized and never echo document content; malformed values (wrong types, impossible calendar dates) surface as
 `ContractError`, never as bare `TypeError`/`ValueError`.
 
 ## Authenticated predecessor requirements (subsequent releases)
