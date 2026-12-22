@@ -26,6 +26,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+from scripts import init_authorization, release_contracts_v2 as contracts
 from scripts.lifecycle_ledger import fetch_ledger as fetch_lifecycle_ledger
 from scripts.verify_publisher_checks import (
     REQUIRED as REQUIRED_CHECK_APPS,
@@ -418,13 +419,14 @@ def validate_bundle(root: Path, source_sha: str, r4_id: int) -> dict:
     require(root.is_dir(), "R4 release-ready evidence bundle is missing")
     verification = read_json(safe_file(root, "verification.json"))
     lock_path = safe_file(root, "release-lock.json")
+    lock_raw = lock_path.read_bytes()
     lock = read_json(lock_path)
     require(set(lock) == {
         "schema_version", "version", "source_sha", "compose_sha256",
         "platform", "profiles", "images", "services", "rollback", "publisher",
     }, "R4 release lock is not the authoritative R2 schema")
-    require(verification.get("schema_version") == 1 and lock["schema_version"] == 1,
-            "Unrecognized verification or R2 release-lock schema")
+    require(verification.get("schema_version") == 1 and lock["schema_version"] == 2,
+            "Unrecognized verification or release-lock schema (1.0.0 requires lock schema 2)")
     require(verification.get("version") == VERSION and lock["version"] == VERSION,
             "Release evidence version mismatch")
     require(verification.get("source_sha") == source_sha and lock["source_sha"] == source_sha,
@@ -467,15 +469,24 @@ def validate_bundle(root: Path, source_sha: str, r4_id: int) -> dict:
             "Invalid Compose source checksum")
     require(lock.get("platform") == "linux/amd64", "Unsupported release platform")
     require(isinstance(lock.get("profiles"), list), "Missing R2 profiles")
-    rollback = lock.get("rollback")
-    require(isinstance(rollback, dict)
-            and set(rollback) == {"version", "lock_sha256"}
-            and isinstance(rollback["version"], str)
-            and bool(re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", rollback["version"]))
-            and isinstance(rollback["lock_sha256"], str)
-            and re.fullmatch(r"[0-9a-f]{64}", rollback["lock_sha256"]) is not None
-            and verification.get("rollback_verified") is True,
-            "Verified compatible rollback artifact identity absent")
+    try:
+        contracts.verify_lock_bytes(lock_raw)
+        binding = contracts.rollback_binding(lock)
+    except contracts.ContractError as exc:
+        raise ReleaseBlocked("Release lock rejected: " + exc.code) from None
+    require(binding[0] == contracts.TARGET_INITIAL and verification.get("rollback_verified") is True,
+            "Verified compatible rollback target absent")
+    initialization = verification.get("first_release_initialization")
+    require(isinstance(initialization, dict) and
+            initialization.get("baseline_manifest_sha256") == binding[1] and
+            initialization.get("authorization_sha256") ==
+            hash_file(safe_file(root, "integration/first-release-initialization.json")) and
+            initialization.get("signature_sha256") ==
+            hash_file(safe_file(root, "integration/first-release-initialization-signature.json")) and
+            initialization.get("lock_sha256") == hashlib.sha256(lock_raw).hexdigest() and
+            initialization.get("receipt_sha256") ==
+            hash_file(safe_file(root, "integration/rollback-report.json")),
+            "First-release initialization authorization missing or not bound to this bundle")
     # The reviewed R4/Trivy v1 security contract categorically rejects exceptions.
     require(verification.get("exceptions") == [],
             "R4 signed security contract v1 rejects all exceptions")
@@ -2053,13 +2064,40 @@ def intent_summary(args, summary: dict, lifecycle: dict) -> str:
         str(attempt) + "`", ""))
 
 
-def publish_command(args, summary: dict) -> None:
+def initialization_nonce_store() -> init_authorization.NonceStore:
+    return init_authorization.GitRefNonceStore(
+        REPOSITORY, lambda path: api(path, missing_ok=True),
+        lambda path, body: api_write("POST", API_ROOT + path, body=body))
+
+
+def verify_initialization_at_publish(root: Path, source_sha: str, lifecycle: dict,
+                                     store: init_authorization.NonceStore,
+                                     now: str | None = None) -> dict:
+    """Final publication-time check: signature, 24 h freshness, bindings, unconsumed nonce."""
+    now = now or dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    lock_raw = safe_file(root, "release-lock.json").read_bytes()
+    try:
+        lock = contracts.verify_lock_bytes(lock_raw)
+        return init_authorization.verify_first_release(
+            document_raw=safe_file(root, "integration/first-release-initialization.json").read_bytes(),
+            signature_raw=safe_file(root, "integration/first-release-initialization-signature.json").read_bytes(),
+            lock_raw=lock_raw, receipt_raw=safe_file(root, "integration/rollback-report.json").read_bytes(),
+            baseline_sha256=contracts.rollback_binding(lock)[1], source_sha=source_sha, now=now,
+            key_policy=json.loads(source_key_policy(source_sha)),
+            lifecycle_sequence=lifecycle["lifecycle_sequence"], store=store)
+    except contracts.ContractError as exc:
+        raise ReleaseBlocked("First-release initialization refused: " + exc.code) from None
+
+
+def publish_command(args, summary: dict, store: init_authorization.NonceStore | None = None) -> None:
     run_id, attempt = run_identity()
     require(args.approval_issue > 0, "Approval issue required for publication")
     verify_environment()
     material: dict = {}
     lifecycle = revalidate_current_dispositions(
         args.evidence_dir, summary, args.source_sha, latest=True, capture=material)
+    store = store or initialization_nonce_store()
+    authorization = verify_initialization_at_publish(args.evidence_dir, args.source_sha, lifecycle, store)
     live_check(args.source_sha, args.r4_run_id)
     content, content_digest = content_identity(
         summary, args.evidence_dir, args.source_sha, args.r4_run_id)
@@ -2078,6 +2116,12 @@ def publish_command(args, summary: dict) -> None:
     writes = run_publication(expected=expected, remote=GitHubRemote(), ctx=ctx,
                              verify_env=verify_environment,
                              assets_dir=args.assets_dir)
+    # Single use: consumed only after the publication it authorized succeeded, so a failed attempt
+    # can be retried inside the same 24 h window; the immutable 1.0.0 tag bounds any later replay.
+    try:
+        store.consume(authorization["nonce"], source_sha=args.source_sha)
+    except init_authorization.NonceReplay:
+        raise ReleaseBlocked("Initialization nonce was consumed concurrently") from None
     print("R5 publication reconciled; writes: " + (", ".join(writes) or "none"))
 
 

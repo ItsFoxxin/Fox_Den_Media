@@ -16,7 +16,8 @@ from pathlib import Path
 import re
 import shutil
 
-from scripts.release_lock import FIRST_PARTY, validate_lock
+from scripts import init_authorization, release_contracts_v2 as contracts
+from scripts.release_lock import FIRST_PARTY
 from scripts.verify_image_security import (
     COMPONENTS, validate_contract, validate_scanner_policy,
 )
@@ -106,25 +107,25 @@ def owner_decision(issue: dict, comments: list, issue_number: int,
             "comment_id": ident, "approved_at": timestamp}
 
 
-def validate_rollback(report: dict, lock: dict, source: str, acceptance_run: int) -> None:
-    require(type(report) is dict and set(report) == {
-        "schema_version", "source_sha", "release_version", "previous_version",
-        "previous_lock_sha256", "backup_manifest_sha256", "restore_report_sha256",
-        "acceptance_run_id", "decision", "evidence_url",
-    }, "Rollback report requires actual reviewed backup and restore evidence")
-    require(report["schema_version"] == 1 and report["source_sha"] == source and
-            report["release_version"] == "1.0.0" and
-            report["previous_version"] == lock["rollback"]["version"] and
-            report["previous_lock_sha256"] == lock["rollback"]["lock_sha256"] and
-            report["acceptance_run_id"] == acceptance_run and
-            report["decision"] == "pass",
-            "Rollback receipt is not approved for this source/previous lock")
-    for field in ("backup_manifest_sha256", "restore_report_sha256", "previous_lock_sha256"):
-        require(type(report[field]) is str and bool(HASH.fullmatch(report[field])),
-                "Rollback evidence missing actual archive/restore digest: " + field)
-    require(type(report["evidence_url"]) is str and report["evidence_url"].startswith(
-        f"https://github.com/{REPO}/actions/runs/{acceptance_run}"),
-        "Rollback has no linked independently verified acceptance run")
+def validate_rollback(receipt_raw: bytes, lock_raw: bytes, lock: dict, source: str,
+                      acceptance_run: int) -> dict:
+    """`rollback-report.json` is the independently attested schema-v2 receipt, bound to the exact
+    lock bytes and to the typed rollback target. The caller MUST already have run
+    `verify_lock_bytes(lock_raw, ...)` (rollback_binding does not revalidate the lock)."""
+    try:
+        receipt = contracts.parse_document(receipt_raw, max_bytes=contracts.MAX_RECEIPT_BYTES)
+        binding = contracts.rollback_binding(lock)
+        require(binding[0] == contracts.TARGET_INITIAL,
+                "Only the initial operational baseline target is supported for 1.0.0")
+        contracts.validate_receipt(receipt, lock_raw=lock_raw, lock=lock, baseline_sha256=binding[1])
+    except contracts.ContractError as exc:
+        raise ReleaseEvidenceError("Rollback receipt rejected: " + exc.code) from None
+    auth = receipt["authenticated_by"]
+    require(receipt["source_sha"] == source and receipt["version"] == "1.0.0" and
+            receipt["disposition"] == "accepted" and
+            auth["workflow"] == ACCEPTANCE_WORKFLOW and auth["run_id"] == acceptance_run,
+            "Rollback receipt is not accepted by this independent acceptance run for this source")
+    return receipt
 
 
 def verify_native_alerts(alerts: dict) -> dict:
@@ -424,7 +425,8 @@ def assemble_bundle(*, source: str, r3_id: int, r4_id: int,
                     integration_path: Path, acceptance_dir: Path,
                     issue_path: Path, comments_path: Path, alerts_dir: Path,
                     compose_path: Path, policy_path: Path,
-                    output: Path, owner_state_output: Path | None = None) -> dict:
+                    output: Path, owner_state_output: Path | None = None,
+                    now: str | None = None) -> dict:
     """Create files only after validating genuine independent input subjects.
 
     ``owner_state_output`` receives the verified owner lifecycle state for the
@@ -447,8 +449,12 @@ def assemble_bundle(*, source: str, r3_id: int, r4_id: int,
     ledger = read_json(policy_path)
     candidates = {name: read_json(candidates_dir / (name + ".json"))
                   for name in COMPONENTS}
-    validate_lock(lock, compose=compose_path.read_bytes(), rendered=rendered,
-                  expected_source=source)
+    lock_raw = (security_dir / "release-lock.json").read_bytes()
+    try:
+        contracts.verify_lock_bytes(lock_raw, compose=compose_path.read_bytes(),
+                                    rendered=rendered, expected_source=source)
+    except contracts.ContractError as exc:
+        raise ReleaseEvidenceError("Release lock rejected: " + exc.code) from None
     require(lock["version"] == "1.0.0" and lock["publisher"]["run_id"] == r3_id,
             "R2 release version / R3 identity mismatch")
     validate_contract(security, candidates, source, r3_id,
@@ -468,8 +474,8 @@ def assemble_bundle(*, source: str, r3_id: int, r4_id: int,
     acceptance_run = read_json(acceptance_dir / "run.json")
     require_successful_acceptance(acceptance_run, source, acceptance_id)
     rollback_path = acceptance_dir / "rollback-report.json"
-    rollback = read_json(rollback_path)
-    validate_rollback(rollback, lock, source, acceptance_id)
+    receipt_raw = rollback_path.read_bytes()
+    validate_rollback(receipt_raw, lock_raw, lock, source, acceptance_id)
     issue = read_json(issue_path)
     comments = read_json(comments_path)
     promotion = owner_decision(issue, comments, approval_issue,
@@ -478,7 +484,14 @@ def assemble_bundle(*, source: str, r3_id: int, r4_id: int,
     rollback_hash = sha_file(rollback_path)
     owner_decision(issue, comments, approval_issue,
                    "FOX_DEN_ROLLBACK_VERIFIED " + source + " " +
-                   lock["rollback"]["lock_sha256"] + " " + rollback_hash)
+                   contracts.rollback_binding(lock)[1] + " " + rollback_hash)
+    now = now or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    initialization = init_authorization.verify_first_release(
+        comments=comments, lock_raw=lock_raw, receipt_raw=receipt_raw,
+        baseline_sha256=contracts.rollback_binding(lock)[1], source_sha=source, now=now,
+        key_policy=read_json(key_policy_path),
+        lifecycle_sequence=owner_state["lifecycle_sequence"])
+    init_document, init_signature = init_authorization.extract_from_comments(comments)
     native_alerts = {kind: read_json(alerts_dir / (kind + ".json"))
                      for kind in ("code-scanning", "dependabot", "secret-scanning")}
     counts = verify_native_alerts(native_alerts)
@@ -527,6 +540,8 @@ def assemble_bundle(*, source: str, r3_id: int, r4_id: int,
         normalized[component] = evidence
     copy_evidence(integration_path, output / "integration/no-rebuild.json")
     copy_evidence(rollback_path, output / "integration/rollback-report.json")
+    (output / "integration/first-release-initialization.json").write_bytes(init_document)
+    (output / "integration/first-release-initialization-signature.json").write_bytes(init_signature)
     disposition_binding = stage_independent_dispositions(
         review_dir=review_dir, output=output, dispositions=dispositions,
         signed_result=signed_review_result,
@@ -551,6 +566,7 @@ def assemble_bundle(*, source: str, r3_id: int, r4_id: int,
         "high_critical_unaccepted": 0, "exceptions": [],
         "no_rebuild_integration": "passed",
         "rollback_verified": True,
+        "first_release_initialization": initialization,
         "source_promotion_approval": {
             key: promotion[key] for key in
             ("decision", "approved_by", "source_sha", "record_url")

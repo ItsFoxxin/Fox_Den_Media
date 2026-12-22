@@ -21,6 +21,12 @@ from unittest.mock import patch
 
 import pytest
 
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+from scripts import init_authorization
+from tests.platform.fr01_fixtures import baseline_digest, make_init, make_receipt, receipt_bytes
+
+INIT_KEY = Ed25519PrivateKey.from_private_bytes(bytes(range(32)))
 ROOT = Path(__file__).resolve().parents[2]
 SPEC = importlib.util.spec_from_file_location(
     "r5", ROOT / "scripts" / "release_publication.py")
@@ -71,7 +77,7 @@ def make_bundle(folder: Path) -> tuple[dict, dict]:
         "vulnerability_report": "reports/nginx.vuln.json",
     }
     lock = {
-        "schema_version": 1, "version": "1.0.0",
+        "schema_version": 2, "version": "1.0.0",
         "source_sha": SHA, "compose_sha256": "f" * 64,
         "platform": "linux/amd64", "profiles": ["music", "media"],
         "images": images,
@@ -83,7 +89,8 @@ def make_bundle(folder: Path) -> tuple[dict, dict]:
             "workflow": "ghcr-candidates.yml",
             "run_id": R3, "source_sha": SHA,
         },
-        "rollback": {"version": "0.9.6", "lock_sha256": "9" * 64},
+        "rollback": {"target_type": "initial-operational-baseline",
+                     "baseline_manifest_sha256": baseline_digest()},
     }
     (folder / "release-lock.json").write_text(
         json.dumps(lock, indent=2) + "\n", encoding="utf-8")
@@ -118,6 +125,13 @@ def make_bundle(folder: Path) -> tuple[dict, dict]:
     }
     integration = folder / "integration"
     integration.mkdir()
+    lock_raw = (folder / "release-lock.json").read_bytes()
+    receipt_raw = receipt_bytes(make_receipt(lock_raw, lock))
+    (integration / "rollback-report.json").write_bytes(receipt_raw)
+    init_raw = json.dumps(make_init(lock_raw, receipt_raw), sort_keys=True).encode()
+    sig_raw = init_authorization.sign(INIT_KEY, init_raw, "owner-key-1")
+    (integration / "first-release-initialization.json").write_bytes(init_raw)
+    (integration / "first-release-initialization-signature.json").write_bytes(sig_raw)
     (integration / "security-dispositions.json").write_text(
         json.dumps(review_doc), encoding="utf-8")
     (integration / "security-disposition-signatures.json").write_text(
@@ -158,6 +172,13 @@ def make_bundle(folder: Path) -> tuple[dict, dict]:
         "schema_version": 1, "version": "1.0.0", "source_sha": SHA,
         "r4_run_id": R4, "r3_run_id": R3,
         "decision": "pass", "rollback_verified": True,
+        "first_release_initialization": {
+            "authorization_sha256": hashlib.sha256(init_raw).hexdigest(),
+            "signature_sha256": hashlib.sha256(sig_raw).hexdigest(),
+            "baseline_manifest_sha256": baseline_digest(),
+            "lock_sha256": hashlib.sha256(lock_raw).hexdigest(),
+            "receipt_sha256": hashlib.sha256(receipt_raw).hexdigest(),
+        },
         "security_policy_result": "pass", "no_rebuild_integration": "passed",
         "security_policy_version": "v1:" + "9" * 64,
         "high_critical_unaccepted": 0,

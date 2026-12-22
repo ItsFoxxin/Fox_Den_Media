@@ -64,7 +64,7 @@ def test_r4_assembler_rejects_signed_scanner_failure_before_staging(
 
     # Isolate the assembler's scanner gate; the complete R2 and v1 contract
     # validation have their own positive/negative test suites.
-    monkeypatch.setattr(r4, "validate_lock", lambda *args, **kwargs: None)
+    monkeypatch.setattr(r4.contracts, "verify_lock_bytes", lambda *args, **kwargs: None)
     monkeypatch.setattr(r4, "validate_contract", lambda *args, **kwargs: None)
 
     def reject_bad_scanner(contract, metadata, ledger):
