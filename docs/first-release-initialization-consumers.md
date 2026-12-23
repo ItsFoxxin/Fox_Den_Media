@@ -31,8 +31,11 @@ disposition verifier consume them. Nothing here publishes, tags, deploys or touc
   immutable `v1.0.0` tag and the F-03 run binding.
 - **Live behaviour UNVERIFIED:** git-ref creation under `refs/tags/foxden-init-nonce/` with the job token and
   whether the tag ruleset allows it. Needs the first operational run or an owner-authorized probe.
-- **Producers.** R2/R3 lock producers must emit schema 2 for 1.0.0; the workflows now validate with
-  `python -m scripts.release_contracts_v2 lock` (same arguments as the v1 verifier). v1 locks are refused for 1.0.0.
+- **Producers.** `scripts/release_lock_producer.py` (Issue #143 follow-up) assembles the schema-2 candidate lock from the three
+  R3 candidate evidence files plus owner-reviewed upstream pins and re-verifies the exact bytes with
+  `verify_lock_bytes` before writing; see `docs/ghcr-release-lock.md`. The receipt producer is
+  `scripts/release_acceptance.py` (schema v2). The workflows validate with `python -m scripts.release_contracts_v2 lock`
+  (same arguments as the v1 verifier); v1 locks are refused for 1.0.0.
 - `authenticated-release` targets are not accepted by R4/R5 yet (post-1.0 work).
 
 ## Owner prerequisites (not performed here; no ruleset or ref was created)
