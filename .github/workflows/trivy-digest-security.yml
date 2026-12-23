@@ -113,7 +113,7 @@ jobs:
           test "$(sha256sum security/rendered-release-compose.json | cut -d' ' -f1)" = "$RENDERED_SHA256"
           # The authoritative R2 validator is delivered by PR #79.
           # Absence is a hard dependency failure, not permission to skip.
-          python scripts/release_lock.py security/release-lock.json \
+          python -m scripts.release_contracts_v2 lock security/release-lock.json \
             --compose deploy/compose.yaml \
             --rendered security/rendered-release-compose.json \
             --source-sha "$SOURCE_SHA"
@@ -345,7 +345,7 @@ jobs:
             test -s "candidates/$name/$name.json"
             cp "candidates/$name/$name.json" "candidates/$name.json"
           done
-          python scripts/release_lock.py security/release-lock.json \
+          python -m scripts.release_contracts_v2 lock security/release-lock.json \
             --compose deploy/compose.yaml \
             --rendered security/rendered-release-compose.json \
             --source-sha "$SOURCE_SHA"

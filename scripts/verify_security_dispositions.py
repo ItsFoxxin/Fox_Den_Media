@@ -578,7 +578,7 @@ def validate_lock_coverage(lock: dict, context: dict) -> None:
     keys(lock, {"schema_version", "version", "source_sha", "compose_sha256",
                 "platform", "profiles", "images", "services", "rollback",
                 "publisher"}, "release lock")
-    require(is_schema_version(lock["schema_version"], 1) and lock["version"] == "1.0.0" and
+    require(is_schema_version(lock["schema_version"], 2) and lock["version"] == "1.0.0" and
             lock["platform"] == "linux/amd64" and
             lock["source_sha"] == context["source_sha"],
             "R2 release lock source/version/platform mismatch")

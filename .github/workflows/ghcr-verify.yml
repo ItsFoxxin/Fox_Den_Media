@@ -330,7 +330,7 @@ jobs:
             --policy source-policy/vulnerability-exceptions.json \
             --candidates candidates --source-sha "$SOURCE_SHA" \
             --publisher-run-id "$PUBLISHER_RUN"
-          python scripts/release_lock.py security/release-lock.json \
+          python -m scripts.release_contracts_v2 lock security/release-lock.json \
             --compose deploy/compose.yaml \
             --rendered security/rendered-release-compose.json \
             --source-sha "$SOURCE_SHA"
@@ -415,6 +415,7 @@ jobs:
           TRUST_SNAPSHOT: ${{ vars.SECURITY_DISPOSITION_TRUST_B64 }}
           LIFECYCLE_SNAPSHOT: ${{ vars.SECURITY_DISPOSITION_LIFECYCLE_B64 }}
           SIGNATURE_SNAPSHOT: ${{ vars.SECURITY_DISPOSITION_LIFECYCLE_SIG_B64 }}
+          GH_TOKEN: ${{ github.token }}  # read-only initialization nonce lookup
           STATE_READ_TOKEN: ${{ secrets.SECURITY_DISPOSITION_STATE_READ_TOKEN }}
         run: |
           set -euo pipefail

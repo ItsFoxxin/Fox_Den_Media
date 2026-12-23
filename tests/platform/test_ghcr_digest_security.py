@@ -385,8 +385,8 @@ def v2_fixture(tmp_path, severity=None):
     synthetic_reports(reports, plan, severity=severity)
     lock, _rendered, _candidates, _signers = fixture()
     # Match the complete R2 lock expected by the independently merged verifier.
-    lock.update({"schema_version": 1, "compose_sha256": "f" * 64,
-                 "rollback": {"version": "0.9.6", "lock_sha256": "e" * 64}})
+    lock.update({"schema_version": 2, "compose_sha256": "f" * 64,
+                 "rollback": {"target_type": "initial-operational-baseline", "baseline_manifest_sha256": "e" * 64}})
     lock_path = tmp_path / "release-lock.json"
     lock_path.write_text(json.dumps(lock))
     scanner_path = tmp_path / "scanner.json"

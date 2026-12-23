@@ -97,7 +97,7 @@ jobs:
         run: |
           set -euo pipefail
           python -m scripts.release_publication bundle --source-sha "$SOURCE_SHA" --r4-run-id "$R4_RUN_ID"
-          python scripts/release_lock.py release-evidence/release-lock.json \
+          python -m scripts.release_contracts_v2 lock release-evidence/release-lock.json \
             --compose deploy/compose.yaml \
             --rendered release-evidence/rendered-release-compose.json \
             --source-sha "$SOURCE_SHA"
@@ -217,7 +217,7 @@ jobs:
           set -euo pipefail
           python scripts/check_release.py
           python -m scripts.release_publication bundle --source-sha "$SOURCE_SHA" --r4-run-id "$R4_RUN_ID"
-          python scripts/release_lock.py release-evidence/release-lock.json \
+          python -m scripts.release_contracts_v2 lock release-evidence/release-lock.json \
             --compose deploy/compose.yaml \
             --rendered release-evidence/rendered-release-compose.json \
             --source-sha "$SOURCE_SHA"
