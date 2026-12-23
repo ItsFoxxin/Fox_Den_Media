@@ -129,7 +129,7 @@ def _nonce_read(path: str):
 
 
 def validate_rollback(receipt_raw: bytes, lock_raw: bytes, lock: dict, source: str,
-                      acceptance_run: int) -> dict:
+                      acceptance_run: int, acceptance_attempt: int) -> dict:
     """`rollback-report.json` is the independently attested schema-v2 receipt, bound to the exact
     lock bytes and to the typed rollback target. The caller MUST already have run
     `verify_lock_bytes(lock_raw, ...)` (rollback_binding does not revalidate the lock)."""
@@ -144,7 +144,8 @@ def validate_rollback(receipt_raw: bytes, lock_raw: bytes, lock: dict, source: s
     auth = receipt["authenticated_by"]
     require(receipt["source_sha"] == source and receipt["version"] == "1.0.0" and
             receipt["disposition"] == "accepted" and
-            auth["workflow"] == ACCEPTANCE_WORKFLOW and auth["run_id"] == acceptance_run,
+            auth["workflow"] == ACCEPTANCE_WORKFLOW and auth["run_id"] == acceptance_run and
+            type(acceptance_attempt) is int and auth["run_attempt"] == acceptance_attempt,
             "Rollback receipt is not accepted by this independent acceptance run for this source")
     return receipt
 
@@ -496,7 +497,8 @@ def assemble_bundle(*, source: str, r3_id: int, r4_id: int,
     require_successful_acceptance(acceptance_run, source, acceptance_id)
     rollback_path = acceptance_dir / "rollback-report.json"
     receipt_raw = rollback_path.read_bytes()
-    validate_rollback(receipt_raw, lock_raw, lock, source, acceptance_id)
+    validate_rollback(receipt_raw, lock_raw, lock, source, acceptance_id,
+                      acceptance_run.get("run_attempt"))
     issue = read_json(issue_path)
     comments = read_json(comments_path)
     promotion = owner_decision(issue, comments, approval_issue,
