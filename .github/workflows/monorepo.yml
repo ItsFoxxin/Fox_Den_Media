@@ -185,7 +185,9 @@ jobs:
     # Run isolated heavy checks only after required core tests and security gates pass.
     needs: [music, applications, audit, sast]
     runs-on: ubuntu-24.04
-    timeout-minutes: 35
+    # 35 min was exceeded once the root Restic metadata step (about 10 min) was added; measured run
+    # 14:35-15:11 UTC was cancelled at the limit. 60 leaves headroom without removing the limit.
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with: {persist-credentials: false}
