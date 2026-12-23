@@ -1,0 +1,18 @@
+{
+  "schema_version": 1,
+  "exceptions": [
+    {
+      "id": "CVE-2026-137940",
+      "aliases": ["GHSA-rr9w-vmjp-9cg9"],
+      "component": "music",
+      "package": "pillow",
+      "version": "13.0.0",
+      "issue": "#76",
+      "owner": "ItsFoxxin",
+      "approved_by": "ItsFoxxin",
+      "decision": "Owner chose time-bound disposition (option A) on 2026-12-22 for a vulnerability with no upstream fixed Pillow release.",
+      "justification": "ImageMath integer divide/modulo of INT32_MIN by -1 raises SIGFPE (crash-only denial of service, CWE-190) when ImageMath is applied to a mode-I image from a crafted TIFF. PyPI lists no fixed version and 13.0.0 is the newest release. A repository code search found no ImageMath or TiffImagePlugin use (search evidence only). Re-check upstream on or before the expiry date.",
+      "expires": "2027-01-21"
+    }
+  ]
+}
