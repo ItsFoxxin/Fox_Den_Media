@@ -159,3 +159,55 @@ def test_ffprobe_failure_does_not_expose_the_input_path(
         inspect_audio(source, settings)
     assert str(source) not in str(caught.value)
     assert str(caught.value) == "ffprobe rejected the audio content"
+
+
+def test_ffprobe_is_restricted_to_local_files_and_audio_demuxers(
+    settings,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source = tmp_path / "track.flac"
+    source.write_bytes(b"synthetic")
+    captured: list[list[str]] = []
+
+    def fake_run(command, *args, **kwargs):
+        captured.append(list(command))
+        return SimpleNamespace(returncode=1, stdout="", stderr="")
+
+    monkeypatch.setattr(audio_module.subprocess, "run", fake_run)
+    with pytest.raises(AudioInspectionError):
+        inspect_audio(source, settings)
+    command = captured[0]
+    index = command.index("-protocol_whitelist")
+    assert command[index : index + 4] == ["-protocol_whitelist", "file", "-format_whitelist", "flac,mp3,aac,ogg,mov"]
+    assert index < command.index("-i")
+    # XML-based demuxers (DASH is parsed by libxml2) must never be probe candidates.
+    allowed = set(command[index + 3].split(","))
+    assert allowed == {"flac", "mp3", "aac", "ogg", "mov"}
+    assert not allowed & {"dash", "hls", "webm_dash_manifest", "ttml", "concat", "image2"}
+
+
+def test_dash_manifest_disguised_as_audio_is_not_probed(settings, tmp_path: Path) -> None:
+    import shutil
+
+    if shutil.which(settings.ffprobe_path) is None:
+        pytest.skip("ffprobe is not installed")
+    source = tmp_path / "disguised.mp3"
+    source.write_text(
+        '<?xml version="1.0"?><MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static" '
+        'mediaPresentationDuration="PT1S" minBufferTime="PT1S" '
+        'profiles="urn:mpeg:dash:profile:isoff-on-demand:2011"><Period><AdaptationSet mimeType="audio/mp4">'
+        '<Representation id="1" bandwidth="1000"><BaseURL>seg.mp4</BaseURL></Representation>'
+        "</AdaptationSet></Period></MPD>"
+    )
+    with pytest.raises(AudioInspectionError) as caught:
+        inspect_audio(source, settings)
+    assert str(caught.value) == "ffprobe rejected the audio content"
+    import subprocess
+
+    debug = subprocess.run(
+        [settings.ffprobe_path, "-v", "debug", *audio_module.FFMPEG_INPUT_RESTRICTIONS, "-i", str(source)],
+        capture_output=True, text=True, check=False,
+    ).stderr
+    assert "Format not on whitelist" in debug
+    assert "DASH request" not in debug and "Error when loading first fragment" not in debug

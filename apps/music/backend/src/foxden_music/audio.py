@@ -30,6 +30,17 @@ _AUDIO_FORMAT_POLICIES: dict[str, tuple[frozenset[str], frozenset[str]]] = {
 }
 
 
+# FFmpeg would otherwise probe every demuxer it contains, including XML-based ones (for example DASH, parsed by libxml2),
+# for attacker-chosen file content. Restrict every FFmpeg input to the local file protocol and to the demuxers needed
+# for the supported extensions above: flac, mp3, aac (ADTS), ogg (Vorbis/Opus) and the ISO BMFF "mov" family.
+FFMPEG_INPUT_RESTRICTIONS: tuple[str, ...] = (
+    "-protocol_whitelist",
+    "file",
+    "-format_whitelist",
+    "flac,mp3,aac,ogg,mov",
+)
+
+
 class AudioInspectionError(RuntimeError):
     pass
 
@@ -110,6 +121,7 @@ def inspect_audio(path: Path, settings: Settings) -> AudioInspection:
         ),
         "-of",
         "json",
+        *FFMPEG_INPUT_RESTRICTIONS,
         "-i",
         str(path),
     ]

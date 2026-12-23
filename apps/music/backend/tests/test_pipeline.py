@@ -644,6 +644,9 @@ def test_raw_aac_is_losslessly_wrapped_as_m4a(settings, tmp_path: Path, monkeypa
     assert destination.read_bytes() == b"m4a"
     assert captured[captured.index("-c:a") + 1] == "copy"
     assert "-map_metadata" in captured
+    index = captured.index("-protocol_whitelist")
+    assert captured[index : index + 4] == ["-protocol_whitelist", "file", "-format_whitelist", "aac"]
+    assert index < captured.index("-i")
 
 
 def test_selected_edition_gets_deterministic_qualifier_when_base_path_exists(

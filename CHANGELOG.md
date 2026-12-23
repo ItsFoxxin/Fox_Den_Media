@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.14.1 - 2026-12-23
+
+### Fixed
+
+- Fixes #166: Music ran `ffprobe` and `ffmpeg` on user-supplied files with no demuxer or protocol restriction, so FFmpeg probed every demuxer for attacker-chosen content, including the libxml2-backed DASH demuxer (exposure path for CVE-2026-6653, parent #76). Audio inspection and the ADTS-to-M4A remux now pass `-protocol_whitelist file` and a demuxer whitelist (`flac,mp3,aac,ogg,mov` for inspection, `aac` for the remux), matching Media's existing restriction.
+
+### Security impact
+
+- Verified on the 0.14.0 Music image: a minimal DASH manifest saved as `.mp3` was probed as `dash` and started requesting its segment; with the whitelist it is rejected before the demuxer opens anything. All supported formats (FLAC, MP3 with ID3, M4A AAC and ALAC, ADTS AAC, Ogg Vorbis and Opus) still inspect with the whitelist. This does not patch libxml2 and is not a risk acceptance; CVE-2026-6653 stays open under #76 pending an owner disposition.
+
+### Validation and rollback
+
+- Music suite in the built image: 321 passed, 2 Windows-only skips, plus new regression tests (restriction arguments and order for inspection and remux, disguised-manifest rejection with the real ffprobe). Roll back by reverting this change.
+
 ## 0.14.0 - 2026-12-23
 
 ### Changed
