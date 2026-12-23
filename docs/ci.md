@@ -11,7 +11,7 @@
 | Validation and deployment modes | Python compile, JS syntax, release metadata, history secret scan, platform tests and seven Compose rendering/profile combinations |
 | Music regressions and real audio | Python **3.12 and 3.13**, pinned FFmpeg/FFprobe fixture installer, Music tests and coverage threshold |
 | Portal and Movies TV | App/Portal/platform tests, published JUnit reports |
-| Dependency vulnerability audits | Strict `pip-audit` of Music, Movies/TV and Portal |
+| Dependency vulnerability audits | Strict `pip-audit` of Music, Movies/TV and Portal through `scripts/pip_audit_gate.py`; only exact, unexpired entries of `security/dependency-audit-exceptions.json` are accepted (see below) |
 | Static analysis and secret scan | Bandit medium/high with medium/high confidence, full-history secret scan |
 | Migration backup restore and rollback | Synthetic archive/restore/rollback tests and checksums |
 | Optional Jellyfin container | Disposable official-image smoke test |
@@ -119,3 +119,9 @@ There is no automatic production deployment in these GitHub workflows, and a rep
 The independent [Trivy image scanning and SBOM guide](trivy.md) documents real **first-party images built and scanned on disposable CI runners**, 21-day report artifacts, vulnerability triage and manual baseline comparisons. [Protected-`dev` advisory Trivy run 43326608873](https://github.com/ItsFoxxin/Fox_Den_Media/actions/runs/43326608873) succeeded on `4df56bf…`, **but that job is not the required Monorepo strict gate, does not publish images, and is not authenticated R3/R4 security evidence for immutable release OCI manifest digests**.
 
 The advisory Trivy image artifacts also carry a [versioned security contract](security-contract.md) with unsuppressed findings, exception expiry evaluation, report/SBOM hashes and an explicit distinction between advisory assessments and future release enforcement. It is **not** part of Monorepo strict gate.
+
+## Dependency audit exceptions
+
+`scripts/pip_audit_gate.py` runs the same strict `pip-audit` scans and fails on any vulnerability that is not covered by an entry in [security/dependency-audit-exceptions.json](../security/dependency-audit-exceptions.json). There is no blanket ignore or severity threshold. An entry names the exact component, package, installed version and vulnerability ID (aliases allowed), the linked issue, owner and approver, the decision and justification, and an ISO `expires` date; the expiry day itself is expired. Expired, malformed, unknown-field and **unused** (stale) entries fail the gate, so an upgrade past the affected version forces the entry to be removed. Entries are added only with an explicit owner decision recorded in the PR.
+
+Current entry: Pillow 13.0.0 (Music) CVE-2026-137940 / GHSA-rr9w-vmjp-9cg9, a crash-only denial of service in `ImageMath` with no upstream fix; re-check by 2027-01-21 under [#76](https://github.com/ItsFoxxin/Fox_Den_Media/issues/76).
