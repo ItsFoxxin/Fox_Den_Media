@@ -69,6 +69,33 @@ populated once R3 has produced immutable candidate digests. To run fixtures:
 python -m pytest tests/platform/test_release_lock.py -q
 ```
 
+## R2/R3 lock producer (schema 2)
+
+For `1.0.0` the lock must be schema 2 (typed rollback target; see
+[release-rollback-contracts-v2.md](release-rollback-contracts-v2.md)). `scripts/release_lock_producer.py` builds the
+candidate lock offline from R3 evidence; it contacts no registry, holds no key and never overwrites its output:
+
+```bash
+python -m scripts.release_lock_producer --version 1.0.0 --source-sha "$APPROVED_MAIN_SHA" \
+  --compose deploy/compose.yaml --candidates r3-evidence/ --upstream upstream-pins.json \
+  --r3-run-id "$R3_RUN_ID" --baseline-sha256 "$BASELINE_DIGEST" \
+  --profile music --profile media --profile managed --profile browser --profile jellyfin \
+  --rendered "$PRIVATE_RENDERED_COMPOSE" --output release-lock.json
+```
+
+- `r3-evidence/` holds `portal.json`, `music.json`, `media.json` from the `ghcr-candidate-*` artifacts. Each must name
+  the same source SHA, `ghcr-candidates.yml`, the given run id, `linux/amd64`, the policy image repository and
+  `sha256:` digests (stable `LOCKP_EVIDENCE_*` codes otherwise).
+- `upstream-pins.json` is owner-reviewed: exactly the enabled upstream images, each `{ref, platform_digest}` with a
+  digest-only reference to the policy repository (`LOCKP_UPSTREAM_*`).
+- Rollback: `--baseline-sha256` (version `1.0.0` only, `initial-operational-baseline`) or
+  `--rollback-version` plus `--rollback-lock-sha256` (`authenticated-release`, later versions). Mixing, or the
+  wrong type for the version, is rejected.
+- Output is deterministic (sorted keys, trailing newline). The hash of those exact bytes is what the receipt,
+  security review and initialization authorization bind; never re-serialize it.
+- Synthetic tests (`tests/platform/test_release_lock_producer.py`) prove behaviour only. No real R3 run, upstream
+  pin review or owner baseline exists yet (UNVERIFIED).
+
 ## R3/R4 future execution gates
 
 R3 must only run on a manually authorized **exact main SHA** after owner

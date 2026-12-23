@@ -45,7 +45,12 @@ provider for login, CAPTCHA, or ambiguous human choices; `FILESYSTEM_DROP`
 watches `/downloads/<request-id>`. Both feed the existing secure importer, and
 neither writes directly to the final library. Automatic importing is disabled
 by default. Optional Chromaprint/AcoustID evidence can be enabled when `fpcalc`
-is installed.
+is installed. The published image does not install `fpcalc` and the setting is
+off by default. `fpcalc` links FFmpeg's `libavformat` and cannot be restricted
+with a demuxer whitelist from the command line; the pipeline only runs it on
+tracks that already passed the whitelisted `ffprobe` inspection (FLAC, MP3, AAC,
+Ogg, MP4 family), so a non-audio file such as a DASH manifest never reaches it.
+Do not add `fpcalc` to the image without repeating that review (Issue #166).
 
 See [v2.5.0 release notes and manual test](docs/request-workflow-v2.5.0.md).
 
