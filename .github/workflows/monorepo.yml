@@ -207,6 +207,15 @@ jobs:
           FOXDEN_RESTIC_BINARY: /usr/bin/restic
           FOXDEN_REQUIRE_RESTIC: "1"
         run: python -m pytest tests/platform/test_restic_recovery_metadata.py -q -p no:cacheprovider -rs
+      - name: Restic metadata integration tests as root (genuine Restic, capability gate, disposable synthetic data only)
+        # Runs on the ephemeral runner VM (not Docker: overlayfs rejects POSIX ACLs), where euid 0,
+        # user/trusted.* xattrs, POSIX ACLs, special modes and ns timestamps must all be exercised.
+        # FOXDEN_REQUIRE_PRIVILEGED=1 turns any "not-exercised" capability skip into a failure.
+        env:
+          FOXDEN_RESTIC_BINARY: /usr/bin/restic
+          FOXDEN_REQUIRE_RESTIC: "1"
+          FOXDEN_REQUIRE_PRIVILEGED: "1"
+        run: sudo --preserve-env=FOXDEN_RESTIC_BINARY,FOXDEN_REQUIRE_RESTIC,FOXDEN_REQUIRE_PRIVILEGED "$(command -v python)" -m pytest tests/platform/test_restic_recovery_metadata.py -q -p no:cacheprovider -rs
       - name: Recovery metadata tests as root (privileged gate, disposable synthetic data only)
         env:
           FOXDEN_REQUIRE_PRIVILEGED: "1"
