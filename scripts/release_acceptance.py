@@ -129,7 +129,7 @@ def main(argv: list[str] | None = None) -> int:
             disposition=a.disposition, run_id=a.run_id, run_attempt=a.run_attempt, now=a.now, actor=a.actor)
         a.output.mkdir(parents=True, exist_ok=False)
         for name, data in ((NOTES_NAME, notes), (RECEIPT_NAME, receipt)):
-            fd = os.open(a.output / name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+            fd = os.open(a.output / name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
             with os.fdopen(fd, "wb") as handle:
                 handle.write(data)
     except AcceptanceError as exc:
