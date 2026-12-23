@@ -17,11 +17,11 @@ Companion documents: [release checklist](release-1.0-checklist.md), [owner setup
 
 ### 1. Before promotion (on `dev`)
 
-1. Finish engineering. Set `VERSION=1.0.0` and the matching README, Compose, Media version and changelog.
+1. Finish engineering, including every source change the release chain needs: the pinned keys in `security/disposition-owner-keys.json`, the submission workflow (PR #147) and the disposition signing helper. Set `VERSION=1.0.0` and the matching README, Compose, Media version and changelog. Any later source change produces a new SHA.
 2. Freeze an exact SHA with required checks green (S0).
 3. Run NAS sessions S1, S2 and S3 against that SHA with locally built test images. Final GHCR digests do not exist yet and are not required here.
-4. Record the finalized operational baseline: independent review first, then owner acceptance.
-5. Provision what later stages need: pinned keys (`security/disposition-owner-keys.json` must be on the promoted source), environments, tag rulesets, immutable releases, read-only tokens.
+4. Prepare the operational baseline evidence and have it independently reviewed. The owner acceptance is dated later (stage 3).
+5. Set up what later stages need outside the source: environments, tag rulesets, immutable releases, read-only tokens.
 6. Sign the source-bound readiness report.
 
 ### 2. Source promotion
@@ -35,10 +35,11 @@ Companion documents: [release checklist](release-1.0-checklist.md), [owner setup
 | Order | Step | Needs |
 | --- | --- | --- |
 | R3 | `ghcr-candidates.yml` builds and attests Portal, Music and Media once | Approval issue with `GHCR-CANDIDATE-GO <sha>` |
+| Baseline acceptance | Owner accepts the reviewed baseline, which fixes its digest | Done right before the lock. The lock through the acceptance run must fit in 24 h |
 | Lock | Owner runs `scripts.release_lock_producer` offline (schema 2) | R3 evidence, reviewed upstream pins, baseline digest, rendered Compose |
 | A | `trivy-digest-security.yml`, `stage=collect` | R3 run ID, lock and rendered Compose variables |
 | Review | Reviewer prepares and signs dispositions offline | Reviewer identity and a signing helper (none exists yet) |
-| SEC-SUB | Submission workflow (draft PR #147, not on `dev`) | Lifecycle record issued |
+| SEC-SUB | Submission workflow (draft PR #147, not on `dev`) | Lifecycle record, R3 and A run IDs, the reviewer-signed bundle (commit and SHA-256) and a dispatcher other than A's |
 | B | `security-disposition-review.yml` | A and SEC-SUB |
 | C | `trivy-digest-security.yml`, `stage=finalize` | A and B run IDs |
 | Acceptance | `release-acceptance.yml` with `disposition=accepted` | Baseline owner acceptance at most 24 h old |
@@ -62,7 +63,7 @@ A new independent production GO bound to the release-lock digest, NAS target, op
 
 | Item | Limit |
 | --- | --- |
-| Lifecycle record | 24 h; every stage re-checks it |
-| Baseline owner acceptance to acceptance run | 24 h |
+| Lifecycle record | 24 h; the stages that verify dispositions re-check it |
+| Baseline owner acceptance to acceptance run | 24 h. Re-dating it changes the baseline digest, so the lock, A, review, SEC-SUB, B and C must all be redone |
 | Signed initialization document | 24 h, covering both R4 and R5 |
 | Signed disposition review | 30 days |
