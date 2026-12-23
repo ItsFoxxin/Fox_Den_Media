@@ -54,18 +54,22 @@ def test_r4_rollback_receipt_validation_and_v1_lock_refused():
     receipt = make_receipt(lock_raw, lock)
     receipt["authenticated_by"]["run_id"] = 5
     raw = receipt_bytes(receipt)
-    assert validate_rollback(raw, lock_raw, lock, SRC, 5)["disposition"] == "accepted"
+    assert validate_rollback(raw, lock_raw, lock, SRC, 5, 1)["disposition"] == "accepted"
     for bad_run, bad_src in ((6, SRC), (5, "b" * 40)):
         with pytest.raises(ReleaseEvidenceError):
-            validate_rollback(raw, lock_raw, lock, bad_src, bad_run)
+            validate_rollback(raw, lock_raw, lock, bad_src, bad_run, 1)
     rejected = dict(receipt, disposition="rejected")
     with pytest.raises(ReleaseEvidenceError):
-        validate_rollback(receipt_bytes(rejected), lock_raw, lock, SRC, 5)
+        validate_rollback(receipt_bytes(rejected), lock_raw, lock, SRC, 5, 1)
     with pytest.raises(ReleaseEvidenceError):
-        validate_rollback(raw, lock_raw + b" ", lock, SRC, 5)  # lock bytes digest must match
+        validate_rollback(raw, lock_raw + b" ", lock, SRC, 5, 1)  # lock bytes digest must match
     legacy = {"schema_version": 1, "source_sha": SRC}  # old report shape
     with pytest.raises(ReleaseEvidenceError):
-        validate_rollback(json.dumps(legacy).encode(), lock_raw, lock, SRC, 5)
+        validate_rollback(json.dumps(legacy).encode(), lock_raw, lock, SRC, 5, 1)
+    for attempt in (2, None, True):  # re-run of the acceptance run must not satisfy another attempt's receipt
+        with pytest.raises(ReleaseEvidenceError):
+            validate_rollback(raw, lock_raw, lock, SRC, 5, attempt)
+
     with pytest.raises(c.ContractError):
         c.verify_lock_bytes(lock_bytes(make_lock()))  # v1 lock for 1.0.0
 

@@ -1,4 +1,4 @@
-# Dependency Review — advisory rollout
+# Dependency Review — enforcement rollout
 
 This workflow is intentionally independent from `monorepo.yml` and the
 Phase 1 workflow-hygiene work in PR #31. It is an additional review of
@@ -15,8 +15,10 @@ Phase 1 workflow-hygiene work in PR #31. It is an additional review of
 - `fail-on-severity: high` selects **high and critical** introduced
   vulnerabilities for the vulnerability policy; all dependency scopes
   (runtime, development, unknown) are considered.
-- `warn-only: true` means vulnerability findings appear as warnings and
-  the job succeeds. This is **advisory mode**, not a merge-blocking gate.
+- `warn-only: false` (Issue #70) means a newly introduced high or critical
+  vulnerability **fails the job** (check name `Dependency Review`). The
+  check is **not yet a required status**, so a failure does not block a
+  merge until the owner registers it in the rulesets (see below).
   Infrastructure errors such as API access failures may still fail the
   job; investigate them instead of interpreting them as vulnerable code.
 - The action does **not** post PR comments, open issues, or fix packages.
@@ -50,7 +52,7 @@ Phase 1 workflow-hygiene work in PR #31. It is an additional review of
   Periodic action version review and workflow security linting remain
   necessary.
 
-## Promotion to enforcement (separate approval)
+## Promotion to enforcement (steps 1-2 and 4 need separate approval)
 
 1. Confirm the workflow succeeds on representative PRs, including Python
    dependency and action-update PRs, and inspect its dependency-change
@@ -58,13 +60,14 @@ Phase 1 workflow-hygiene work in PR #31. It is an additional review of
    with a known vulnerable test package, never a production dependency.
 2. Compare findings with `pip-audit` to verify that the new check adds
    distinct PR-diff coverage and does not overwhelm review.
-3. In a later approved security PR, remove `warn-only: true` and keep
-   `fail-on-severity: high`. A high/critical newly introduced known
-   vulnerability would then produce a failing check.
-4. After observing enforcement and explicitly approving policy, add
-   `Dependency Review (advisory)` (or rename to `Dependency Review`
-   in a coordinated change) to the `dev`/`main` required-status rulesets
-   if hard merge blocking is wanted. Do not add a mandatory second
+3. **Done in the Issue #70 workflow-only PR:** `warn-only: true` removed,
+   `fail-on-severity: high` kept, job renamed to `Dependency Review`.
+   A high/critical newly introduced known vulnerability now produces a
+   failing check.
+4. After observing enforcement (including a disposable failing-fixture PR,
+   closed unmerged) and explicitly approving policy, add `Dependency Review`
+   to the `dev`/`main` required-status rulesets if hard merge blocking is
+   wanted. This is an owner-controlled ruleset change, not part of source work. Do not add a mandatory second
    human reviewer. Preserve the existing required check names.
 
 This rollout does not authorize merges, releases, automatic issue creation,
