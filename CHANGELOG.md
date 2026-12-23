@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Fixed
+
+- Refs #176: `release-acceptance.yml` now installs the pinned `cryptography==50.0.2` before running `scripts.release_acceptance`, which has imported it at module level since #159. Workflow-only and fail-closed before (no receipt was produced), so VERSION is unchanged; the install step carries no secret or token. A regression test checks every `scripts.*` module invoked by the workflow against its module-level imports.
+
 ### Added
 
 - Refs #143: `scripts/release_lock_producer.py` produces the schema-2 candidate release lock (typed `initial-operational-baseline` or `authenticated-release` rollback target) from R3 candidate evidence and owner-reviewed upstream pins, verifies the exact bytes with the shared FR-01 dispatcher and writes them once, privately. Tooling and tests only: no workflow, runtime image, tag, release or NAS change, so VERSION is unchanged.
