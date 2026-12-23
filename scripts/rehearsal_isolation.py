@@ -197,6 +197,44 @@ def _relation(a: tuple[str, ...], b: tuple[str, ...]) -> str | None:
     return None
 
 
+def _identity_forms(path: str | os.PathLike[str]) -> frozenset[tuple[int, int, tuple[str, ...]]]:
+    """Kernel identity forms ``(st_dev, st_ino, suffix)`` of a path, one per existing ancestor-or-self.
+
+    A bind mount (or any other alias) makes two different path strings reach the same directory
+    inode, which ``realpath`` cannot see. Two paths are the same place when some existing component
+    of each has the same ``(st_dev, st_ino)`` and the remaining suffixes are related. Components that
+    do not exist yet are carried as the suffix. Anything that exists but cannot be identified
+    (permission error, zero inode) is refused: unknown fails closed.
+    """
+    text = os.path.realpath(os.fspath(path))
+    parts = tuple(p for p in PurePosixPath(text).parts if p != "/")
+    forms: set[tuple[int, int, tuple[str, ...]]] = set()
+    for cut in range(len(parts), -1, -1):
+        probe = "/" + "/".join(parts[:cut])
+        try:
+            st = os.stat(probe)
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            raise IsolationError("Cannot establish path identity; refusing (fail closed).") from exc
+        if st.st_ino == 0:
+            raise IsolationError("Filesystem reports no stable inode; path identity cannot be established.")
+        suffix = tuple(unicodedata.normalize("NFC", p).casefold() for p in parts[cut:])
+        forms.add((st.st_dev, st.st_ino, suffix))
+    return frozenset(forms)
+
+
+def _alias_relation(a: frozenset[tuple[int, int, tuple[str, ...]]],
+                    b: frozenset[tuple[int, int, tuple[str, ...]]]) -> str | None:
+    for dev_a, ino_a, suf_a in a:
+        for dev_b, ino_b, suf_b in b:
+            if (dev_a, ino_a) == (dev_b, ino_b):
+                rel = _relation(suf_a, suf_b)
+                if rel:
+                    return rel
+    return None
+
+
 def compute_overlaps(rehearsal: Mapping[str, str | os.PathLike[str]],
                      production: Mapping[str, str | os.PathLike[str]] | None,
                      exclusive: Mapping[str, str | os.PathLike[str]] | None = None) -> OverlapResult:
@@ -212,6 +250,9 @@ def compute_overlaps(rehearsal: Mapping[str, str | os.PathLike[str]],
     excl = {k: _fold_parts(v) for k, v in (exclusive or {}).items()}
     found: list[Overlap] = []
     reused = False
+    ident = {("r", k): _identity_forms(v) for k, v in rehearsal.items()}
+    ident.update({("p", k): _identity_forms(v) for k, v in (production or {}).items()})
+    ident.update({("x", k): _identity_forms(v) for k, v in (exclusive or {}).items()})
     for name, parts in reh.items():
         for pname, pparts in prod.items():
             rel = _relation(parts, pparts)
@@ -239,6 +280,33 @@ def compute_overlaps(rehearsal: Mapping[str, str | os.PathLike[str]],
             # equal a rehearsal role path or contain one.
             if rel in {"equal", "ancestor"}:
                 found.append(Overlap(f"path:{name}", f"rehearsal:{rname}", rel))
+    # Alias pass (bind mounts and other same-inode aliases invisible to realpath). Only pairs the
+    # path pass did not already flag, with the same pairing rules as above.
+    seen = {(o.first, o.second) for o in found}
+
+    def alias(kind_a: str, na: str, kind_b: str, nb: str, label_a: str, label_b: str, allowed: set[str]) -> bool:
+        if (label_a, label_b) in seen or (label_b, label_a) in seen:
+            return False
+        rel = _alias_relation(ident[(kind_a, na)], ident[(kind_b, nb)])
+        if rel and rel in allowed:
+            found.append(Overlap(label_a, label_b, rel))
+            seen.add((label_a, label_b))
+            return True
+        return False
+
+    both = {"equal", "ancestor", "descendant"}
+    for name in reh:
+        for pname in prod:
+            reused |= alias("r", name, "p", pname, f"rehearsal:{name}", f"production:{pname}", both)
+    for name in excl:
+        for pname in prod:
+            reused |= alias("x", name, "p", pname, f"path:{name}", f"production:{pname}", both)
+    for i, first in enumerate(labels):
+        for second in labels[i + 1:]:
+            alias("x", first, "x", second, f"path:{first}", f"path:{second}", both)
+    for name in excl:
+        for rname in reh:
+            alias("x", name, "r", rname, f"path:{name}", f"rehearsal:{rname}", {"equal", "ancestor"})
     return OverlapResult(tuple(found), reused, frozenset(reh.values()) | frozenset(excl.values()), declaration)
 
 
