@@ -39,6 +39,10 @@ def test_builder_changes_only_librist(path):
     assert "apt-get -o Acquire::Retries=3 source ffmpeg" in stage
     # Issue #170: every builder download retries transient mirror errors, a bounded number of times.
     assert re.findall(r"apt-get (?:-o Acquire::Retries=(\d+) )?(?:update|install|build-dep|source)\b", stage) == ["3"] * 4
+    # CVE-2026-109518: retries are only safe on the fixed APT, so the stage must assert it before the first download.
+    for package in ("apt", "libapt-pkg7.0"):
+        guard = f"""dpkg --compare-versions "$(dpkg-query -W -f='${{Version}}' {package})" ge '3.0.4'; \\"""
+        assert stage.index(guard) < stage.index("apt-get ")
     assert "sed -i '/--enable-librist/d' debian/rules" in stage
     assert "sed -i '/librist-dev/d' debian/control" in stage
     assert "! grep -n -i 'rist' debian/rules debian/control" in stage

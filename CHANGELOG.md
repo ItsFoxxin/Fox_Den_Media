@@ -8,7 +8,7 @@
 
 ### Changed
 
-- Refs #170: the `ffmpeg-builder` stage of the Music and Media images now retries a failed Debian download up to three times (`Acquire::Retries=3`), so one connection reset no longer fails CI. Signed-APT verification, version guards and the runtime stage are unchanged. CI/build hardening only, so VERSION is unchanged.
+- Refs #170: the `ffmpeg-builder` stage of the Music and Media images now retries a failed Debian download up to three times (`Acquire::Retries=3`), so one connection reset no longer fails CI. The stage first prints the `apt` and `libapt-pkg7.0` versions and fails the build unless both are at least `3.0.4`, the CVE-2026-109518 fix that made retries unsafe before (#87). Signed-APT verification, version guards and the runtime stage are unchanged. CI/build hardening only, so VERSION is unchanged.
 
 ## 0.14.1 - 2026-12-23
 

@@ -5,6 +5,9 @@
 FROM python:3.12.16-slim-trixie@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016 AS ffmpeg-builder
 RUN set -eux; \
     sed 's/^Types: deb$/Types: deb-src/' /etc/apt/sources.list.d/debian.sources > /etc/apt/sources.list.d/debian-src.sources; \
+    dpkg-query -W -f='builder-package ${Package} ${Version}\n' apt libapt-pkg7.0; \
+    dpkg --compare-versions "$(dpkg-query -W -f='${Version}' apt)" ge '3.0.4'; \
+    dpkg --compare-versions "$(dpkg-query -W -f='${Version}' libapt-pkg7.0)" ge '3.0.4'; \
     apt-get -o Acquire::Retries=3 update; \
     apt-get -o Acquire::Retries=3 install -y --no-install-recommends build-essential devscripts dpkg-dev fakeroot ca-certificates; \
     apt-get -o Acquire::Retries=3 build-dep -y ffmpeg; \
