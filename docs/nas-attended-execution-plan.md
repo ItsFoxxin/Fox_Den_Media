@@ -37,7 +37,10 @@ export MODE=full-managed                             # match the deployment
 export PROFILES="--profile music --profile media --profile managed --profile browser --profile jellyfin"  # only those deployed
 export DC="docker compose -p $PROJ --env-file $REHEARSAL_ENV -f deploy/compose.yaml $PROFILES"
 mkdir -p "$ACC" && chmod 700 "$ACC"
-# Add --with-jellyfin / --with-browser to backup, host-inventory, readiness and Restic commands only when that profile is deployed.
+export SRC=/ABS/SOURCE/STATE/COPY                    # the quiesced source tree being backed up (see S1.3)
+export MEDIA_UID=<numeric> MEDIA_GID=<numeric>       # numeric service identities from the env; repeat per service
+# --with-browser applies to host-inventory, readiness, backup and Restic commands; --with-jellyfin applies only to backup and Restic commands. Add each only when that profile is deployed.
+# $REHEARSAL_ENV does not exist until S1.6. Until then every --env below uses $PRODENV (read-only use) and no $DC command is valid.
 ```
 
 **Per-case record.** Write a private `$ACC/<case>.json`: `case_id`, UTC start/end, SHA/version, operator and reviewer, approval reference (A0–A3), project name, ports, profiles, image digests and architecture, numeric uid:gid, fixture hashes, expected/observed, `NOT_TESTED|PASS|FAIL|BLOCKED`, artifact `sha256` and storage reference, rollback trigger/outcome, owner acceptance reference (empty until A4). Keep one index tying every artifact checksum to one SHA. A case that did not run is BLOCKED, never PASS. Public GitHub receives only sanitized status, numeric ids and checksums; never values, hosts, library names, tokens or raw `docker inspect` environments.
@@ -70,10 +73,9 @@ sha256sum <liquidsoap config> <icecast config>                                  
 No baseline supplied: **BLOCKED**. Any difference: stop and report as drift. **Never edit, restart or reload radio services.**
 
 ### S1.3 Quiescence and A02 backup (A1)
-Stop rehearsal writers only, then prove it independently:
+**Source of the backup.** This plan never stops, restarts or modifies production writers. Either (a) the owner, under a separate written A1 approval, makes a quiesced copy and `$SRC` is that copy, or (b) the owner, under that same approval, stops the production writers themselves (qBittorrent before Gluetun, Music, Jellyfin, scheduled jobs, share clients) and the backup reads production in place. If neither is approved, S1.3 is **BLOCKED**: `--writers-stopped` and a `QUIESCENCE.json` are assertions, so they may be made only after the independent observation below. `--env "$PRODENV"` below must therefore point at the env whose paths are the quiesced source.
 ```sh
-$DC stop qbittorrent; $DC stop gluetun; $DC stop music-worker music media portal download-browser jellyfin
-$DC ps                                              # independent proof nothing runs
+docker ps --format '{{.Names}} {{.Status}}'          # [P] independent proof that no writer of $SRC is running (list, do not stop)
 fuser -v <sqlite db> <db>-wal <db>-shm 2>&1         # [P] no open handles
 find $SRC -xdev -type f -print0 | sort -z | xargs -0 sha256sum > $ACC/A02-src-before.sha   # [P]
 ```
@@ -90,13 +92,14 @@ python -B scripts/restic_recovery.py backup --env "$PRODENV" --mode $MODE --rest
   --expected-repository-id $REPO_ID --password-file $PW --evidence-dir $ACC/restic-evidence --source-commit $APPROVED_SHA \
   --images-file IMAGES.json --quiescence-file QUIESCENCE.json \
   --large-data-reference music-library=LABEL --large-data-reference media-library=LABEL --large-data-reference torrent-data=LABEL   # preflight, no write
+# IMAGES.json and QUIESCENCE.json are operator-written; schemas are in docs/restic-recovery.md (images.json / quiescence.json). Neither exists in the repository.
 # repeat with --execute [--read-data] after reading the preflight
 $RESTIC -r $REPO check --password-file $PW [--read-data]          # [P] independent of the tool
 sha256sum $RESTIC; $RESTIC version                                # [P]
 ```
 Pass: archive/snapshot id, hashes, `snapshot_identity_verified`, `snapshot_content_verified`, `operational_acceptance: not-granted`; exit 3 or interrupted snapshots are never accepted. Fail: source hash changed between before/after, quiescence file older than 120 min, wrong password/repository id, hard-link source failure (record BLOCKED; do not delete links). Rollback: restart the isolated project from the unchanged copy; backups are immutable.
 
-### S1.4 Independent metadata baseline (A1, read-only, before restore)
+### S1.4 Independent metadata baseline (A1, read-only, of `$SRC` before restore)
 ```sh
 find $SRC -xdev \( -type f -o -type d \) -printf '%y %m %U:%G %T@ %i %n %p\0' | sort -z > $ACC/A03-M-src.lst   # [P]
 getfacl -R -p -n $SRC > $ACC/A03-M-src.acl
@@ -110,21 +113,13 @@ find $RST -mindepth 1 | head -1                       # [P] must print nothing
 python -B scripts/migration.py restore-rehearsal $BK/foxden-state-<TIMESTAMP>.tar.gz --destination $RST \
   --production-env "$PRODENV" --report $ACC/A03-restore.json                                           # dry run; add --execute after reading it
 # Restic, as root, owner-approved; plan first, then --execute last:
-python -B scripts/restic_recovery.py restore --env $REHEARSAL_ENV --mode $MODE --restic-binary $RESTIC --repository $REPO \
+python -B scripts/restic_recovery.py restore --env "$PRODENV" --mode $MODE --restic-binary $RESTIC --repository $REPO \
   --expected-repository-id $REPO_ID --password-file $PW --evidence-dir $ACC/restic-evidence \
   --snapshot-id <FULL_64_HEX> --destination $RST --privileged-restore --verify-service-access [--execute]
 ```
 `--apply-ownership` on the archive path needs root and review. Compare with `diff <(cd $SRC && find . -type f -print0 | sort -z | xargs -0 sha256sum) <(cd $RST && ...)` `[P]` (adapt path layout), run SQLite `PRAGMA integrity_check` and row counts on restored copies. Fail/BLOCKED: non-empty destination, overlap with production, missing WAL or secret. Rollback: abandon `$RST`; make a **new** empty root; the owner removes failed roots by hand.
 
-### S1.6 S1-ID runtime identities (A2)
-```sh
-python -B scripts/foxden.py validate $MODE --env $REHEARSAL_ENV --check-service-owners [--browser] [--jellyfin]
-stat -c '%u:%g %a %n' <each secret/config leaf>        # [P]
-setpriv --reuid=$MEDIA_UID --regid=$MEDIA_GID --clear-groups cat $RST/<secrets>/portal-secret >/dev/null && echo LEAK   # [P] must fail
-```
-Build the matrix `service × path × (read|write|traverse) × observed` including negative cross-service secret reads; attach the `--verify-service-access` disposition. `foxden.py init --create-paths --apply-permissions` is **mutating**: only on isolated empty paths, never on populated data, no key rotation. Fail: any 644/777 workaround, cross-service secret read, identity differing from env without owner acceptance.
-
-### S1.7 S1-REH isolated stack from the restored copy (A2)
+### S1.6 S1-REH isolated stack from the restored copy (A2)
 ```sh
 python -B scripts/migration.py prepare-rehearsal $BK/foxden-state-<TIMESTAMP>.tar.gz --env "$PRODENV" --destination $RHS \
   --output-env $REHEARSAL_ENV --report $ACC/layout.json --project-name $PROJ --operation-id $OPID [--require-browser]   # dry run; then --execute
@@ -137,13 +132,23 @@ python -B scripts/rehearsal_compose.py combine-evidence --prepare-report $ACC/la
 python -B scripts/foxden.py deploy $MODE --env $REHEARSAL_ENV [--browser] [--jellyfin]            # dry run
 python -B scripts/foxden.py deploy $MODE --env $REHEARSAL_ENV [--browser] [--jellyfin] --execute  # mutating, new project only
 ```
-Rollback: `$DC down` (never `-v`), abandon roots, keep backups. **Gate to S2:** restore and runtime identities PASS.
+Rollback: `$DC down` (never `-v`; the rehearsal project only), abandon roots, keep backups.
+
+### S1.7 S1-ID runtime identities (A2)
+```sh
+python -B scripts/foxden.py validate $MODE --env $REHEARSAL_ENV --check-service-owners [--browser] [--jellyfin]
+stat -c '%u:%g %a %n' <each secret/config leaf>        # [P]
+setpriv --reuid=$MEDIA_UID --regid=$MEDIA_GID --clear-groups cat $RST/<secrets>/portal-secret >/dev/null && echo LEAK   # [P] must fail
+```
+Build the matrix `service × path × (read|write|traverse) × observed` including negative cross-service secret reads; attach the `--verify-service-access` disposition. `foxden.py init --create-paths --apply-permissions` is **mutating**: only on isolated empty paths, never on populated data, no key rotation. Fail: any 644/777 workaround, cross-service secret read, identity differing from env without owner acceptance.
+
+**Gate to S2:** restore and runtime identities PASS. Run this after S1.6 so `$REHEARSAL_ENV` exists; the restored roots under `$RHS` are what the rehearsal stack mounts.
 
 ---
 
 ## 4. Session S2: function, real Trixie media and exposure (A2; limited A3 on a sacrificial copy)
 
-**Prerequisites:** S1 PASS; stack from S1.7 running; test OIDC provider and groups; admin and non-admin accounts; desktop and mobile clients; owner-approved external hostname. Case detail: [evidence map](release-1.0-acceptance-evidence-map.md) and [campaign §5](nas-consolidated-campaign.md).
+**Prerequisites:** S1 PASS; stack from S1.6 running; test OIDC provider and groups; admin and non-admin accounts; desktop and mobile clients; owner-approved external hostname. Case detail: [evidence map](release-1.0-acceptance-evidence-map.md) and [campaign §5](nas-consolidated-campaign.md).
 
 ### S2.1 Proxy immutability and render (B02)
 ```sh
@@ -184,6 +189,7 @@ done > $ACC/trixie-versions.txt
 $DC exec -T media ffmpeg -v error -f lavfi -i color=c=blue:s=64x48:r=10 -f lavfi -i sine=frequency=440 -t 0.5 -c:v mpeg4 -c:a aac /tmp/acc-sample.mp4
 $DC exec -T media ffprobe -v error -show_entries stream=codec_name,width,height,duration -of json /tmp/acc-sample.mp4 > $ACC/trixie-ffprobe.json
 $DC exec -T media sha256sum /tmp/acc-sample.mp4                                                          # [P] record
+$DC exec -T media rm -f /tmp/acc-sample.mp4                                                              # tmpfs only; no host path touched
 ```
 Also run a synthetic audio clip through the Music probe/tag-read and transcode path (via the S2.4 import) and Jellyfin playback of the synthetic video; compare stream properties and checksums with the fixture, and record versions from inside each container. A non-zero librist count, a non-Trixie base or a version below the pin is **FAIL**. These checks confirm image content; they do not accept or dispose any #76 CVE.
 
@@ -203,11 +209,11 @@ echo | openssl s_client -connect $HOST:443 -servername $HOST -verify_hostname $H
   | openssl x509 -noout -subject -issuer -dates -ext subjectAltName                                       # [P] chain, expiry, SAN
 echo | openssl s_client -connect $HOST:443 -servername $HOST 2>&1 | grep -E 'Verify return code|Protocol|Cipher'   # [P]
 for p in tls1_2 tls1_3; do echo | openssl s_client -connect $HOST:443 -servername $HOST -$p >/dev/null 2>&1 && echo "$p ok"; done
-openssl s_client -connect $HOST:443 -servername $HOST -tls1_1 </dev/null >/dev/null 2>&1 && echo "tls1_1 ACCEPTED (finding)"
+openssl s_client -connect $HOST:443 -servername $HOST -tls1_1 -cipher 'ALL:@SECLEVEL=0' </dev/null >/dev/null 2>&1 && echo "tls1_1 ACCEPTED (finding)"
 curl -sI --max-time 15 http://$HOST/ | head -5                                                           # [P] redirect to https
 curl -sI --max-time 15 https://$HOST/ | grep -iE 'strict-transport|set-cookie|location'                  # HSTS; cookie Secure/HttpOnly/SameSite
 ```
-Verify `PORTAL_COOKIE_SECURE=true` in the rehearsal env and the WebSocket upgrade over `wss` through the Portal relay (E02). Evidence: expiry date, chain, protocol/cipher summary, sanitized headers. Fail: hostname mismatch, expiry under 14 days, weak protocol, cookie without `Secure`, backend port reachable externally. Rollback: none (read-only); anything needing a change is an owner action outside this plan.
+Verify `PORTAL_COOKIE_SECURE=true` in the rehearsal env and the WebSocket upgrade over `wss` through the Portal relay (E02). Evidence: expiry date, chain, protocol/cipher summary, sanitized headers. Probes are single read-only requests, not rate-heavy, and only against the hostname the owner named (it may front the production ingress; use no authenticated or state-changing request). Backend exposure is checked from the NAS side, not by scanning: `docker ps --format '{{.Names}} {{.Ports}}'` and `ss -ltn` `[P]` must show only loopback binds for the rehearsal project. Fail: hostname mismatch, expiry under 14 days, weak protocol, cookie without `Secure`, any non-loopback backend bind. Rollback: none (read-only); anything needing a change is an owner action outside this plan.
 
 ### S2.8 WebSocket revocation (E02 / #62; A3 on a sacrificial session)
 With an active noVNC connection: logout, session expiry, Portal disable, role downgrade and linked-OIDC revocation each disconnect within 15 s plus margin; hold one connection past the one-hour lifetime; wrong Origin and unknown upgrade paths rejected; Portal outage fails closed ([session security](browser-session-security-1.0.md)). Evidence: UTC revoke, last-frame and disconnect timestamps. NGINX idle timeout is not a lifetime bound. Reverting the relay reinstates the unbounded-socket risk: disable the browser or record the owner's written risk position first.
@@ -216,11 +222,11 @@ With an active noVNC connection: logout, session expiry, Portal disable, role do
 
 ## 5. Session S3: disruption, rollback and readiness (A3, A4; ONSITE with out-of-band recovery)
 
-**Prerequisites:** S2 has no unresolved STOP; dedicated **test** WireGuard credential; pre-upgrade archive immutable; prior compatible image digests recorded. Never touch the production `torrent-vpn`.
+**Prerequisites:** S2 has no unresolved STOP; dedicated **test** WireGuard credential; pre-upgrade archive immutable; prior compatible image digests recorded. Never touch the production `torrent-vpn`. **Before any fault injection** confirm `$DC ps -q gluetun` resolves only to a `$PROJ` container, its network is the rehearsal project's, and the key file being replaced lives under `$RHS`; otherwise STOP.
 
 ### S3.1 VPN fail-closed (F01)
 ```sh
-$DC up -d gluetun; $DC ps gluetun; $DC exec gluetun /gluetun-entrypoint healthcheck
+$DC up -d gluetun; $DC ps gluetun; $DC exec gluetun /gluetun-entrypoint healthcheck   # [P]
 $DC exec gluetun sh -c 'ip addr show tun0; ip route'                                        # [P]
 docker inspect --format '{{.HostConfig.NetworkMode}}' "$($DC ps -q qbittorrent)"          # container:<gluetun id>
 ```
@@ -236,7 +242,7 @@ find <copy> -type f -print0 | sort -z | xargs -0 sha256sum > $ACC/F02-before.sha
 ### S3.3 Deployment acceptance and rollback (H01, disposable project only)
 ```sh
 $DC logs --no-color > $ACC/H01-failed-logs.txt
-$DC stop qbittorrent; $DC stop gluetun; $DC stop music-worker music media portal download-browser jellyfin
+$DC stop qbittorrent; $DC stop gluetun; $DC stop music-worker music media portal [download-browser] [jellyfin]   # only the deployed services
 python -B scripts/migration.py rollback-rehearsal $BK/foxden-state-<PRE-UPGRADE-TS>.tar.gz --destination $RBK \
   --production-env "$PRODENV" --report $ACC/H01-rollback.json [--execute]
 ```
