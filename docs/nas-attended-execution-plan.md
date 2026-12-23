@@ -27,7 +27,8 @@ This is the single runbook for the attended session. It *executes* the campaign 
 export APPROVED_SHA=<frozen SHA, NOT SET>            # git rev-parse HEAD of the clean checkout
 export APPROVED_VERSION=<matching VERSION>
 export ACC=/ABS/PRIVATE/acceptance                   # outside ALL NAS state and application mounts
-export PRODENV=/ABS/PRIVATE/production.env           # production env file, read-only use (overlap refusal)
+export PRODENV=/ABS/PRIVATE/production.env           # production env file: read-only; used ONLY for prepare-rehearsal, restore-rehearsal and rollback-rehearsal overlap checks
+export SRCENV=/ABS/PRIVATE/source.env                # env whose role paths are the quiesced backup source (copy or owner-quiesced production, see S1.3); used for host-inventory, backup, Restic and Restic restore --verify-service-access
 export REHEARSAL_ENV=$ACC/rehearsal.env              # produced by prepare-rehearsal, mode 0600
 export PROJ=foxden-rehearsal-<suffix>                # unique; never foxden-media, Test51 or Test57 names
 export OPID=<8-64 lowercase hex>                     # operation id for prepare-rehearsal and teardown-plan
@@ -40,7 +41,7 @@ mkdir -p "$ACC" && chmod 700 "$ACC"
 export SRC=/ABS/SOURCE/STATE/COPY                    # the quiesced source tree being backed up (see S1.3)
 export MEDIA_UID=<numeric> MEDIA_GID=<numeric>       # numeric service identities from the env; repeat per service
 # --with-browser applies to host-inventory, readiness, backup and Restic commands; --with-jellyfin applies only to backup and Restic commands. Add each only when that profile is deployed.
-# $REHEARSAL_ENV does not exist until S1.6. Until then every --env below uses $PRODENV (read-only use) and no $DC command is valid.
+# $REHEARSAL_ENV does not exist until S1.6. Before then no $DC command is valid; --env uses $SRCENV (inventory, backup, Restic) or $PRODENV (overlap checks) as marked.
 ```
 
 **Per-case record.** Write a private `$ACC/<case>.json`: `case_id`, UTC start/end, SHA/version, operator and reviewer, approval reference (A0–A3), project name, ports, profiles, image digests and architecture, numeric uid:gid, fixture hashes, expected/observed, `NOT_TESTED|PASS|FAIL|BLOCKED`, artifact `sha256` and storage reference, rollback trigger/outcome, owner acceptance reference (empty until A4). Keep one index tying every artifact checksum to one SHA. A case that did not run is BLOCKED, never PASS. Public GitHub receives only sanitized status, numeric ids and checksums; never values, hosts, library names, tokens or raw `docker inspect` environments.
@@ -58,7 +59,7 @@ Unknown or overlapping writable mount; reused project, container or port; unveri
 ### S1.1 A01 inventory (A0, read-only)
 ```sh
 git rev-parse HEAD; cat VERSION; python -B scripts/check_release.py
-python -B scripts/migration.py host-inventory --env "$PRODENV" --expected-mode $MODE [--with-browser] --output $ACC/A01-host-inventory.json
+python -B scripts/migration.py host-inventory --env "$SRCENV" --expected-mode $MODE [--with-browser] --output $ACC/A01-host-inventory.json
 python -B scripts/migration.py hardware-inventory --output $ACC/A01-hardware-inventory.json
 docker version; docker compose version; id; uname -r; df -h <approved paths>; stat -f -c '%T' <path>      # [P]
 ```
@@ -73,7 +74,10 @@ sha256sum <liquidsoap config> <icecast config>                                  
 No baseline supplied: **BLOCKED**. Any difference: stop and report as drift. **Never edit, restart or reload radio services.**
 
 ### S1.3 Quiescence and A02 backup (A1)
-**Source of the backup.** This plan never stops, restarts or modifies production writers. Either (a) the owner, under a separate written A1 approval, makes a quiesced copy and `$SRC` is that copy, or (b) the owner, under that same approval, stops the production writers themselves (qBittorrent before Gluetun, Music, Jellyfin, scheduled jobs, share clients) and the backup reads production in place. If neither is approved, S1.3 is **BLOCKED**: `--writers-stopped` and a `QUIESCENCE.json` are assertions, so they may be made only after the independent observation below. `--env "$PRODENV"` below must therefore point at the env whose paths are the quiesced source.
+**Source of the backup.** This plan never stops, restarts or modifies production writers. Choose one, recorded in the evidence index:
+- **(a) Quiesced copy (preferred).** Under a written A1 approval for copied state, the owner makes the copy; `$SRC` is that copy and `$SRCENV` points at it.
+- **(b) Owner stops production writers.** This is a **production-affecting act** and is **not** covered by "A1 copied state". It needs its own written approval from Fox that names it explicitly, with the service list (qBittorrent before Gluetun, Music and its worker, Media, Portal, Jellyfin, browser, scheduled jobs, share clients), the window and the restart plan. **Fox personally performs the stops and restarts**; neither this plan nor an AI session does. `$SRCENV` then points at production paths, read-only.
+- If neither is approved, S1.3 is **BLOCKED**. `--writers-stopped` and `QUIESCENCE.json` are operator assertions: make them only after the independent observation below.
 ```sh
 docker ps --format '{{.Names}} {{.Status}}'          # [P] independent proof that no writer of $SRC is running (list, do not stop)
 fuser -v <sqlite db> <db>-wal <db>-shm 2>&1         # [P] no open handles
@@ -81,14 +85,14 @@ find $SRC -xdev -type f -print0 | sort -z | xargs -0 sha256sum > $ACC/A02-src-be
 ```
 Archive path:
 ```sh
-python -B scripts/migration.py backup --mode $MODE --env "$PRODENV" --destination $BK                      # dry run
-python -B scripts/migration.py backup --mode $MODE --env "$PRODENV" --destination $BK \
+python -B scripts/migration.py backup --mode $MODE --env "$SRCENV" --destination $BK                      # dry run
+python -B scripts/migration.py backup --mode $MODE --env "$SRCENV" --destination $BK \
   --source-commit $APPROVED_SHA --require-exact-source --writers-stopped --execute
 python -B scripts/migration.py verify $BK/foxden-state-<TIMESTAMP>.tar.gz
 ```
 Restic path (only if separately authorized):
 ```sh
-python -B scripts/restic_recovery.py backup --env "$PRODENV" --mode $MODE --restic-binary $RESTIC --repository $REPO \
+python -B scripts/restic_recovery.py backup --env "$SRCENV" --mode $MODE --restic-binary $RESTIC --repository $REPO \
   --expected-repository-id $REPO_ID --password-file $PW --evidence-dir $ACC/restic-evidence --source-commit $APPROVED_SHA \
   --images-file IMAGES.json --quiescence-file QUIESCENCE.json \
   --large-data-reference music-library=LABEL --large-data-reference media-library=LABEL --large-data-reference torrent-data=LABEL   # preflight, no write
@@ -113,11 +117,11 @@ find $RST -mindepth 1 | head -1                       # [P] must print nothing
 python -B scripts/migration.py restore-rehearsal $BK/foxden-state-<TIMESTAMP>.tar.gz --destination $RST \
   --production-env "$PRODENV" --report $ACC/A03-restore.json                                           # dry run; add --execute after reading it
 # Restic, as root, owner-approved; plan first, then --execute last:
-python -B scripts/restic_recovery.py restore --env "$PRODENV" --mode $MODE --restic-binary $RESTIC --repository $REPO \
+python -B scripts/restic_recovery.py restore --env "$SRCENV" --mode $MODE --restic-binary $RESTIC --repository $REPO \
   --expected-repository-id $REPO_ID --password-file $PW --evidence-dir $ACC/restic-evidence \
   --snapshot-id <FULL_64_HEX> --destination $RST --privileged-restore --verify-service-access [--execute]
 ```
-`--apply-ownership` on the archive path needs root and review. Compare with `diff <(cd $SRC && find . -type f -print0 | sort -z | xargs -0 sha256sum) <(cd $RST && ...)` `[P]` (adapt path layout), run SQLite `PRAGMA integrity_check` and row counts on restored copies. Fail/BLOCKED: non-empty destination, overlap with production, missing WAL or secret. Rollback: abandon `$RST`; make a **new** empty root; the owner removes failed roots by hand.
+`--apply-ownership` on the archive path needs root and review. Compare with `diff <(cd $SRC && find . -type f -print0 | sort -z | xargs -0 sha256sum) <(cd $RST && find . -type f -print0 | sort -z | xargs -0 sha256sum)` `[P]` (adapt the path layout to the restore mapping), run SQLite `PRAGMA integrity_check` and row counts on restored copies. Fail/BLOCKED: non-empty destination, overlap with production, missing WAL or secret. Rollback: abandon `$RST`; make a **new** empty root; the owner removes failed roots by hand.
 
 ### S1.6 S1-REH isolated stack from the restored copy (A2)
 ```sh
@@ -142,7 +146,7 @@ setpriv --reuid=$MEDIA_UID --regid=$MEDIA_GID --clear-groups cat $RST/<secrets>/
 ```
 Build the matrix `service × path × (read|write|traverse) × observed` including negative cross-service secret reads; attach the `--verify-service-access` disposition. `foxden.py init --create-paths --apply-permissions` is **mutating**: only on isolated empty paths, never on populated data, no key rotation. Fail: any 644/777 workaround, cross-service secret read, identity differing from env without owner acceptance.
 
-**Gate to S2:** restore and runtime identities PASS. Run this after S1.6 so `$REHEARSAL_ENV` exists; the restored roots under `$RHS` are what the rehearsal stack mounts.
+**Gate to S2:** S2 starts only when restore (S1.5) and runtime identities (S1.7) are both PASS. S1.7 runs after S1.6 because it needs `$REHEARSAL_ENV`; the rehearsal stack mounts the roots under `$RHS`.
 
 ---
 
@@ -246,9 +250,18 @@ $DC stop qbittorrent; $DC stop gluetun; $DC stop music-worker music media portal
 python -B scripts/migration.py rollback-rehearsal $BK/foxden-state-<PRE-UPGRADE-TS>.tar.gz --destination $RBK \
   --production-env "$PRODENV" --report $ACC/H01-rollback.json [--execute]
 ```
-Start the **prior compatible images** against `$RBK` only, repeat the Portal, Music, Media and Jellyfin smoke checks, measure RTO and RPO. This is rehearsal-project rollback, not production rollback, and does not unblock Packages 4–6 or cut-over.
+Then build a separate env for the rollback copy, with a **new** project name and operation id, and verify it exactly as in S1.6:
+```sh
+export RB_PROJ=foxden-rehearsal-<new-suffix> RB_OPID=<new 8-64 hex> RB_ENV=$ACC/rollback.env RBH=/ABS/EMPTY/rollback-stack
+python -B scripts/migration.py prepare-rehearsal $BK/foxden-state-<PRE-UPGRADE-TS>.tar.gz --env "$PRODENV" --destination $RBH \
+  --output-env $RB_ENV --report $ACC/H01-layout.json --project-name $RB_PROJ --operation-id $RB_OPID    # dry run; then --execute
+python -B scripts/rehearsal_compose.py --project-name $RB_PROJ --env-file $RB_ENV --compose-file deploy/compose.yaml \
+  --rehearsal-root $RBH --production-json /ABS/PRIVATE/production.json > $ACC/H01-compose.json         # exit 0 required
+```
+In `$RB_ENV` the owner pins the **prior compatible image digests** (private review). Start only that project, never the S1.6 project at the same time or an older image against a newer database, repeat the Portal, Music, Media and Jellyfin smoke checks, measure RTO and RPO. If the prior images or this env cannot be produced, the smoke step is **BLOCKED**. This is rehearsal-project rollback, not production rollback, and does not unblock Packages 4–6 or cut-over.
 
 ### S3.4 Teardown plan, readiness and owner review (H02, A4)
+**Evidence file format** (checked by `migration.py readiness`, template `deploy/examples/migration-evidence.example.json`): `{"schema": 2, "records": [...]}`. Each record needs `test_name`, `timestamp` (ISO-8601), `environment` (`ci`, `isolated-staging` or `nas`), `source_version`, `source_commit`, `artifact_id`, `result` (`pass`, `fail` or `pending`), `checksums` (name to SHA-256), `operator_approval_required`, `operator_approved`, `failure_details` and `critical`. `test_name` must be one of: `hosted_ci_passed`, `inventory_reviewed`, `writers_stopped`, `final_backup_verified`, `restore_rehearsal_passed`, `portal_rehearsal_passed`, `music_rehearsal_passed`, `media_rehearsal_passed`, `torrent_vpn_rehearsal_passed`, `jellyfin_rehearsal_passed`, `client_validation_passed`, `rollback_confirmed`, `cutover_approved`. Only real, reviewed results go in; `cutover_approved` stays the owner's and is not set by this plan.
 ```sh
 python -B scripts/rehearsal_compose.py teardown-plan --root $RHS --project-name $PROJ --operation-id $OPID \
   --env-file $REHEARSAL_ENV --compose-file deploy/compose.yaml [--profile ...] --production-json /ABS/PRIVATE/production.json   # prints only
