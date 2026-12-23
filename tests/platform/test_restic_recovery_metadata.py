@@ -30,7 +30,27 @@ from test_restic_recovery import Harness, real  # noqa: E402
 from test_restic_recovery_security import encode, parse, sample  # noqa: E402
 
 IS_ROOT = os.geteuid() == 0
-needs_root = pytest.mark.skipif(not IS_ROOT, reason="not-exercised: requires euid 0 (privileged restoration)")
+# CI sets FOXDEN_REQUIRE_PRIVILEGED=1 on its root step. There every capability the tests depend on
+# (euid 0, user/trusted xattrs, POSIX ACLs, special modes, nanosecond timestamps) must be present, so
+# a "not-exercised" outcome FAILS instead of skipping. Unset (local, unprivileged) they still skip.
+REQUIRE_PRIVILEGED = os.environ.get("FOXDEN_REQUIRE_PRIVILEGED") == "1"
+
+
+def not_exercised(reason: str) -> None:
+    """Skip with a ``not-exercised`` reason, or fail when the capability gate is required."""
+    message = f"not-exercised: {reason}"
+    if REQUIRE_PRIVILEGED:
+        pytest.fail(f"{message} (FOXDEN_REQUIRE_PRIVILEGED=1 forbids skipping this capability)", pytrace=False)
+    pytest.skip(message)
+
+
+@pytest.fixture
+def require_root() -> None:
+    if not IS_ROOT:
+        not_exercised("requires euid 0 (privileged restoration)")
+
+
+needs_root = pytest.mark.usefixtures("require_root")
 STAMP = 1_700_000_000_123_456_789
 ROLE = sorted(sample()["roles"])[0]
 
@@ -285,7 +305,7 @@ def rich_tree(h: Harness) -> Path:
         os.setxattr(base / "nested", rmeta.ACL_DEFAULT, rmeta.PROBE_ACL)
         os.setxattr(plain, rmeta.ACL_ACCESS, rmeta.PROBE_ACL)
     except OSError:
-        pytest.skip("not-exercised: scratch filesystem lacks xattr/ACL support")
+        not_exercised("scratch filesystem lacks xattr/ACL support")
     for path in (plain, xfile, base / "nested", base / "empty"):
         os.utime(path, ns=(STAMP, STAMP + 7))
     chmod(base / "special", 0o2770)
@@ -330,7 +350,7 @@ def round_trip_feature(h: Harness, destination: Path) -> tuple[dict, dict, Path]
 
 
 def skip_unavailable(feature: str, exc: OSError) -> None:
-    pytest.skip(f"not-exercised: {feature} is unavailable on the scratch filesystem (errno={exc.errno})")
+    not_exercised(f"{feature} is unavailable on the scratch filesystem (errno={exc.errno})")
 
 
 @real
@@ -383,7 +403,7 @@ def test_real_special_mode_bits_round_trip_without_requiring_acl(h_factory, tmp_
     for path, mode in expected.items():
         chmod(path, mode)
         if stat.S_IMODE(path.stat().st_mode) != mode:
-            pytest.skip(f"not-exercised: special mode {mode:o} is unavailable on the scratch filesystem")
+            not_exercised(f"special mode {mode:o} is unavailable on the scratch filesystem")
 
     record, _, restored = round_trip_feature(h, tmp_path / "dest")
     for source, mode in expected.items():
@@ -405,7 +425,7 @@ def test_real_nanosecond_timestamps_round_trip_without_requiring_acl(h_factory, 
     os.utime(source, ns=(STAMP, file_stamp))
     os.utime(directory, ns=(STAMP, directory_stamp))
     if source.stat().st_mtime_ns != file_stamp or directory.stat().st_mtime_ns != directory_stamp:
-        pytest.skip("not-exercised: scratch filesystem does not retain the requested nanosecond timestamps")
+        not_exercised("scratch filesystem does not retain the requested nanosecond timestamps")
 
     record, _, restored = round_trip_feature(h, tmp_path / "dest")
     assert record["nanoseconds/stamp.bin"]["mtime_ns"] == file_stamp
@@ -566,7 +586,7 @@ def test_g5_real_tamper_before_verification_is_a_named_field_mismatch(h_factory,
 def test_r1_real_backup_and_restore_work_on_a_non_utc_host(h_factory, tmp_path) -> None:
     """Genuine Restic run with TZ set to a non-UTC zone: its node times carry a +01:00/+02:00 offset."""
     if not Path("/usr/share/zoneinfo/Europe/Stockholm").exists():
-        pytest.skip("not-exercised: no zoneinfo database")
+        not_exercised("no zoneinfo database")
     h = h_factory()
     wrapper = h.fake("tzrestic", 'export TZ=Europe/Stockholm')
     listing = h.restic(h.repo, "ls", "--json", "--long", "latest", check=False)  # (no snapshot yet: ignored)
