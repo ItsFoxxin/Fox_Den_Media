@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Fixed
+
+- Fixes #177: `release-publish.yml` ran `scripts.release_publication` before installing the pinned `cryptography`, which the module imports at load time (since #159), so both the preflight and publish jobs failed at their first publication step (fail closed). The pinned install now runs right after `setup-python` in each job, in a step with no secrets or step-level environment (job-level tokens are also unset), so `RELEASE_PROTECTION_CHECK_TOKEN` stays confined to the protection-check and publish steps. Workflow and test only: no runtime image, tag, release or NAS change, so VERSION is unchanged.
+
 ### Added
 
 - Refs #143: `scripts/release_lock_producer.py` produces the schema-2 candidate release lock (typed `initial-operational-baseline` or `authenticated-release` rollback target) from R3 candidate evidence and owner-reviewed upstream pins, verifies the exact bytes with the shared FR-01 dispatcher and writes them once, privately. Tooling and tests only: no workflow, runtime image, tag, release or NAS change, so VERSION is unchanged.
