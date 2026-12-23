@@ -36,7 +36,9 @@ def test_runtime_guards_fail_closed(path):
 @pytest.mark.parametrize("path", FILES)
 def test_builder_changes_only_librist(path):
     stage = builder((ROOT / path).read_text())
-    assert "apt-get -o Acquire::Retries=0 source ffmpeg" in stage
+    assert "apt-get -o Acquire::Retries=3 source ffmpeg" in stage
+    # Issue #170: every builder download retries transient mirror errors, a bounded number of times.
+    assert re.findall(r"apt-get (?:-o Acquire::Retries=(\d+) )?(?:update|install|build-dep|source)\b", stage) == ["3"] * 4
     assert "sed -i '/--enable-librist/d' debian/rules" in stage
     assert "sed -i '/librist-dev/d' debian/control" in stage
     assert "! grep -n -i 'rist' debian/rules debian/control" in stage
