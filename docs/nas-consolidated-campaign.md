@@ -2,6 +2,8 @@
 
 **Status:** preparation only, written 2026-12-22 against `dev` `259431e` (`VERSION` 0.13.0, Trixie base for Portal, Music and Media). **Nothing here has been run.** No NAS, Test51, Test57, production service, credential, registry or GitHub environment was touched. Every case below is **NOT TESTED**. Operational acceptance (A4) belongs to the repository owner alone; AI review and synthetic CI do not substitute for it. 1.0.0 remains **NO-GO**.
 
+Exact commands, evidence collection, stop conditions and rollback per case are in the [attended execution plan](nas-attended-execution-plan.md) (dev `087459f`, 0.14.0), which supersedes the SHA and version cited in this status line.
+
 This document only *orders and groups* cases that are already defined elsewhere, so that the owner needs as few attended sessions as possible. It adds no new tool and creates no new gate. Case IDs are the IDs of the [acceptance evidence map](release-1.0-acceptance-evidence-map.md); campaign-only steps use the `S1-` prefix and cite the map cases they support; step detail lives in [NAS current-dev acceptance](nas-current-dev-acceptance.md), [recovery acceptance sequence](recovery-acceptance-sequence.md), [production migration rehearsal](production-migration-rehearsal.md), [Restic recovery](restic-recovery.md) and the per-topic documents linked below. If a command in those documents is absent from `--help` at the frozen SHA, that step is **BLOCKED**, not improvised.
 
 Authorization levels follow the evidence map: A0 read-only inventory, A1 copied state / quiescence / backup, A2 isolated startup, A3 disruptive rehearsal, A4 owner acceptance. Nothing in this document is pre-approved; each session needs its own written approval at the stated level.
