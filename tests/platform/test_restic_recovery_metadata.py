@@ -51,6 +51,14 @@ def require_root() -> None:
 
 
 needs_root = pytest.mark.usefixtures("require_root")
+
+
+@pytest.fixture(autouse=True)
+def _checkout_code_trust(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Privileged restores trust only root-owned code. A CI checkout is owned by the runner user, so
+    (as in test_recovery_access_integration.py) the code-trust check itself is replaced here; its
+    behaviour is covered separately by the ``_require_protected_path`` tests, which call it directly."""
+    monkeypatch.setattr(rr, "_require_code_trust", lambda: None)
 STAMP = 1_700_000_000_123_456_789
 ROLE = sorted(sample()["roles"])[0]
 
