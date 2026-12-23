@@ -151,5 +151,5 @@ Stop and do not improvise if: environment API fields differ from the table; D-3 
 
 - SEC-SUB (#147) and the consolidated FR-03/05/06/07 consumer PR must merge first; they are not on `dev`.
 - NAS Packages 4 to 6, real Trixie media acceptance, recovery rehearsal and external TLS are in `docs/nas-consolidated-campaign.md`.
-- #76 CVE dispositions need owner-approved, time-limited dispositions; none is in place. The remaining Trixie critical is libxml2 CVE-2026-6653 in Music and Media; the exposure reduction merged in #167 is not a disposition. The assessment and proposal are in the private research folder (`libxml2-cve-2026-6653-assessment-and-disposition-proposal-2026-12-23.md`); the owner decides and no risk is accepted by this document.
+- #76 findings block acceptance and no disposition is in place. The disposition verifier accepts only `FIXED` or `NOT_AFFECTED` (no risk acceptance), requires a record for every HIGH and CRITICAL occurrence, and fails on any `UNKNOWN` severity (`docs/security-disposition-review.md`). Current `dev` advisory scans show HIGH and UNKNOWN findings with no known fix in all three images, plus the libxml2 CVE-2026-6653 critical in Music and Media; the exposure reduction merged in #167 is not a disposition.
 - Everything marked UNVERIFIED is unconfirmed live behaviour and must be observed in the attended session.
