@@ -187,8 +187,15 @@ def test_ffprobe_is_restricted_to_local_files_and_audio_demuxers(
     assert not allowed & {"dash", "hls", "webm_dash_manifest", "ttml", "concat", "image2"}
 
 
-def test_dash_manifest_disguised_as_audio_is_not_probed(settings, tmp_path: Path) -> None:
+def test_dash_manifest_disguised_as_audio_is_not_probed(
+    settings,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Exercise the real production ffprobe call (only the log level is raised) on a manifest named .mp3."""
+
     import shutil
+    import subprocess
 
     if shutil.which(settings.ffprobe_path) is None:
         pytest.skip("ffprobe is not installed")
@@ -200,14 +207,19 @@ def test_dash_manifest_disguised_as_audio_is_not_probed(settings, tmp_path: Path
         '<Representation id="1" bandwidth="1000"><BaseURL>seg.mp4</BaseURL></Representation>'
         "</AdaptationSet></Period></MPD>"
     )
+    real_run = subprocess.run
+    logs: list[str] = []
+
+    def debug_run(command, *args, **kwargs):
+        command = ["debug" if part == "error" else part for part in command]
+        result = real_run(command, *args, **kwargs)
+        logs.append(result.stderr)
+        return result
+
+    monkeypatch.setattr(audio_module.subprocess, "run", debug_run)
     with pytest.raises(AudioInspectionError) as caught:
         inspect_audio(source, settings)
     assert str(caught.value) == "ffprobe rejected the audio content"
-    import subprocess
-
-    debug = subprocess.run(
-        [settings.ffprobe_path, "-v", "debug", *audio_module.FFMPEG_INPUT_RESTRICTIONS, "-i", str(source)],
-        capture_output=True, text=True, check=False,
-    ).stderr
+    debug = "".join(logs)
     assert "Format not on whitelist" in debug
     assert "DASH request" not in debug and "Error when loading first fragment" not in debug
