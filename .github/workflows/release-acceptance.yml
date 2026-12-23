@@ -74,6 +74,7 @@ jobs:
           SOURCE_SHA: ${{ inputs.source_sha }}
           DISPOSITION: ${{ inputs.disposition }}
           ACTOR: ${{ github.actor }}
+          TRIGGERING_ACTOR: ${{ github.triggering_actor }}
         run: |
           set -euo pipefail
           python -m scripts.release_acceptance \
@@ -82,7 +83,7 @@ jobs:
             --notes acceptance-inputs/release-notes.md \
             --source-sha "$SOURCE_SHA" --disposition "$DISPOSITION" \
             --run-id "$GITHUB_RUN_ID" --run-attempt "$GITHUB_RUN_ATTEMPT" \
-            --actor "$ACTOR" --now "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+            --actor "$ACTOR" --triggering-actor "$TRIGGERING_ACTOR" --now "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
             --output acceptance
           test -s acceptance/release-notes.md && test -s acceptance/rollback-report.json
       - name: Sign the exact independently produced files through GitHub OIDC

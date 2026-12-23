@@ -18,7 +18,7 @@ from tests.platform.fr01_fixtures import (
 )
 
 ROOT = Path(__file__).resolve().parents[2]
-NOW = "2026-12-21T13:00:00Z"
+NOW = "2026-12-21T09:00:00Z"
 
 
 def baseline_bytes(b=None):
@@ -39,7 +39,7 @@ def inputs():
     raw = lock_bytes(lock)
     return dict(lock_raw=raw, baseline_raw=baseline_bytes(), notes_raw=notes_for(raw, lock),
                 source_sha=SRC, disposition="accepted", run_id=4242, run_attempt=1, now=NOW,
-                actor="ItsFoxxin")
+                actor="ItsFoxxin", triggering_actor="ItsFoxxin")
 
 
 def produce(inp):
@@ -199,7 +199,7 @@ def _cli(tmp_path, inp, **over):
     (d / "baseline.json").write_bytes(inp["baseline_raw"])
     (d / "notes.md").write_bytes(inp["notes_raw"])
     args = {"--source-sha": SRC, "--disposition": "accepted", "--run-id": "4242", "--run-attempt": "1",
-            "--now": NOW, "--actor": "ItsFoxxin", "--output": str(tmp_path / "out")}
+            "--now": NOW, "--actor": "ItsFoxxin", "--triggering-actor": "ItsFoxxin", "--output": str(tmp_path / "out")}
     args.update(over)
     cmd = [sys.executable, "-m", "scripts.release_acceptance", "--lock", str(d / "lock.json"),
            "--baseline", str(d / "baseline.json"), "--notes", str(d / "notes.md")]
@@ -242,3 +242,27 @@ def test_workflow_contract():
         if "uses" in step:
             assert "@" in step["uses"] and len(step["uses"].split("@")[1].split()[0]) == 40, step["uses"]
     assert "pull_request" not in text and "secrets." not in text
+
+
+def test_triggering_actor_must_also_be_owner(inputs):
+    inputs["triggering_actor"] = "someone-else"  # e.g. a re-run by another user
+    with pytest.raises(acc.AcceptanceError) as e:
+        produce(inputs)
+    assert e.value.code == "ACC_ACTOR"
+
+
+def test_stale_owner_acceptance_is_rejected_at_the_24h_boundary(inputs):
+    # fixture owner acceptance: 2026-12-20T11:00:00Z
+    inputs["now"] = "2026-12-21T11:00:00Z"
+    produce(inputs)  # exactly 24 h is allowed
+    inputs["now"] = "2026-12-21T11:00:01Z"
+    with pytest.raises(acc.AcceptanceError) as e:
+        produce(inputs)
+    assert e.value.code == "ACC_STALE"
+
+
+def test_oversized_variable_inputs_fail_closed(inputs):
+    inputs["notes_raw"] = inputs["notes_raw"] + b"x" * acc.MAX_INPUT_BYTES
+    with pytest.raises(acc.AcceptanceError) as e:
+        produce(inputs)
+    assert e.value.code in {"ACC_INPUT_TOO_LARGE", "ACC_NOTES"}

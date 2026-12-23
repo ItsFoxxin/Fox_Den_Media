@@ -27,7 +27,11 @@ from scripts.r4_release_ready import ReleaseEvidenceError, validate_notes
 WORKFLOW = ".github/workflows/release-acceptance.yml"
 NOTES_NAME = "release-notes.md"
 RECEIPT_NAME = "rollback-report.json"
-MAX_NOTES_BYTES = 256 * 1024
+MAX_NOTES_BYTES = 32 * 1024
+# GitHub environment variables hold at most 48 KB; base64 inflates by 4/3, so every
+# variable-delivered input is capped at 36 000 raw bytes (fail closed, not truncated).
+MAX_INPUT_BYTES = 36_000
+MAX_EVIDENCE_AGE_SECONDS = 24 * 3600  # same limit as the signed init document / F-03 approvals
 
 
 class AcceptanceError(ValueError):
@@ -50,12 +54,15 @@ def serialize_receipt(receipt: dict) -> bytes:
 
 def build(*, lock_raw: bytes, baseline_raw: bytes, notes_raw: bytes, source_sha: str,
           disposition: str, run_id: int, run_attempt: int, now: str,
-          actor: str) -> tuple[bytes, bytes]:
+          actor: str, triggering_actor: str) -> tuple[bytes, bytes]:
     """Return (notes_bytes, receipt_bytes) or raise AcceptanceError."""
     try:
         _need(disposition == "accepted", "ACC_NOT_ACCEPTED")
         # Only the pinned repository owner may produce acceptance evidence.
-        _need(type(actor) is str and actor.lower() == c.REPOSITORY_OWNER.lower(), "ACC_ACTOR")
+        for who in (actor, triggering_actor):  # github.actor and github.triggering_actor (re-runs)
+            _need(type(who) is str and who.lower() == c.REPOSITORY_OWNER.lower(), "ACC_ACTOR")
+        _need(all(type(x) is bytes and len(x) <= MAX_INPUT_BYTES
+                  for x in (lock_raw, baseline_raw, notes_raw)), "ACC_INPUT_TOO_LARGE")
         _need(type(run_id) is int and run_id >= 1 and type(run_attempt) is int and run_attempt >= 1,
               "ACC_RUN_IDENTITY")
         lock = c.verify_lock_bytes(lock_raw, expected_source=source_sha)
@@ -70,7 +77,9 @@ def build(*, lock_raw: bytes, baseline_raw: bytes, notes_raw: bytes, source_sha:
         _need(baseline["release_version"] == lock["version"], "ACC_BASELINE_BINDING")
         # The receipt must be issued after owner acceptance (independent ordering).
         _need(type(now) is str and c.TIMESTAMP.fullmatch(now) is not None, "ACC_CLOCK")
-        _need(baseline["owner_acceptance"]["accepted_at"] < now, "ACC_ORDER")
+        accepted = baseline["owner_acceptance"]["accepted_at"]
+        _need(accepted < now, "ACC_ORDER")
+        _need(c._epoch(now) - c._epoch(accepted) <= MAX_EVIDENCE_AGE_SECONDS, "ACC_STALE")
         _need(0 < len(notes_raw) <= MAX_NOTES_BYTES, "ACC_NOTES")
         try:
             notes = notes_raw.decode("utf-8")
@@ -119,6 +128,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--run-id", type=int, required=True)
     p.add_argument("--run-attempt", type=int, required=True)
     p.add_argument("--actor", required=True, help="github.actor of the dispatching run")
+    p.add_argument("--triggering-actor", required=True, help="github.triggering_actor")
     p.add_argument("--now", required=True, help="UTC time from the runner clock, never from a document")
     p.add_argument("--output", type=Path, required=True)
     a = p.parse_args(argv)
@@ -126,7 +136,8 @@ def main(argv: list[str] | None = None) -> int:
         notes, receipt = build(
             lock_raw=_read(a.lock, c.MAX_LOCK_BYTES), baseline_raw=_read(a.baseline, c.MAX_BASELINE_BYTES),
             notes_raw=_read(a.notes, MAX_NOTES_BYTES), source_sha=a.source_sha,
-            disposition=a.disposition, run_id=a.run_id, run_attempt=a.run_attempt, now=a.now, actor=a.actor)
+            disposition=a.disposition, run_id=a.run_id, run_attempt=a.run_attempt, now=a.now, actor=a.actor,
+            triggering_actor=a.triggering_actor)
         a.output.mkdir(parents=True, exist_ok=False)
         for name, data in ((NOTES_NAME, notes), (RECEIPT_NAME, receipt)):
             fd = os.open(a.output / name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)

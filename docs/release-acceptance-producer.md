@@ -25,11 +25,12 @@ The notes contain the source SHA and lock hash, so they cannot be committed in t
 | Check | Failure code |
 | --- | --- |
 | dispatched commit is `main` HEAD of the input `source_sha`; disposition is `accepted` | workflow step / `ACC_NOT_ACCEPTED` |
-| dispatching actor is the pinned owner | `ACC_ACTOR` |
+| `github.actor` and `github.triggering_actor` (a re-run by someone else) are both the pinned owner | `ACC_ACTOR` |
+| every variable-delivered input is within 36 000 raw bytes (GitHub variables hold 48 KB; base64 adds 4/3); notes within 32 KB | `ACC_INPUT_TOO_LARGE` / `ACC_NOTES` |
 | lock is a valid schema-2 lock for 1.0.0 and this source (v1 refused) | `ACC_FR01_*` / `ACC_LOCK_BINDING` |
 | baseline passes `validate_baseline` (independent review before owner acceptance, all evidence layers, datasets) | `ACC_FR01_*` |
 | lock's rollback target is `initial-operational-baseline` and equals the baseline digest | `ACC_BASELINE_BINDING` / `ACC_TARGET_UNSUPPORTED` |
-| runner clock is a valid timestamp and later than the owner acceptance | `ACC_CLOCK` / `ACC_ORDER` |
+| runner clock is a valid timestamp, later than the owner acceptance and at most 24 h after it (same limit as the signed initialization document and F-03 approvals) | `ACC_CLOCK` / `ACC_ORDER` / `ACC_STALE` |
 | notes are valid (headings, source, lock hash, digests, no placeholders, secrets or private addresses) | `ACC_NOTES` |
 | the finished receipt passes `validate_receipt` on its exact bytes | `ACC_FR01_*` |
 
@@ -40,6 +41,17 @@ A rejected, suspended or otherwise non-accepted disposition never produces files
 1. Create the `release-acceptance` environment (required reviewer, `main` only) and set the baseline and notes variables.
 2. Ensure `release-acceptance.yml` is on `main` at the frozen source SHA (R4 requires it).
 3. Perform the real independent review and owner acceptance recorded in the baseline. The producer cannot create them.
-4. No receipt freshness limit exists beyond ordering; the first-release initialization document (24 h, nonce) bounds replay
-   downstream. Add a receipt age limit only if the owner wants one.
+4. Evidence older than 24 h must be re-accepted (the baseline's owner acceptance is re-dated by the owner, not by this producer).
 5. Live behaviour (attestation by this workflow, run identity round trip with R4) is UNVERIFIED until an owner-authorized dispatch.
+
+## Limits of this producer (what it cannot prove)
+
+- **It cannot prove reviewer independence.** The baseline's `independent_review` and `owner_acceptance` are claims
+  checked only for shape and ordering. The real gate is the `release-acceptance` environment's required reviewer and
+  the owner's own review; this workflow adds no independent verification of who reviewed.
+- Only the owner can dispatch (actor and triggering actor), but that is an identity check, not an independence check.
+- **Consumer follow-up (FR-01 owner):** R4 binds the receipt to the acceptance `run_id` but does not compare
+  `run_attempt` against the run it verifies. A re-run of the same run id would produce a different attempt; the R4
+  check should compare it, or the producer should forbid re-runs.
+- Variable limits: lock, baseline and notes must each fit in 36 000 raw bytes; a larger baseline needs a different
+  delivery mechanism (not designed here).
