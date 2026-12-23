@@ -57,15 +57,15 @@ unconditional strict gate explicitly asserts every direct `needs`
 result is `success`; cancelled, skipped and failed prerequisites
 cannot produce a passing aggregate gate. Independent CodeQL checks
 are enforced by branch rulesets, not hidden inside the monorepo gate.
-Dependency Review remains a separate `warn-only: true` PR check.
+Dependency Review remains a separate PR-only check; it enforces `fail-on-severity: high` (`warn-only: false`, Issue #70) but is not yet a required status check.
 
 ### Final trigger/event matrix
 
 | Event | Monorepo | CodeQL | Dependency Review | Verification |
 | --- | --- | --- | --- | --- |
-| PR opened/updated to `dev` | PR run | PR run | PR run (advisory) | Live [#60](https://github.com/ItsFoxxin/Fox_Den_Media/pull/60), [#61](https://github.com/ItsFoxxin/Fox_Den_Media/pull/61) |
-| PR opened/updated to `main` | PR run | PR run | PR run (advisory) | Existing main-targeting [PR #36](https://github.com/ItsFoxxin/Fox_Den_Media/pull/36); filters unchanged |
-| Dependabot PR to `dev` | PR run | PR run | PR run (advisory) | Actual [Dependabot checkout PR runs](https://github.com/ItsFoxxin/Fox_Den_Media/actions/runs/42370745843) plus CodeQL/Dependency Review on the same source SHA |
+| PR opened/updated to `dev` | PR run | PR run | PR run (enforcing, not required) | Live [#60](https://github.com/ItsFoxxin/Fox_Den_Media/pull/60), [#61](https://github.com/ItsFoxxin/Fox_Den_Media/pull/61) |
+| PR opened/updated to `main` | PR run | PR run | PR run (enforcing, not required) | Existing main-targeting [PR #36](https://github.com/ItsFoxxin/Fox_Den_Media/pull/36); filters unchanged |
+| Dependabot PR to `dev` | PR run | PR run | PR run (enforcing, not required) | Actual [Dependabot checkout PR runs](https://github.com/ItsFoxxin/Fox_Den_Media/actions/runs/42370745843) plus CodeQL/Dependency Review on the same source SHA |
 | Feature/security source push **with** PR | PR run only | PR run only | PR run | Live disposable [PR #58](https://github.com/ItsFoxxin/Fox_Den_Media/pull/58): three runs and no duplicate source push |
 | Feature/security source push **without** PR | No automatic run | No automatic run | No | Live disposable branch push; manual dispatch remains configured |
 | Merge/direct push to `dev` | Push run | Push run | No | Actual post-Phase-3 `dev` run [42370596039](https://github.com/ItsFoxxin/Fox_Den_Media/actions/runs/42370596039) and CodeQL [42370596075](https://github.com/ItsFoxxin/Fox_Den_Media/actions/runs/42370596075) |
@@ -199,8 +199,8 @@ on:
 ```
 
 Monorepo also has `merge_group: {types: [checks_requested]}`; CodeQL
-does not. Dependency Review is a **separate PR-only advisory workflow**
-with `pull_request.branches: [dev, main]` and `warn-only: true`.
+does not. Dependency Review is a **separate PR-only workflow**
+with `pull_request.branches: [dev, main]`; it was `warn-only: true` when this design was written and is `warn-only: false` since Issue #70 (still not a required check).
 GitHub `pull_request.branches` means **target/base** branch, not
 the source branch.
 

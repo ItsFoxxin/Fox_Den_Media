@@ -14,6 +14,12 @@ DOCKERFILES = (
     "apps/media/Dockerfile",
 )
 
+# Music and Media rebuild Debian's FFmpeg without librist (Issue #150) in one extra build stage that uses
+# the same reviewed digest. Every FROM must be the reviewed Python base; no other image may be introduced.
+BUILDER_STAGE = "ffmpeg-builder"
+STAGES = {"apps/portal/Dockerfile": 1, "apps/music/backend/Dockerfile": 2, "apps/media/Dockerfile": 2}
+FROM_REFERENCE = re.compile(r"(?:--from=|[,\s]from=)([^\s,]+)", re.I)
+
 class BaseImageError(ValueError):
     pass
 
@@ -25,12 +31,17 @@ def verify_base_images(root: Path) -> str:
             line.strip() for line in text.splitlines()
             if line.lstrip().upper().startswith("FROM ")
         ]
-        if len(instructions) != 1:
-            raise BaseImageError(f"{path}: exactly one reviewed FROM required")
-        match = BASE.fullmatch(instructions[0])
-        if match is None:
-            raise BaseImageError(f"{path}: Python base must be immutable digest pinned")
-        pinned.append(match.group(1))
+        if len(instructions) != STAGES[path]:
+            raise BaseImageError(f"{path}: exactly {STAGES[path]} reviewed FROM stage(s) required")
+        for instruction in instructions:
+            match = BASE.fullmatch(instruction)
+            if match is None:
+                raise BaseImageError(f"{path}: Python base must be immutable digest pinned")
+            pinned.append(match.group(1))
+        if STAGES[path] == 2 and not re.search(rf"\sAS\s+{BUILDER_STAGE}\Z", instructions[0], re.I):
+            raise BaseImageError(f"{path}: first stage must be the reviewed {BUILDER_STAGE} stage")
+        if any(ref != BUILDER_STAGE for ref in FROM_REFERENCE.findall(text)):
+            raise BaseImageError(f"{path}: COPY/RUN --from may only reference {BUILDER_STAGE}")
     if len(set(pinned)) != 1:
         raise BaseImageError("All three first-party Dockerfiles must share reviewed Python base digest")
     return pinned[0]

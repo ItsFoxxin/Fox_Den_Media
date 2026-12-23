@@ -14,7 +14,7 @@ concurrency:
 
 jobs:
   review:
-    name: Dependency Review (advisory)
+    name: Dependency Review
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -25,9 +25,11 @@ jobs:
       - name: Check newly introduced vulnerable dependencies
         uses: actions/dependency-review-action@a1d282b36b6f3519aa1f3fc636f609c47dddb294 # v5.0.0
         with:
-          # Start with visibility. A finding must not block unrelated PRs
-          # until manifest coverage and noise are reviewed.
-          warn-only: true
+          # Enforcing (Issue #70): a newly introduced high or critical
+          # vulnerability fails this check. It is not yet a required status
+          # check; registering it in the dev/main rulesets is a separate,
+          # owner-approved step (docs/dependency-review.md).
+          warn-only: false
           fail-on-severity: high
           fail-on-scopes: runtime, development, unknown
           license-check: false
