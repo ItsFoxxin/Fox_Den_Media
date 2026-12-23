@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.14.0 - 2026-12-23
+
+### Changed
+
+- Refs #150, #76 (owner decision 2026-12-22): The Music and Media images now install Debian's own `ffmpeg` source package rebuilt without `--enable-librist` (version `7:7.1.6-0+deb13u1+fdm1`) instead of the distribution binary packages. A new `ffmpeg-builder` stage uses the same digest-pinned Trixie base, `apt-get source` from the signed Debian archive, removes only the `--enable-librist` configure flag and the `librist-dev` build dependency, and builds `ffmpeg` plus the nine `libav*`/`libsw*`/`libpostproc` binary packages with the same names. This removes `librist4`, `libmbedcrypto16` and `libcjson1` from the images. Portal is unchanged.
+- The runtime stage installs the locally built packages through a BuildKit bind mount (no extra image layer) and fails the build unless `ffmpeg` is at least `7:7.1.6-0+deb13u1+fdm1`, `ffmpeg`, `libavformat61` and `libavcodec61` all carry the `+fdm1` suffix, and no `librist*`, `libmbed*` or `libcjson*` package is installed. The builder also fails unless the Debian source version is at least `7:7.1.6-0+deb13u1`, so a stale mirror cannot lower the FFmpeg security level.
+- `scripts/check_release_base_images.py` (R3 preflight) now allows exactly one extra stage named `ffmpeg-builder` in the Music and Media Dockerfiles, requires every `FROM` to use the same reviewed digest, and rejects `COPY`/`RUN --from` or `--mount from=` references to anything but `ffmpeg-builder`. Portal keeps exactly one stage.
+
+### Security impact
+
+- Same-database comparison (Trivy 0.76.2, DB 2026-12-22 19:13:42Z, apt layer of the previous and new Dockerfiles): CRITICAL 3 to 1 and HIGH 85 to 80 per image, 49 rows removed and 0 added, no severity changes. Removed: CVE-2026-115490 and CVE-2026-116375 (`libmbedcrypto16`) and five HIGH `libcjson1` findings. The only remaining critical is CVE-2026-6653 (`libxml2`), which has no Debian fix and needs an owner disposition. No finding is suppressed or excepted.
+- All FFmpeg package rows and ffmpeg's own findings remain visible to the scanner because the packages keep their names and are installed with dpkg. The only functional change is the `rist` protocol; decoders, encoders, demuxers, muxers and protocols other than `rist` are unchanged; `https`, `tls`, `rtmps` and `srt` (GnuTLS) remain.
+
+### Validation and rollback
+
+- Local: Dockerfile apt layers built and probed (identity, capability lists, unresolved libraries, embedded strings), release-verifier and Dockerfile guard tests; CI image builds, in-image application suites and the monorepo gate on the PR. Real NAS media, external TLS peers and Jellyfin/qBittorrent compatibility remain owner-assisted acceptance items.
+- Maintenance: each build recompiles the current Debian FFmpeg source (about 12 minutes on a 4-core machine). A newer Debian FFmpeg security release is picked up automatically at the next build; nothing in this repository pins an FFmpeg version above the minimum.
+- Roll back by reverting this change (restores the distribution `ffmpeg` packages and the single-stage verifier).
+
 ## 0.13.0 - 2026-12-16
 
 ### Changed
