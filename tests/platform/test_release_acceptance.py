@@ -50,7 +50,7 @@ def test_positive_receipt_is_exactly_what_the_r4_consumer_validates(inputs):
     notes, raw = produce(inputs)
     assert notes == inputs["notes_raw"]  # exact bytes, never rewritten
     lock = c.verify_lock_bytes(inputs["lock_raw"], expected_source=SRC)
-    receipt = r4.validate_rollback(raw, inputs["lock_raw"], lock, SRC, 4242)  # real consumer
+    receipt = r4.validate_rollback(raw, inputs["lock_raw"], lock, SRC, 4242, 1)  # real consumer
     assert receipt["authenticated_by"] == {"workflow": acc.WORKFLOW, "run_id": 4242, "run_attempt": 1}
     assert receipt["baseline_manifest_sha256"] == baseline_digest()
     assert raw == acc.serialize_receipt(json.loads(raw))  # deterministic bytes
@@ -61,7 +61,9 @@ def test_receipt_is_wrong_run_for_a_different_acceptance_run(inputs):
     _, raw = produce(inputs)
     lock = c.verify_lock_bytes(inputs["lock_raw"], expected_source=SRC)
     with pytest.raises(r4.ReleaseEvidenceError):
-        r4.validate_rollback(raw, inputs["lock_raw"], lock, SRC, 4243)
+        r4.validate_rollback(raw, inputs["lock_raw"], lock, SRC, 4243, 1)
+    with pytest.raises(r4.ReleaseEvidenceError):  # R4 now also binds the run attempt
+        r4.validate_rollback(raw, inputs["lock_raw"], lock, SRC, 4242, 2)
 
 
 @pytest.mark.parametrize("disposition", ["rejected", "suspended", "ACCEPTED", "", None, "accepted "])

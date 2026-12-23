@@ -50,8 +50,6 @@ A rejected, suspended or otherwise non-accepted disposition never produces files
   checked only for shape and ordering. The real gate is the `release-acceptance` environment's required reviewer and
   the owner's own review; this workflow adds no independent verification of who reviewed.
 - Only the owner can dispatch (actor and triggering actor), but that is an identity check, not an independence check.
-- **Consumer follow-up (FR-01 owner):** R4 binds the receipt to the acceptance `run_id` but does not compare
-  `run_attempt` against the run it verifies. A re-run of the same run id would produce a different attempt; the R4
-  check should compare it, or the producer should forbid re-runs.
+- R4 binds the receipt to the acceptance `run_id` and `run_attempt` (verified by `test_receipt_is_wrong_run_for_a_different_acceptance_run`).
 - Variable limits: lock, baseline and notes must each fit in 36 000 raw bytes; a larger baseline needs a different
   delivery mechanism (not designed here).
