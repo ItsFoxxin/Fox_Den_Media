@@ -1,3 +1,27 @@
+# Debian-source FFmpeg rebuilt WITHOUT librist (Issue #150, parent #76, owner decision 2026-12-22). Same signed Debian source package
+# (apt-get source verifies the archive signatures), only --enable-librist and the librist-dev build dependency are removed, version
+# suffix +fdm1. Removes librist4, libmbedcrypto16 (CVE-2026-115490/-116375) and libcjson1 from the runtime closure; package names,
+# codecs and every other configure option are unchanged. The runtime stage asserts the result and fails closed.
+FROM python:3.12.16-slim-trixie@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016 AS ffmpeg-builder
+RUN set -eux; \
+    sed 's/^Types: deb$/Types: deb-src/' /etc/apt/sources.list.d/debian.sources > /etc/apt/sources.list.d/debian-src.sources; \
+    apt-get -o Acquire::Retries=0 update; \
+    apt-get -o Acquire::Retries=0 install -y --no-install-recommends build-essential devscripts dpkg-dev fakeroot ca-certificates; \
+    apt-get -o Acquire::Retries=0 build-dep -y ffmpeg; \
+    mkdir /build /out; cd /build; \
+    apt-get -o Acquire::Retries=0 source ffmpeg; \
+    cd ffmpeg-*/; \
+    version="$(dpkg-parsechangelog -S Version)"; \
+    dpkg --compare-versions "$version" ge '7:7.1.6-0+deb13u1'; \
+    sed -i '/--enable-librist/d' debian/rules; \
+    sed -i '/librist-dev/d' debian/control; \
+    ! grep -n -i 'rist' debian/rules debian/control; \
+    dch --force-bad-version --newversion "${version}+fdm1" --distribution trixie 'Rebuild without librist (Fox Den Media Issue #150).'; \
+    DEB_BUILD_OPTIONS="nocheck nodoc noautodbgsym parallel=$(nproc)" dpkg-buildpackage -b -uc -us -j"$(nproc)"; \
+    cd /build; \
+    cp ffmpeg_*.deb libavcodec[0-9]*.deb libavdevice[0-9]*.deb libavfilter[0-9]*.deb libavformat[0-9]*.deb libavutil[0-9]*.deb libpostproc[0-9]*.deb libswresample[0-9]*.deb libswscale[0-9]*.deb /out/; \
+    ls -l /out
+
 FROM python:3.12.16-slim-trixie@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016
 ARG APP_UID=10001
 ARG APP_GID=10001
@@ -5,10 +29,11 @@ ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
 # Debian 13 Trixie (Issue #152, parent #76). Signed APT only (Signed-By debian-archive-keyring); every upgrade is narrow and fail closed:
 # the minimums are the reviewed fixed versions (OpenSSL CVE-2026-84782/-107494/-124709, zstd CVE-2026-124851, zlib CVE-2026-85091,
 # PAM CVE-2025-6020, glibc CVE-2026-136270, shadow CVE-2026-150246, util-linux 2.41.5). A stale mirror fails the build.
-RUN test "$APP_UID" -gt 0 && test "$APP_GID" -gt 0 \
+RUN --mount=type=bind,from=ffmpeg-builder,source=/out,target=/ffmpeg-debs \
+    test "$APP_UID" -gt 0 && test "$APP_GID" -gt 0 \
     && apt-get -o Acquire::Retries=0 update \
     && apt-get -o Acquire::Retries=0 install -y --no-install-recommends --only-upgrade apt libapt-pkg7.0 \
-    && apt-get install -y --no-install-recommends ffmpeg ca-certificates \
+    && apt-get install -y --no-install-recommends ca-certificates /ffmpeg-debs/*.deb \
     && apt-get -o Acquire::Retries=0 install -y --no-install-recommends --only-upgrade openssl libssl3t64 openssl-provider-legacy libpam0g libpam-modules libpam-modules-bin libpam-runtime libzstd1 zlib1g libc6 libc-bin login.defs passwd bsdutils libblkid1 libmount1 libsmartcols1 libuuid1 liblastlog2-2 mount util-linux util-linux-extra \
     && dpkg --compare-versions "$(dpkg-query -W -f='${Version}' apt)" ge '3.0.4' \
     && dpkg --compare-versions "$(dpkg-query -W -f='${Version}' libapt-pkg7.0)" ge '3.0.4' \
@@ -33,6 +58,9 @@ RUN test "$APP_UID" -gt 0 && test "$APP_GID" -gt 0 \
     && dpkg --compare-versions "$(dpkg-query -W -f='${Version}' liblastlog2-2)" ge '2.41.5-0+deb13u1' \
     && dpkg --compare-versions "$(dpkg-query -W -f='${Version}' mount)" ge '2.41.5-0+deb13u1' \
     && dpkg --compare-versions "$(dpkg-query -W -f='${Version}' util-linux)" ge '2.41.5-0+deb13u1' \
+    && dpkg --compare-versions "$(dpkg-query -W -f='${Version}' ffmpeg)" ge '7:7.1.6-0+deb13u1+fdm1' \
+    && test "$(dpkg-query -W -f='${Version}\n' ffmpeg libavformat61 libavcodec61 | grep -c -- '+fdm1$')" = 3 \
+    && ! { dpkg-query -W -f='${Package} ${Status}\n' 'librist*' 'libmbed*' 'libcjson*' 2>/dev/null | grep -q 'install ok installed'; } \
     && dpkg-query -W -f='installed-package ${Package} ${Version}\n' apt libapt-pkg7.0 openssl libssl3t64 openssl-provider-legacy libpam0g libpam-modules libpam-modules-bin libpam-runtime libzstd1 zlib1g libc6 libc-bin login.defs passwd bsdutils libblkid1 libmount1 libsmartcols1 libuuid1 liblastlog2-2 mount util-linux \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd -g "$APP_GID" foxden && useradd -u "$APP_UID" -g "$APP_GID" -M foxden
