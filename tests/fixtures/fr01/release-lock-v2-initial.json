@@ -1,0 +1,84 @@
+{
+  "compose_sha256": "02c84d7d69834a3a6e5a0b465b7f29d5ec5be628704de6f213602cb4a72f9b2c",
+  "images": {
+    "browser": {
+      "platform": "linux/amd64",
+      "platform_digest": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+      "ref": "docker.io/jlesage/firefox@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "source_sha": null
+    },
+    "gluetun": {
+      "platform": "linux/amd64",
+      "platform_digest": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+      "ref": "docker.io/qmcgaw/gluetun@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "source_sha": null
+    },
+    "jellyfin": {
+      "platform": "linux/amd64",
+      "platform_digest": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+      "ref": "docker.io/jellyfin/jellyfin@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "source_sha": null
+    },
+    "media": {
+      "platform": "linux/amd64",
+      "platform_digest": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+      "ref": "ghcr.io/itsfoxxin/fox-den-media-media@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "source_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    "music": {
+      "platform": "linux/amd64",
+      "platform_digest": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+      "ref": "ghcr.io/itsfoxxin/fox-den-media-music@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "source_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    "nginx": {
+      "platform": "linux/amd64",
+      "platform_digest": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+      "ref": "docker.io/library/nginx@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "source_sha": null
+    },
+    "portal": {
+      "platform": "linux/amd64",
+      "platform_digest": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+      "ref": "ghcr.io/itsfoxxin/fox-den-media-portal@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "source_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    "qbittorrent": {
+      "platform": "linux/amd64",
+      "platform_digest": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+      "ref": "lscr.io/linuxserver/qbittorrent@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "source_sha": null
+    }
+  },
+  "platform": "linux/amd64",
+  "profiles": [
+    "music",
+    "media",
+    "managed",
+    "browser",
+    "jellyfin"
+  ],
+  "publisher": {
+    "run_id": 12345,
+    "source_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "workflow": "ghcr-candidates.yml"
+  },
+  "rollback": {
+    "baseline_manifest_sha256": "fa3a5ffaa68085ff9354125e71dc98d1a78842935ec729d9c52f0edee7b6568b",
+    "target_type": "initial-operational-baseline"
+  },
+  "schema_version": 2,
+  "services": {
+    "download-browser": "browser",
+    "gluetun": "gluetun",
+    "ingress": "nginx",
+    "jellyfin": "jellyfin",
+    "media": "media",
+    "music": "music",
+    "music-worker": "music",
+    "portal": "portal",
+    "qbittorrent": "qbittorrent"
+  },
+  "source_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "version": "1.0.0"
+}
