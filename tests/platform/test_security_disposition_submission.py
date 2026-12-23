@@ -565,3 +565,46 @@ def test_workflow_never_logs_evidence_or_enables_tracing():
                       "echo \"$TRUST", "ACTIONS_STEP_DEBUG", "ACTIONS_RUNNER_DEBUG"):
         assert forbidden not in text, forbidden
     assert "continue-on-error" not in text
+
+
+# --- release-lock v2 consumer compatibility (FR-03, shared verifier) --------
+
+def lock_case(tmp_path, mutate):
+    case = base.case_factory(tmp_path)
+    mutate(case["lock"])
+    base.refresh(case)  # re-hash lock/context, re-sign the document
+    return case
+
+
+@pytest.mark.parametrize("rollback", [
+    {"target_type": "initial-operational-baseline", "baseline_manifest_sha256": "e" * 64},
+    {"target_type": "authenticated-release", "version": "0.9.9", "lock_sha256": "d" * 64},
+])
+def test_v2_lock_with_either_typed_rollback_target_passes_the_dry_run(tmp_path, rollback):
+    case = lock_case(tmp_path, lambda lock: lock.update(rollback=rollback))
+    out, _ = submit(case, tmp_path)
+    assert preverify(case, out)["decision"] == "pass"
+    assert v.load_json(case["root"] / "security/release-lock.json")["schema_version"] == 2
+
+
+@pytest.mark.parametrize("mutate", [
+    lambda lock: lock.update(schema_version=1),
+    lambda lock: lock.update(schema_version=True),
+    lambda lock: lock.update(schema_version=3),
+    lambda lock: lock.pop("rollback"),
+    lambda lock: lock.update(version="1.0.1"),
+])
+def test_v1_unknown_or_malformed_lock_fails_closed_before_attestation(tmp_path, mutate):
+    case = lock_case(tmp_path, mutate)
+    out, _ = submit(case, tmp_path)
+    with pytest.raises(v.DispositionError):
+        preverify(case, out)
+
+
+def test_document_bound_to_a_different_lock_is_rejected(tmp_path):
+    case = base.case_factory(tmp_path)
+    out, _ = submit(case, tmp_path)
+    case["lock"]["compose_sha256"] = "a" * 64
+    base.put(case["root"] / "security/release-lock.json", case["lock"])
+    with pytest.raises(v.DispositionError, match="Modified release lock"):
+        preverify(case, out)
