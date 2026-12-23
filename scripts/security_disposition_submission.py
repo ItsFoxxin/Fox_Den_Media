@@ -163,6 +163,10 @@ def receipt(directory: Path, *, bundle_sha256: str, source_sha: str,
             r3_run_id: int, scan_run_id: int, producer_actor: str, actor: str,
             run_id: int, run_attempt: int) -> dict:
     document = _load(directory, "dispositions.json")
+    if (not isinstance(document, dict)
+            or not isinstance(document.get("release_lock_sha256"), str)
+            or not isinstance(document.get("records"), list)):
+        raise SubmissionError("dispositions.json lacks release_lock_sha256 or records")
     digest = lambda name: "sha256:" + hashlib.sha256(  # noqa: E731
         (directory / name).read_bytes()).hexdigest()
     return {

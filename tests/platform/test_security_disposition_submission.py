@@ -608,3 +608,14 @@ def test_document_bound_to_a_different_lock_is_rejected(tmp_path):
     base.put(case["root"] / "security/release-lock.json", case["lock"])
     with pytest.raises(v.DispositionError, match="Modified release lock"):
         preverify(case, out)
+
+
+def test_receipt_rejects_document_missing_fields(tmp_path):
+    import pytest
+    from scripts import security_disposition_submission as sub
+    (tmp_path / "dispositions.json").write_text("{}")
+    (tmp_path / "signatures.json").write_text("{}")
+    with pytest.raises(sub.SubmissionError):
+        sub.receipt(tmp_path, bundle_sha256="0" * 64, source_sha="a" * 40,
+                    r3_run_id=1, scan_run_id=2, producer_actor="p", actor="q",
+                    run_id=3, run_attempt=1)
