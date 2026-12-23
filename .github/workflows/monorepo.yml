@@ -185,7 +185,9 @@ jobs:
     # Run isolated heavy checks only after required core tests and security gates pass.
     needs: [music, applications, audit, sast]
     runs-on: ubuntu-24.04
-    timeout-minutes: 35
+    # 35 min was exceeded once the root Restic metadata step (about 10 min) was added; measured run
+    # 14:35-15:11 UTC was cancelled at the limit. 60 leaves headroom without removing the limit.
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with: {persist-credentials: false}
@@ -207,6 +209,15 @@ jobs:
           FOXDEN_RESTIC_BINARY: /usr/bin/restic
           FOXDEN_REQUIRE_RESTIC: "1"
         run: python -m pytest tests/platform/test_restic_recovery_metadata.py -q -p no:cacheprovider -rs
+      - name: Restic metadata integration tests as root (genuine Restic, capability gate, disposable synthetic data only)
+        # Runs on the ephemeral runner VM (not Docker: overlayfs rejects POSIX ACLs), where euid 0,
+        # user/trusted.* xattrs, POSIX ACLs, special modes and ns timestamps must all be exercised.
+        # FOXDEN_REQUIRE_PRIVILEGED=1 turns any "not-exercised" capability skip into a failure.
+        env:
+          FOXDEN_RESTIC_BINARY: /usr/bin/restic
+          FOXDEN_REQUIRE_RESTIC: "1"
+          FOXDEN_REQUIRE_PRIVILEGED: "1"
+        run: sudo --preserve-env=FOXDEN_RESTIC_BINARY,FOXDEN_REQUIRE_RESTIC,FOXDEN_REQUIRE_PRIVILEGED "$(command -v python)" -m pytest tests/platform/test_restic_recovery_metadata.py -q -p no:cacheprovider -rs
       - name: Recovery metadata tests as root (privileged gate, disposable synthetic data only)
         env:
           FOXDEN_REQUIRE_PRIVILEGED: "1"
