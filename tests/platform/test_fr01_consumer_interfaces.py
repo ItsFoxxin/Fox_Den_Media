@@ -1,7 +1,7 @@
-"""FR-03 readiness: pins how today's consumers treat v2 locks, plus the shared accessor and CLI.
+"""FR-03 consumer interfaces: how consumers treat v1/v2 locks, plus the shared accessor and CLI.
 
-The `*_today_*` tests assert CURRENT consumer behaviour (schema-1 only). They exist so the
-consolidated consumer PR must flip them deliberately; PR #148 itself changes no consumer.
+The consolidated consumer PR flipped the former `*_today_*` pins deliberately: 1.0.0 consumers
+accept schema 2 only and refuse schema 1.
 """
 import json
 from pathlib import Path
@@ -27,7 +27,7 @@ def test_rollback_binding_accessor():
         c.rollback_binding({"version": "1.0.0"})
 
 
-def test_security_disposition_lock_coverage_today_rejects_v2_and_accepts_v1():
+def test_security_disposition_lock_coverage_accepts_v2_refuses_v1_for_1_0_0():
     from scripts.verify_security_dispositions import validate_lock_coverage
 
     def context(lock):
@@ -40,27 +40,38 @@ def test_security_disposition_lock_coverage_today_rejects_v2_and_accepts_v1():
         return {"source_sha": SRC, "r3_run_id": lock["publisher"]["run_id"], "images": images}
 
     v1 = make_lock()
-    validate_lock_coverage(v1, context(v1))  # schema 1 / 1.0.0 passes today
+    with pytest.raises(Exception):
+        validate_lock_coverage(v1, context(v1))  # schema 1 is refused for 1.0.0
     v2 = make_lock_v2()
-    with pytest.raises(Exception):  # FR-03 (consumer PR) must accept schema 2 here; v1 must then be refused for 1.0.0
-        validate_lock_coverage(v2, context(v2))
-    # Everything except schema_version and rollback is identical, so the change is confined to those two fields.
+    validate_lock_coverage(v2, context(v2))
     assert {k: v for k, v in v1.items() if k not in ("schema_version", "rollback")} == \
            {k: v for k, v in v2.items() if k not in ("schema_version", "rollback")}
 
 
-def test_release_publication_and_r4_today_hard_wire_schema_1_rollback_shape():
-    from scripts.r4_release_ready import validate_rollback
-    from scripts.release_lock import validate_lock
-    v2 = make_lock_v2()
-    with pytest.raises(Exception):
-        validate_lock(v2)  # r4 L450 calls the v1 verifier directly
-    report = {"schema_version": 1, "source_sha": SRC, "release_version": "1.0.0", "previous_version": "0.9.1",
-              "previous_lock_sha256": "d" * 64, "backup_manifest_sha256": "a" * 64,
-              "restore_report_sha256": "b" * 64, "acceptance_run_id": 5, "decision": "pass",
-              "evidence_url": "https://github.com/ItsFoxxin/Fox_Den_Media/actions/runs/5"}
-    with pytest.raises(Exception):
-        validate_rollback(report, v2, SRC, 5)  # indexes lock["rollback"]["version"]: absent in the initial target
+def test_r4_rollback_receipt_validation_and_v1_lock_refused():
+    from scripts.r4_release_ready import ReleaseEvidenceError, validate_rollback
+    lock = make_lock_v2(); lock_raw = lock_bytes(lock)
+    receipt = make_receipt(lock_raw, lock)
+    receipt["authenticated_by"]["run_id"] = 5
+    raw = receipt_bytes(receipt)
+    assert validate_rollback(raw, lock_raw, lock, SRC, 5, 1)["disposition"] == "accepted"
+    for bad_run, bad_src in ((6, SRC), (5, "b" * 40)):
+        with pytest.raises(ReleaseEvidenceError):
+            validate_rollback(raw, lock_raw, lock, bad_src, bad_run, 1)
+    rejected = dict(receipt, disposition="rejected")
+    with pytest.raises(ReleaseEvidenceError):
+        validate_rollback(receipt_bytes(rejected), lock_raw, lock, SRC, 5, 1)
+    with pytest.raises(ReleaseEvidenceError):
+        validate_rollback(raw, lock_raw + b" ", lock, SRC, 5, 1)  # lock bytes digest must match
+    legacy = {"schema_version": 1, "source_sha": SRC}  # old report shape
+    with pytest.raises(ReleaseEvidenceError):
+        validate_rollback(json.dumps(legacy).encode(), lock_raw, lock, SRC, 5, 1)
+    for attempt in (2, None, True):  # re-run of the acceptance run must not satisfy another attempt's receipt
+        with pytest.raises(ReleaseEvidenceError):
+            validate_rollback(raw, lock_raw, lock, SRC, 5, attempt)
+
+    with pytest.raises(c.ContractError):
+        c.verify_lock_bytes(lock_bytes(make_lock()))  # v1 lock for 1.0.0
 
 
 def _write(tmp_path):
