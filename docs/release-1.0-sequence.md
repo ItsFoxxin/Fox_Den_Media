@@ -45,7 +45,7 @@ Companion documents: [release checklist](release-1.0-checklist.md), [owner setup
 | Owner comments | On the approval issue: `FOX_DEN_SOURCE_PROMOTION_CONFIRMED <sha>`, `FOX_DEN_ROLLBACK_VERIFIED <sha> <baseline digest> <receipt sha256>`, and the signed first-release initialization comment | The acceptance receipt. All three must exist **before** R4 |
 | R4 | `ghcr-verify.yml` | Publisher, scan, review, security and acceptance run IDs; no undispositioned native security alerts |
 
-**Disposition limit.** A signed disposition status is only `FIXED` or `NOT_AFFECTED`, the exception ledger must be empty, and every HIGH and CRITICAL occurrence needs a record. There is no accepted-risk status. `NOT_AFFECTED` needs conclusive proof that the code is absent or cannot be reached; a compensating control or "no observed call" is refused. A disposition is bound to the candidate digests, so it can only be signed after R3 and A, and lasts at most 30 days.
+**Disposition limit.** A signed disposition status is only `FIXED` or `NOT_AFFECTED`, the exception ledger must be empty, and every HIGH and CRITICAL occurrence needs a record, and any `UNKNOWN`-severity finding fails the review outright. There is no accepted-risk status. `NOT_AFFECTED` needs conclusive proof that the code is absent or cannot be reached; a compensating control or "no observed call" is refused. A disposition is bound to the candidate digests, so it can only be signed after R3 and A, and lasts at most 30 days.
 
 ### 4. Publication
 
