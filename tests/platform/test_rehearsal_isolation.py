@@ -169,6 +169,68 @@ def test_i8_overlap_symlink_and_casefold(tmp_path):
     assert not ri.compute_overlaps({"dest": "/"}, {"role": prod}).ok  # filesystem root
 
 
+def _bind_mount(src, dst):
+    """Real bind mount, or skip when the environment cannot create one (needs CAP_SYS_ADMIN)."""
+    dst.mkdir(exist_ok=True)
+    proc = subprocess.run(["mount", "--bind", str(src), str(dst)], capture_output=True, text=True)
+    if proc.returncode != 0:
+        pytest.skip(f"bind mount not permitted here: {proc.stderr.strip()[:80]}")
+
+
+def test_i8_overlap_bind_mount_alias_real(tmp_path):
+    prod = tmp_path / "prod"
+    (prod / "data").mkdir(parents=True)
+    alias = tmp_path / "alias"
+    _bind_mount(prod, alias)
+    try:
+        assert ri.compute_overlaps({"dest": tmp_path / "other"}, {"role": prod}).ok  # control
+        for label, path, rel in (("eq", alias, "equal"), ("inside", alias / "data", "descendant"),
+                                 ("not-yet-created", alias / "data" / "new" / "deeper", "descendant")):
+            res = ri.compute_overlaps({"dest": path}, {"role": prod})
+            assert not res.ok and res.production_paths_reused and res.overlaps[0].relation == rel, label
+        # Exclusive (restore/rollback root) alias of production, and production as alias of rehearsal.
+        assert not ri.compute_overlaps({"dest": tmp_path / "other"}, {"role": prod}, {"restore": alias / "r"}).ok
+        assert not ri.compute_overlaps({"dest": alias}, {"role": prod / "data"}).ok
+    finally:
+        subprocess.run(["umount", str(alias)], capture_output=True)
+
+
+def test_i8_overlap_alias_identity_synthetic(tmp_path, monkeypatch):
+    """Portable negative test: model an alias by faking kernel identity (no mount privileges needed)."""
+    prod, alias, other = tmp_path / "prod", tmp_path / "alias", tmp_path / "other"
+    for d in (prod, alias, other):
+        d.mkdir()
+    real_stat = os.stat
+    fake = {str(prod): (7, 4242), str(alias): (7, 4242)}
+
+    def fake_stat(path, *a, **kw):
+        st = real_stat(path, *a, **kw)
+        key = os.fspath(path)
+        if key in fake:
+            return os.stat_result((st.st_mode, fake[key][1], fake[key][0], st.st_nlink, st.st_uid, st.st_gid,
+                                   st.st_size, 0, 0, 0))
+        return st
+
+    monkeypatch.setattr(ri.os, "stat", fake_stat)
+    assert not ri.compute_overlaps({"dest": alias / "x"}, {"role": prod}).ok
+    assert ri.compute_overlaps({"dest": other / "x"}, {"role": prod}).ok
+
+
+def test_i8_overlap_unidentifiable_path_fails_closed(tmp_path, monkeypatch):
+    prod = tmp_path / "prod"
+    prod.mkdir()
+    real_stat = os.stat
+
+    def deny(path, *a, **kw):
+        if os.fspath(path) == str(prod):
+            raise PermissionError("denied")
+        return real_stat(path, *a, **kw)
+
+    monkeypatch.setattr(ri.os, "stat", deny)
+    with pytest.raises(IsolationError):
+        ri.compute_overlaps({"dest": tmp_path / "rehearsal"}, {"role": prod})
+
+
 def test_i8_overlap_exclusive_paths(tmp_path):
     reh, prod = tmp_path / "reh", tmp_path / "prod"
     paths = {"archive": tmp_path / "backup", "report": tmp_path / "report.json",
