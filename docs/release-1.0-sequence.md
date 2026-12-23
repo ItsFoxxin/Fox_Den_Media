@@ -1,0 +1,68 @@
+# 1.0.0 release sequence
+
+**Status:** explanatory, written against `dev` `0fc6690` (0.14.1). It authorizes nothing and adds no gate. It puts the existing gates in the order the workflows and verifiers require. Where it disagrees with a workflow or verifier, the source wins. Every step that changes GitHub settings, `main`, a registry, a Release or the NAS needs the owner's separate approval. 1.0.0 is **NO-GO**.
+
+Companion documents: [release checklist](release-1.0-checklist.md), [owner setup](owner-release-infrastructure-setup.md), [NAS campaign](nas-consolidated-campaign.md), [attended execution plan](nas-attended-execution-plan.md), [R5 publication](release-publication-r5.md).
+
+## NAS terminology
+
+| Term | Meaning | State |
+| --- | --- | --- |
+| **S0 to S3** | The current NAS acceptance campaign: remote preparation, baseline and recovery, function and exposure, disruption and readiness | Defined; nothing run |
+| **Packages 4 to 6** | The owner's earlier label. No repository document defines their contents, so they cannot be mapped case by case | NO-GO. S0 to S3 do not replace, execute or unblock them |
+| **P1 to P6** in older private test matrices | Preconditions (freeze, restore privilege, image disposition, clean checkout), not sessions | Covered by the campaign's prerequisites; use S0 to S3 from now on |
+| Production cut-over | Release checklist sections 3 and 4 | Separate approval, after publication |
+
+## Sequence
+
+### 1. Before promotion (on `dev`)
+
+1. Finish engineering. Set `VERSION=1.0.0` and the matching README, Compose, Media version and changelog.
+2. Freeze an exact SHA with required checks green (S0).
+3. Run NAS sessions S1, S2 and S3 against that SHA with locally built test images. Final GHCR digests do not exist yet and are not required here.
+4. Record the finalized operational baseline: independent review first, then owner acceptance.
+5. Provision what later stages need: pinned keys (`security/disposition-owner-keys.json` must be on the promoted source), environments, tag rulesets, immutable releases, read-only tokens.
+6. Sign the source-bound readiness report.
+
+### 2. Source promotion
+
+1. Owner approves `dev` to `main`. Review the exact diff and preserve `main`-only changes.
+2. Verify required checks on the resulting `main` SHA. If it differs materially from the tested SHA, repeat the affected NAS cases.
+3. Workflows can be dispatched only from `main`, so every later stage needs them there.
+
+### 3. Candidates and authenticated evidence (all on the same `main` SHA)
+
+| Order | Step | Needs |
+| --- | --- | --- |
+| R3 | `ghcr-candidates.yml` builds and attests Portal, Music and Media once | Approval issue with `GHCR-CANDIDATE-GO <sha>` |
+| Lock | Owner runs `scripts.release_lock_producer` offline (schema 2) | R3 evidence, reviewed upstream pins, baseline digest, rendered Compose |
+| A | `trivy-digest-security.yml`, `stage=collect` | R3 run ID, lock and rendered Compose variables |
+| Review | Reviewer prepares and signs dispositions offline | Reviewer identity and a signing helper (none exists yet) |
+| SEC-SUB | Submission workflow (draft PR #147, not on `dev`) | Lifecycle record issued |
+| B | `security-disposition-review.yml` | A and SEC-SUB |
+| C | `trivy-digest-security.yml`, `stage=finalize` | A and B run IDs |
+| Acceptance | `release-acceptance.yml` with `disposition=accepted` | Baseline owner acceptance at most 24 h old |
+| Owner comments | On the approval issue: `FOX_DEN_SOURCE_PROMOTION_CONFIRMED <sha>`, `FOX_DEN_ROLLBACK_VERIFIED <sha> <baseline digest> <receipt sha256>`, and the signed first-release initialization comment | The acceptance receipt. All three must exist **before** R4 |
+| R4 | `ghcr-verify.yml` | Publisher, scan, review, security and acceptance run IDs; no undispositioned native security alerts |
+
+**Disposition limit.** A signed disposition status is only `FIXED` or `NOT_AFFECTED`, the exception ledger must be empty, and every HIGH and CRITICAL occurrence needs a record. There is no accepted-risk status. `NOT_AFFECTED` needs conclusive proof that the code is absent or cannot be reached; a compensating control or "no observed call" is refused. A disposition is bound to the candidate digests, so it can only be signed after R3 and A, and lasts at most 30 days.
+
+### 4. Publication
+
+1. Close issue #18 and every other open `release-blocker` issue. Some (for example #83) can only be closed on evidence from stage 3. The approval issue must stay open and must not carry that label.
+2. R5 `release-publish.yml` with `publish=false` (preflight).
+3. R5 with `publish=true`: the `release-publication` environment approval and the run-bound `APPROVE_FOXDEN_RELEASE_V2` comment. The signed initialization document must still be within its 24 h window.
+4. Disarm variables and revoke the temporary tokens.
+
+### 5. Production cut-over
+
+A new independent production GO bound to the release-lock digest, NAS target, operator and maintenance window, then release checklist sections 3 and 4. Publication grants no NAS access.
+
+## Time limits
+
+| Item | Limit |
+| --- | --- |
+| Lifecycle record | 24 h; every stage re-checks it |
+| Baseline owner acceptance to acceptance run | 24 h |
+| Signed initialization document | 24 h, covering both R4 and R5 |
+| Signed disposition review | 30 days |
