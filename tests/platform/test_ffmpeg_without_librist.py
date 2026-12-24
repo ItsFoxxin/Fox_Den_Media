@@ -37,7 +37,13 @@ def test_runtime_guards_fail_closed(path):
 @pytest.mark.parametrize("path", FILES)
 def test_builder_changes_only_librist(path):
     stage = builder((ROOT / path).read_text())
-    assert "apt-get -o Acquire::Retries=0 source ffmpeg" in stage
+    assert "apt-get -o Acquire::Retries=3 source ffmpeg" in stage
+    # Issue #170: every builder download retries transient mirror errors, a bounded number of times.
+    assert re.findall(r"apt-get (?:-o Acquire::Retries=(\d+) )?(?:update|install|build-dep|source)\b", stage) == ["3"] * 4
+    # CVE-2026-109518: retries are only safe on the fixed APT, so the stage must assert it before the first download.
+    for package in ("apt", "libapt-pkg7.0"):
+        guard = f"""dpkg --compare-versions "$(dpkg-query -W -f='${{Version}}' {package})" ge '3.0.4'; \\"""
+        assert stage.index(guard) < stage.index("apt-get ")
     assert "sed -i -e '/--enable-librist/d' -e 's/--enable-\\(libxml2\\|libbluray\\|librsvg\\|sdl2\\|opengl\\)\\b/--disable-\\1/' debian/rules" in stage
     assert "-e '/^ librist-dev/d' -e '/^ libxml2-dev/d' -e '/^ libbluray-dev/d' -e '/^ librsvg2-dev/d' -e '/^ libsdl2-dev/d' -e '/^ libgl-dev/d' debian/control" in stage
     assert "! grep -n -i -E 'enable-(librist|libxml2|libbluray|librsvg|sdl2|opengl)' debian/rules" in stage
