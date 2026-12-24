@@ -1,24 +1,31 @@
 # syntax=docker/dockerfile:1
 
-# Debian-source FFmpeg rebuilt WITHOUT librist (Issue #150, parent #76, owner decision 2026-12-22). Same signed Debian source package
-# (apt-get source verifies the archive signatures), only --enable-librist and the librist-dev build dependency are removed, version
-# suffix +fdm1. Removes librist4, libmbedcrypto16 (CVE-2026-115490/-116375) and libcjson1 from the runtime closure; package names,
-# codecs and every other configure option are unchanged. The runtime stage asserts the result and fails closed.
+# Debian-source FFmpeg rebuilt WITHOUT librist (Issue #150) and WITHOUT libxml2, libbluray, librsvg, SDL2 and OpenGL (Issue #76,
+# CVE-2026-6653). Same signed Debian source package (apt-get source verifies the archive signatures); only those configure flags
+# and their -dev build dependencies are removed, version suffix +fdm1. Removes librist4, libmbedcrypto16 (CVE-2026-115490/-116375),
+# libcjson1, libxml2 and everything only they pulled in (librsvg2, libbluray2, libsdl2, mesa/libllvm19, gdk-pixbuf, shared-mime-info)
+# from the runtime closure; package names and every audio/video codec, demuxer, muxer and protocol the applications use are
+# unchanged. Dropped: DASH/IMF demuxers (XML), SVG decoder, bluray protocol, SDL/OpenGL output devices. The runtime stage asserts
+# the result and fails closed.
 FROM python:3.12.16-slim-trixie@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016 AS ffmpeg-builder
 RUN set -eux; \
     sed 's/^Types: deb$/Types: deb-src/' /etc/apt/sources.list.d/debian.sources > /etc/apt/sources.list.d/debian-src.sources; \
-    apt-get -o Acquire::Retries=0 update; \
-    apt-get -o Acquire::Retries=0 install -y --no-install-recommends build-essential devscripts dpkg-dev fakeroot ca-certificates; \
-    apt-get -o Acquire::Retries=0 build-dep -y ffmpeg; \
+    dpkg-query -W -f='builder-package ${Package} ${Version}\n' apt libapt-pkg7.0; \
+    dpkg --compare-versions "$(dpkg-query -W -f='${Version}' apt)" ge '3.0.4'; \
+    dpkg --compare-versions "$(dpkg-query -W -f='${Version}' libapt-pkg7.0)" ge '3.0.4'; \
+    apt-get -o Acquire::Retries=3 update; \
+    apt-get -o Acquire::Retries=3 install -y --no-install-recommends build-essential devscripts dpkg-dev fakeroot ca-certificates; \
+    apt-get -o Acquire::Retries=3 build-dep -y ffmpeg; \
     mkdir /build /out; cd /build; \
-    apt-get -o Acquire::Retries=0 source ffmpeg; \
+    apt-get -o Acquire::Retries=3 source ffmpeg; \
     cd ffmpeg-*/; \
     version="$(dpkg-parsechangelog -S Version)"; \
     dpkg --compare-versions "$version" ge '7:7.1.6-0+deb13u1'; \
-    sed -i '/--enable-librist/d' debian/rules; \
-    sed -i '/librist-dev/d' debian/control; \
-    ! grep -n -i 'rist' debian/rules debian/control; \
-    dch --force-bad-version --newversion "${version}+fdm1" --distribution trixie 'Rebuild without librist (Fox Den Media Issue #150).'; \
+    sed -i -e '/--enable-librist/d' -e 's/--enable-\(libxml2\|libbluray\|librsvg\|sdl2\|opengl\)\b/--disable-\1/' debian/rules; \
+    sed -i -e '/^ librist-dev/d' -e '/^ libxml2-dev/d' -e '/^ libbluray-dev/d' -e '/^ librsvg2-dev/d' -e '/^ libsdl2-dev/d' -e '/^ libgl-dev/d' debian/control; \
+    ! grep -n -i -E 'enable-(librist|libxml2|libbluray|librsvg|sdl2|opengl)' debian/rules; \
+    ! grep -n -i -E '^ (librist|libxml2|libbluray|librsvg2|libsdl2|libgl)-dev' debian/control; \
+    dch --force-bad-version --newversion "${version}+fdm1" --distribution trixie 'Rebuild without librist, libxml2, libbluray, librsvg, sdl2 and opengl (Fox Den Media Issues #150, #76).'; \
     DEB_BUILD_OPTIONS="nocheck nodoc noautodbgsym parallel=$(nproc)" dpkg-buildpackage -b -uc -us -j"$(nproc)"; \
     cd /build; \
     cp ffmpeg_*.deb libavcodec[0-9]*.deb libavdevice[0-9]*.deb libavfilter[0-9]*.deb libavformat[0-9]*.deb libavutil[0-9]*.deb libpostproc[0-9]*.deb libswresample[0-9]*.deb libswscale[0-9]*.deb /out/; \
@@ -72,7 +79,7 @@ RUN --mount=type=bind,from=ffmpeg-builder,source=/out,target=/ffmpeg-debs \
     && dpkg --compare-versions "$(dpkg-query -W -f='${Version}' util-linux)" ge '2.41.5-0+deb13u1' \
     && dpkg --compare-versions "$(dpkg-query -W -f='${Version}' ffmpeg)" ge '7:7.1.6-0+deb13u1+fdm1' \
     && test "$(dpkg-query -W -f='${Version}\n' ffmpeg libavformat61 libavcodec61 | grep -c -- '+fdm1$')" = 3 \
-    && ! { dpkg-query -W -f='${Package} ${Status}\n' 'librist*' 'libmbed*' 'libcjson*' 2>/dev/null | grep -q 'install ok installed'; } \
+    && ! { dpkg-query -W -f='${Package} ${Status}\n' 'librist*' 'libmbed*' 'libcjson*' 'libxml2*' 'libbluray*' 'librsvg*' 'libsdl2*' 'libllvm*' 2>/dev/null | grep -q 'install ok installed'; } \
     && dpkg-query -W -f='installed-package ${Package} ${Version}\n' apt libapt-pkg7.0 openssl libssl3t64 openssl-provider-legacy libpam0g libpam-modules libpam-modules-bin libpam-runtime libzstd1 zlib1g libc6 libc-bin login.defs passwd bsdutils libblkid1 libmount1 libsmartcols1 libuuid1 liblastlog2-2 mount util-linux \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --gid "${APP_GID}" foxden \
