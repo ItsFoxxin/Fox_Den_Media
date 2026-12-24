@@ -1,6 +1,6 @@
 # 1.0.0 release sequence
 
-**Status:** explanatory, written against `dev` `d581a7f` (0.14.1). It authorizes nothing and adds no gate. It puts the existing gates in the order the workflows and verifiers require. Where it disagrees with a workflow or verifier, the source wins. Every step that changes GitHub settings, `main`, a registry, a Release or the NAS needs the owner's separate approval. 1.0.0 is **NO-GO**.
+**Status:** explanatory, written against `dev` `ed4cac0` (0.15.0). It authorizes nothing and adds no gate. It puts the existing gates in the order the workflows and verifiers require. Where it disagrees with a workflow or verifier, the source wins. Every step that changes GitHub settings, `main`, a registry, a Release or the NAS needs the owner's separate approval. 1.0.0 is **NO-GO**.
 
 Companion documents: [release checklist](release-1.0-checklist.md), [owner setup](owner-release-infrastructure-setup.md), [NAS campaign](nas-consolidated-campaign.md), [attended execution plan](nas-attended-execution-plan.md), [R5 publication](release-publication-r5.md).
 
@@ -56,6 +56,8 @@ Companion documents: [release checklist](release-1.0-checklist.md), [owner setup
 4. Disarm variables and revoke the temporary tokens.
 
 ### 5. Production cut-over
+
+Rollback is checked twice. R4 verifies the acceptance receipt against the lock's rollback target (`initial-operational-baseline` for 1.0.0) and the owner's `FOX_DEN_ROLLBACK_VERIFIED` comment. Production rollback itself is the rehearsed procedure (S3 H01) run during the maintenance window, and failing it means stop and restore, not continue.
 
 A new independent production GO bound to the release-lock digest, NAS target, operator and maintenance window, then release checklist sections 3 and 4. Publication grants no NAS access.
 
