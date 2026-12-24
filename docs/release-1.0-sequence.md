@@ -1,6 +1,6 @@
 # 1.0.0 release sequence
 
-**Status:** explanatory, written against `dev` `ed4cac0` (0.15.0). It authorizes nothing and adds no gate. It puts the existing gates in the order the workflows and verifiers require. Where it disagrees with a workflow or verifier, the source wins. Every step that changes GitHub settings, `main`, a registry, a Release or the NAS needs the owner's separate approval. 1.0.0 is **NO-GO**.
+**Status:** explanatory, written against `dev` `41aa2aa` (0.15.0). It authorizes nothing and adds no gate. It puts the existing gates in the order the workflows and verifiers require. Where it disagrees with a workflow or verifier, the source wins. Every step that changes GitHub settings, `main`, a registry, a Release or the NAS needs the owner's separate approval. 1.0.0 is **NO-GO**.
 
 Companion documents: [release checklist](release-1.0-checklist.md), [owner setup](owner-release-infrastructure-setup.md), [NAS campaign](nas-consolidated-campaign.md), [attended execution plan](nas-attended-execution-plan.md), [R5 publication](release-publication-r5.md).
 
