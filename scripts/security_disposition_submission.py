@@ -37,6 +37,9 @@ RECEIPT_KIND = "foxden.security-disposition-submission.v1"
 ARTIFACT_NAME = "security-disposition-submission-v1"
 SUBMISSION_WORKFLOW = ".github/workflows/security-disposition-submission.yml"
 REQUIRED_FILES = ("dispositions.json", "signatures.json")
+# Owner-signed residual-risk authorization envelope: present exactly when a
+# RESIDUAL_RISK record exists (the policy itself is never submitted; it is pinned).
+RESIDUAL_FILE = "residual-risk-authorization.json"
 MAX_BUNDLE_BYTES = 32 * 1024 * 1024
 MAX_FILE_BYTES = 1024 * 1024
 MAX_FILES = 4000
@@ -80,7 +83,8 @@ def unpack(bundle_path: Path, expected_sha256: str, output: Path) -> dict:
     decoded: dict[str, bytes] = {}
     for name, encoded in files.items():
         require(type(name) is str and
-                (name in REQUIRED_FILES or bool(v.PROOF.fullmatch(name))),
+                (name in REQUIRED_FILES or name == RESIDUAL_FILE or
+                 bool(v.PROOF.fullmatch(name))),
                 "Unexpected bundle path")
         require(type(encoded) is str, "Invalid bundle file encoding")
         try:
@@ -140,8 +144,17 @@ def validate(directory: Path, trust: dict, *, actor: str, triggering_actor: str,
                for p in directory.rglob("*") if p.is_file() or p.is_symlink()}
     require(all(not p.is_symlink() for p in directory.rglob("*")),
             "Symlink in submission")
-    require(present - set(REQUIRED_FILES) == referenced,
+    has_residual = any(type(r) is dict and r.get("status") == v.RESIDUAL_STATUS
+                       for r in records)
+    require((RESIDUAL_FILE in present) == has_residual,
+            "Residual risk authorization must be present exactly when residual records exist")
+    require(present - set(REQUIRED_FILES) - {RESIDUAL_FILE} == referenced,
             "Proof files do not exactly match the signed records")
+    if has_residual:
+        try:
+            v.split_residual_envelope(_load(directory, RESIDUAL_FILE))
+        except v.DispositionError as exc:
+            raise SubmissionError(str(exc)) from exc
     try:
         reviewers, owner = v.validate_trust(trust)
     except v.DispositionError as exc:
@@ -169,7 +182,11 @@ def receipt(directory: Path, *, bundle_sha256: str, source_sha: str,
         raise SubmissionError("dispositions.json lacks release_lock_sha256 or records")
     digest = lambda name: "sha256:" + hashlib.sha256(  # noqa: E731
         (directory / name).read_bytes()).hexdigest()
+    extra = {}
+    if (directory / RESIDUAL_FILE).is_file():
+        extra["residual_authorization_raw_sha256"] = digest(RESIDUAL_FILE)
     return {
+        **extra,
         "schema_version": 1, "kind": RECEIPT_KIND,
         "repository": v.REPOSITORY, "workflow": SUBMISSION_WORKFLOW,
         "source_sha": source_sha, "r3_run_id": r3_run_id,

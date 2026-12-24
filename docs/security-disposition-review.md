@@ -80,4 +80,11 @@ Current owner-managed blockers: verify protected environment settings, approved 
 - Limits (policy, capped by the verifier): acceptance at most 30 days and not past the review expiry, reassessment at most 14 days after issue, at most 100 records. Once `reassess_by` passes the review fails, and the attested result expires at the earliest `reassess_by`.
 - No status exists for blanket acceptance, `exceptions` stay empty, and the policy can only list HIGH and/or UNKNOWN.
 
-Downstream readers (`ghcr_digest_security.py`, `release_publication.py`, the JSON schema) still accept only FIXED/NOT_AFFECTED and so reject such a package until a separately approved change teaches them the new status. Design and open questions: `research/issue-76/verifier-residual-risk-policy-design-2026-12-24.md` in the project files.
+Result and carriage (still inactive, nothing passes the new flags in any workflow):
+- `disposition-verification.json` gains a `residual_risk` object (`count`, `policy_sha256`, `authorization_sha256`, `earliest_reassess_by`) only when residual records exist; `expires_at` stays the review expiry. Without residual records the result is byte-for-byte what it was.
+- Producer C (`ghcr_digest_security.final_v2_contract`) re-derives eligibility from the original Trivy report (HIGH/UNKNOWN only, no `FixedVersion`, no-fix status) and requires the result's count to match the records.
+- R4 (`r4_release_ready`) takes the pinned policy from the authenticated source commit (`security/residual-risk-policy.json`, `residual_policy_path`) and the owner-signed envelope `review/residual-risk-authorization.json` from review artifact B, re-verifies both with the verifier, and carries them as `integration/residual-risk-policy.json` and `integration/residual-risk-authorization.json` in the signed file map (exactly when residual records exist).
+- R5 (`release_publication`) checks the bundle binding statically and re-runs the verifier at publication, requiring the bundled policy to equal the one pinned at the source commit. A passed `earliest_reassess_by` blocks publication.
+- SEC-SUB accepts `residual-risk-authorization.json` exactly when residual records exist. Schemas: `docs/residual-risk-v1.schema.json`; `RESIDUAL_RISK` added to the status enum.
+
+Workflows are not changed: activation needs the owner to pin the policy file and a reviewed workflow change that passes it. Design and open questions: `research/issue-76/verifier-residual-risk-policy-design-2026-12-24.md` in the project files.

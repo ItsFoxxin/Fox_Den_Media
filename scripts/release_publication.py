@@ -52,6 +52,12 @@ RESULT_FIELDS = {"schema_version", "decision", "disposition_document_sha256",
                  "lifecycle_sha256", "source_sha", "release_lock_sha256",
                  "r3_run_id", "scan_run_id", "reviewed_at", "expires_at",
                  "cleared_finding_count", "image_count"}
+RESULT_FIELDS_RESIDUAL = RESULT_FIELDS | {"residual_risk"}
+RESIDUAL_RESULT_FIELDS = {"count", "policy_sha256", "authorization_sha256",
+                          "earliest_reassess_by"}
+RESIDUAL_POLICY_PATH = "security/residual-risk-policy.json"
+RESIDUAL_BUNDLE_FILES = ("integration/residual-risk-policy.json",
+                         "integration/residual-risk-authorization.json")
 OWNER_STATE_VARIABLES = ("SECURITY_DISPOSITION_TRUST_B64",
                          "SECURITY_DISPOSITION_LIFECYCLE_B64",
                          "SECURITY_DISPOSITION_LIFECYCLE_SIG_B64",
@@ -324,7 +330,13 @@ def validate_disposition_bundle(root: Path, verification: dict,
     require(required <= names, "Missing signed disposition-review input files")
     output_path = safe_file(root, "integration/disposition-verification.json")
     result = read_json(output_path)
-    require(set(result) == RESULT_FIELDS and result["schema_version"] == 1
+    document = read_json(safe_file(root, "integration/security-dispositions.json"))
+    records_value = document.get("records") if isinstance(document, dict) else None
+    residual_records = [r for r in records_value
+                        if isinstance(r, dict) and r.get("status") == "RESIDUAL_RISK"
+                        ] if isinstance(records_value, list) else []
+    require(set(result) == (RESULT_FIELDS_RESIDUAL if residual_records else RESULT_FIELDS)
+            and result["schema_version"] == 1
             and result["decision"] == "pass"
             and type(result["cleared_finding_count"]) is int
             and result["cleared_finding_count"] >= 0
@@ -333,7 +345,6 @@ def validate_disposition_bundle(root: Path, verification: dict,
             "Unrecognized or incomplete independent disposition result")
     require(binding["verification_sha256"] == "sha256:" + hash_file(output_path),
             "Wrong raw signed independent review result hash")
-    document = read_json(safe_file(root, "integration/security-dispositions.json"))
     require(set(document) == {"schema_version", "repository", "source_sha",
              "producer_actor", "release_lock_sha256", "r3_run_id",
              "scan_run_id", "created_at", "reviewed_at", "expires_at",
@@ -376,7 +387,8 @@ def validate_disposition_bundle(root: Path, verification: dict,
         require(isinstance(record, dict)
                 and set(record) == {"status", "subject", "proof_path",
                                    "proof_sha256", "reviewer_id"}
-                and record["status"] in ("FIXED", "NOT_AFFECTED")
+                and record["status"] in (("FIXED", "NOT_AFFECTED", "RESIDUAL_RISK")
+                                         if residual_records else ("FIXED", "NOT_AFFECTED"))
                 and isinstance(record["proof_path"], str),
                 "Unsupported independent disposition record")
         match = REVIEW_PROOF.fullmatch(record["proof_path"])
@@ -393,6 +405,28 @@ def validate_disposition_bundle(root: Path, verification: dict,
             "Unexpected or missing original signed disposition proof")
     require(result["cleared_finding_count"] == len(document["records"]),
             "Reviewed severe finding count does not match signed records")
+    present_residual = {n for n in names if n in RESIDUAL_BUNDLE_FILES}
+    if residual_records:
+        require(present_residual == set(RESIDUAL_BUNDLE_FILES),
+                "Residual risk evidence missing from the signed file map")
+        policy = read_json(safe_file(root, RESIDUAL_BUNDLE_FILES[0]))
+        envelope = read_json(safe_file(root, RESIDUAL_BUNDLE_FILES[1]))
+        claim = result["residual_risk"]
+        require(set(envelope) == {"schema_version", "authorization", "signature_base64"}
+                and envelope["schema_version"] == 1
+                and isinstance(envelope["authorization"], dict)
+                and isinstance(envelope["signature_base64"], str)
+                and isinstance(claim, dict) and set(claim) == RESIDUAL_RESULT_FIELDS
+                and claim["count"] == len(residual_records)
+                and claim["policy_sha256"] == canonical_hash(policy)
+                and claim["authorization_sha256"] == canonical_hash(envelope["authorization"])
+                and envelope["authorization"].get("disposition_document_sha256") == doc_hash,
+                "Residual risk result is not bound to the signed policy and authorization")
+        require(now < utc_instant(claim["earliest_reassess_by"]),
+                "Residual risk reassessment is overdue")
+    else:
+        require(not present_residual and "residual_risk" not in result,
+                "Residual risk evidence without residual risk records")
     contract = read_json(safe_file(root, "security-contract.json"))
     contract_binding = contract.get("disposition_review")
     require(type(contract.get("schema_version")) is int
@@ -877,6 +911,16 @@ def source_key_policy(source_sha: str) -> bytes:
     return raw.stdout
 
 
+def source_residual_policy(source_sha: str) -> bytes:
+    """Pinned residual-risk policy from the authenticated source commit (git object)."""
+    require(valid_sha(source_sha), "Invalid residual policy source commit")
+    raw = subprocess.run(["git", "show", source_sha + ":" + RESIDUAL_POLICY_PATH],
+                         capture_output=True, check=False, env=child_environment())
+    require(raw.returncode == 0 and 0 < len(raw.stdout) < 1024 * 1024,
+            "Pinned residual risk policy unavailable at source commit")
+    return raw.stdout
+
+
 def lifecycle_ledger_snapshot() -> dict:
     """Complete independent lifecycle ledger snapshot; fails closed."""
     return fetch_lifecycle_ledger(REPOSITORY, api=api)
@@ -1012,6 +1056,22 @@ def revalidate_current_dispositions(root: Path, summary: dict,
             shutil.copyfile(safe_file(
                 root, "integration/disposition-proof-" + match.group(1) + ".json"),
                 review / record["proof_path"])
+        residual_args: list[str] = []
+        residual_active = any(r.get("status") == "RESIDUAL_RISK"
+                              for r in document["records"])
+        if residual_active:
+            # The bundle copy must be byte-identical to the policy pinned in
+            # protected source; the policy never comes from downloaded evidence.
+            pinned = source_residual_policy(source_sha)
+            require(safe_file(root, RESIDUAL_BUNDLE_FILES[0]).read_bytes() == pinned,
+                    "Bundled residual risk policy differs from the pinned source policy")
+            (review / "residual-risk-policy.json").write_bytes(pinned)
+            shutil.copyfile(safe_file(root, RESIDUAL_BUNDLE_FILES[1]),
+                            review / "residual-risk-authorization.json")
+            residual_args = [
+                "--residual-risk-policy", str(review / "residual-risk-policy.json"),
+                "--residual-risk-authorization",
+                str(review / "residual-risk-authorization.json")]
         (review / "trust.json").write_bytes(
             state["SECURITY_DISPOSITION_TRUST_B64"])
         (review / "lifecycle.json").write_bytes(
@@ -1042,12 +1102,13 @@ def revalidate_current_dispositions(root: Path, summary: dict,
             "--expected-r3-run-id", str(document["r3_run_id"]),
             "--expected-scan-run-id", str(scan_id),
             "--expected-producer-actor", document["producer_actor"],
-            "--output", str(output),
+            "--output", str(output), *residual_args,
         ])
         current = read_json(safe_file(staging, "current-verification.json"))
         prior = disposition["result"]
-        require(set(current) == RESULT_FIELDS and current["decision"] == "pass"
-                and all(current[key] == prior[key] for key in RESULT_FIELDS -
+        result_fields = RESULT_FIELDS_RESIDUAL if residual_active else RESULT_FIELDS
+        require(set(current) == result_fields and current["decision"] == "pass"
+                and all(current[key] == prior[key] for key in result_fields -
                         {"lifecycle_sha256"})
                 and current["lifecycle_sha256"] != "" and
                 re.fullmatch(r"sha256:[0-9a-f]{64}",

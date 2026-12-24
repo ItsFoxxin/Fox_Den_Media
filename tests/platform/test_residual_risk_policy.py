@@ -124,11 +124,14 @@ def test_authorized_unfixed_finding_passes(tmp_path, severity):
     c = build(tmp_path, severity)
     result = run(c)
     assert result["decision"] == "pass"
-    assert result["residual_risk_count"] == 1
     assert result["cleared_finding_count"] == 1
-    # The attested result expires at the mandatory reassessment, not the review.
-    assert result["expires_at"] == utc(NOW + timedelta(days=7))
-    assert result["expires_at"] < c["doc"]["expires_at"]
+    # The review's own expiry is unchanged; the reassessment deadline, policy and
+    # authorization identities are carried explicitly in the attested result.
+    assert result["expires_at"] == c["doc"]["expires_at"]
+    assert result["residual_risk"] == {
+        "count": 1, "policy_sha256": v.canonical_digest(c["policy"]),
+        "authorization_sha256": v.canonical_digest(c["auth"]),
+        "earliest_reassess_by": utc(NOW + timedelta(days=7))}
 
 
 @pytest.mark.parametrize("status,basis", [
@@ -255,33 +258,40 @@ def test_authorization_without_policy_is_rejected(tmp_path):
 
 # --------------------------------------------------------------- authorization
 
-@pytest.mark.parametrize("name,mutate", [
-    ("doc_hash", lambda a: a.update(disposition_document_sha256="sha256:" + "0" * 64)),
-    ("policy_hash", lambda a: a.update(policy_sha256="sha256:" + "0" * 64)),
-    ("source", lambda a: a.update(source_sha="f" * 40)),
-    ("lock", lambda a: a.update(release_lock_sha256="sha256:" + "0" * 64)),
-    ("r3", lambda a: a.update(r3_run_id=999)),
-    ("scan", lambda a: a.update(scan_run_id=999)),
-    ("repo", lambda a: a.update(repository="example/other")),
-    ("purpose", lambda a: a.update(purpose="other")),
-    ("schema", lambda a: a.update(schema_version=True)),
-    ("extra_key", lambda a: a.update(blanket=True)),
-    ("finding_hash", lambda a: a["findings"][0].update(finding_sha256="sha256:" + "0" * 64)),
-    ("manifest", lambda a: a["findings"][0].update(manifest_digest="sha256:" + "0" * 64)),
-    ("platform", lambda a: a["findings"][0].update(platform_digest="sha256:" + "0" * 64)),
-    ("proof_hash", lambda a: a["findings"][0].update(proof_sha256="sha256:" + "0" * 64)),
-    ("severity", lambda a: a["findings"][0].update(severity="UNKNOWN")),
-    ("index", lambda a: a["findings"][0].update(vulnerability_index=1)),
-    ("extra_item_key", lambda a: a["findings"][0].update(all=True)),
-    ("empty", lambda a: a.update(findings=[])),
-    ("duplicate", lambda a: a["findings"].append(copy.deepcopy(a["findings"][0]))),
-    ("not_a_list", lambda a: a.update(findings={})),
-])
-def test_authorization_binding_negatives_even_when_owner_signs(tmp_path, name, mutate):
+BOUND = "not bound to"
+BINDING_CASES = [
+    ("doc_hash", lambda a: a.update(disposition_document_sha256="sha256:" + "0" * 64), BOUND),
+    ("policy_hash", lambda a: a.update(policy_sha256="sha256:" + "0" * 64), BOUND),
+    ("source", lambda a: a.update(source_sha="f" * 40), "wrong release"),
+    ("lock", lambda a: a.update(release_lock_sha256="sha256:" + "0" * 64), "wrong release"),
+    ("r3", lambda a: a.update(r3_run_id=999), "wrong release"),
+    ("scan", lambda a: a.update(scan_run_id=999), "wrong release"),
+    ("repo", lambda a: a.update(repository="example/other"), "Unsupported residual"),
+    ("purpose", lambda a: a.update(purpose="other"), "Unsupported residual"),
+    ("schema", lambda a: a.update(schema_version=True), "Unsupported residual"),
+    ("extra_key", lambda a: a.update(blanket=True), "Invalid residual risk authorization keys"),
+    ("finding_hash", lambda a: a["findings"][0].update(finding_sha256="sha256:" + "0" * 64), BOUND),
+    ("manifest", lambda a: a["findings"][0].update(manifest_digest="sha256:" + "0" * 64), BOUND),
+    ("platform", lambda a: a["findings"][0].update(platform_digest="sha256:" + "0" * 64), BOUND),
+    ("proof_hash", lambda a: a["findings"][0].update(proof_sha256="sha256:" + "0" * 64), BOUND),
+    ("severity", lambda a: a["findings"][0].update(severity="UNKNOWN"), BOUND),
+    ("index", lambda a: a["findings"][0].update(vulnerability_index=1), "duplicate or unrecorded"),
+    ("list_index", lambda a: a["findings"][0].update(result_index=[0]), "Malformed residual"),
+    ("list_component", lambda a: a["findings"][0].update(component=["portal"]), "Malformed residual"),
+    ("bool_index", lambda a: a["findings"][0].update(result_index="0"), "Malformed residual"),
+    ("extra_item_key", lambda a: a["findings"][0].update(all=True), "Invalid residual authorization finding keys"),
+    ("empty", lambda a: a.update(findings=[]), "count mismatch"),
+    ("duplicate", lambda a: a["findings"].append(copy.deepcopy(a["findings"][0])), "count mismatch"),
+    ("not_a_list", lambda a: a.update(findings={}), "count mismatch"),
+]
+
+
+@pytest.mark.parametrize("name,mutate,reason", BINDING_CASES, ids=[c[0] for c in BINDING_CASES])
+def test_authorization_binding_negatives_even_when_owner_signs(tmp_path, name, mutate, reason):
     c = build(tmp_path)
     mutate(c["auth"])
     c["auth_sig"] = sign_auth(c)  # owner signs the tampered object: still refused
-    with pytest.raises(v.DispositionError):
+    with pytest.raises(v.DispositionError, match=reason):
         run(c)
 
 
@@ -300,7 +310,7 @@ def test_authorization_binding_negatives_even_when_owner_signs(tmp_path, name, m
 def test_signature_tampering(tmp_path, name, tamper):
     c = build(tmp_path)
     tamper(c)
-    with pytest.raises(v.DispositionError):
+    with pytest.raises(v.DispositionError, match="Invalid or unauthorized Ed25519 signature"):
         run(c)
 
 
@@ -340,7 +350,26 @@ def test_acceptance_window_limits(tmp_path, name, fields):
     c = build(tmp_path)
     c["auth"]["findings"][0].update(fields)
     c["auth_sig"] = sign_auth(c)
-    with pytest.raises(v.DispositionError):
+    reason = "Invalid UTC timestamp" if name == "bad_timestamp" else "window exceeds policy"
+    with pytest.raises(v.DispositionError, match=reason):
+        run(c)
+
+
+@pytest.mark.parametrize("policy_over,days_accept,days_reassess", [
+    ({"max_accept_days": 10, "max_reassess_days": 5}, 14, 5),   # accept cap alone
+    ({"max_accept_days": 10, "max_reassess_days": 5}, 10, 6),   # reassess cap alone
+    ({"max_accept_days": 1, "max_reassess_days": 1}, 2, 1),
+])
+def test_policy_tighter_than_ceiling_is_enforced_per_finding(
+        tmp_path, policy_over, days_accept, days_reassess):
+    c = build(tmp_path)
+    c["policy"] = policy(**policy_over)
+    c["auth"] = make_auth(c)
+    c["auth"]["findings"][0].update(
+        accepted_until=utc(NOW - timedelta(minutes=10) + timedelta(days=days_accept)),
+        reassess_by=utc(NOW - timedelta(minutes=10) + timedelta(days=days_reassess)))
+    c["auth_sig"] = sign_auth(c)
+    with pytest.raises(v.DispositionError, match="window exceeds policy"):
         run(c)
 
 
@@ -428,10 +457,23 @@ def test_scan_evidence_tamper_still_detected(tmp_path):
 
 
 def test_producer_cannot_be_the_residual_reviewer(tmp_path):
+    """The producer is a *trusted, validly signing* reviewer here, so only the
+    producer-separation rule can refuse it."""
     c = build(tmp_path)
-    c["doc"]["records"][0]["reviewer_id"] = c["context"]["producer_actor"]
-    reseal(c)
-    with pytest.raises(v.DispositionError):
+    producer = c["context"]["producer_actor"]
+    key = base.Ed25519PrivateKey.generate()
+    c["trust"]["reviewers"][producer] = {"key_id": "producer-key-v1",
+                                         "public_key_pem": base.public(key)}
+    base.reissue_owner_state(c)
+    c["doc"]["records"][0]["reviewer_id"] = producer
+    h = v.canonical_digest(c["doc"])
+    c["signatures"] = {"schema_version": 1, "document_sha256": h, "signatures": [
+        {"role": "reviewer", "identity": producer, "key_id": "producer-key-v1",
+         "signature_base64": base.signed(key, b"foxden.dispositions.v1\n", c["doc"])}]}
+    c["auth"] = make_auth(c)
+    c["auth_sig"] = sign_auth(c)
+    v.validate_signatures(c["doc"], c["signatures"], c["trust"], False)  # signatures are valid
+    with pytest.raises(v.DispositionError, match="producer cannot approve"):
         run(c)
 
 
@@ -476,7 +518,7 @@ def two_finding_case(tmp_path, *, authorize_both=True, **policy_over):
 
 
 def test_two_individually_authorized_findings_pass(tmp_path):
-    assert run(two_finding_case(tmp_path))["residual_risk_count"] == 2
+    assert run(two_finding_case(tmp_path))["residual_risk"]["count"] == 2
 
 
 def test_authorization_must_cover_every_residual_record(tmp_path):
@@ -487,7 +529,24 @@ def test_authorization_must_cover_every_residual_record(tmp_path):
 
 def test_record_cap_is_enforced(tmp_path):
     c = two_finding_case(tmp_path, max_records=1)
-    with pytest.raises(v.DispositionError):
+    with pytest.raises(v.DispositionError, match="Too many residual"):
+        run(c)
+
+
+def test_authorization_listing_one_finding_twice_cannot_cover_two(tmp_path):
+    """[A, A] for residual {A, B}: counts match, so only the duplicate/cover checks stop it."""
+    c = two_finding_case(tmp_path)
+    c["auth"]["findings"][1] = copy.deepcopy(c["auth"]["findings"][0])
+    c["auth_sig"] = sign_auth(c)
+    with pytest.raises(v.DispositionError, match="duplicate or unrecorded"):
+        run(c)
+
+
+def test_authorization_listing_unrecorded_finding_instead_of_a_record(tmp_path):
+    c = two_finding_case(tmp_path)
+    c["auth"]["findings"][1]["vulnerability_index"] = 7
+    c["auth_sig"] = sign_auth(c)
+    with pytest.raises(v.DispositionError, match="duplicate or unrecorded"):
         run(c)
 
 

@@ -327,6 +327,13 @@ RESULT_FIELDS = {"schema_version", "decision", "disposition_document_sha256",
                  "cleared_finding_count", "image_count"}
 
 
+RESULT_FIELDS_RESIDUAL = RESULT_FIELDS | {"residual_risk"}
+RESIDUAL_RESULT_FIELDS = {"count", "policy_sha256", "authorization_sha256",
+                          "earliest_reassess_by"}
+# Mirror of the verifier's eligibility rule (scripts/verify_security_dispositions.py).
+RESIDUAL_NO_FIX_STATUSES = {"affected", "will_not_fix", "fix_deferred", "end_of_life"}
+
+
 def strict_load(path: Path, *, scanner_evidence: bool = False) -> dict:
     """Finite binary64 decimals are permitted only in original Trivy vuln JSON.
 
@@ -416,13 +423,24 @@ def collect_v2_context(plan: dict, reports: Path, scanner: dict, policy: dict,
 
 def severe_inventory(context: dict, reports: Path) -> dict:
     """Rebuild every distinct HIGH/CRITICAL occurrence from untouched Trivy bytes."""
+    return {k: v[0] for k, v in severe_detail(context, reports).items()}
+
+
+def severe_detail(context: dict, reports: Path, *,
+                  unknown_in_scope: bool = False) -> dict:
+    """Like severe_inventory, plus severity and scanner fix data per occurrence.
+
+    UNKNOWN severity blocks unless `unknown_in_scope` (residual-risk policy lists
+    it); then it is inventoried so it must carry a residual-risk record.
+    """
     out, identities = {}, set()
     for name, image in context["images"].items():
         doc = strict_load(reports / (name + ".vuln.json"), scanner_evidence=True)
         for i, result in enumerate(doc["Results"]):
             for j, vuln in enumerate(result.get("Vulnerabilities") or []):
                 severity = vuln["Severity"]
-                ensure(severity != "UNKNOWN", "UNKNOWN finding cannot be cleared")
+                ensure(severity != "UNKNOWN" or unknown_in_scope,
+                       "UNKNOWN finding cannot be cleared")
                 finding_hash = "sha256:" + hashlib.sha256(json.dumps(
                     vuln, sort_keys=True, separators=(",", ":"),
                     ensure_ascii=True, allow_nan=False).encode()).hexdigest()
@@ -431,15 +449,15 @@ def severe_inventory(context: dict, reports: Path) -> dict:
                             vuln["InstalledVersion"])
                 ensure(identity not in identities, "Ambiguous duplicate finding")
                 identities.add(identity)
-                if severity in {"HIGH", "CRITICAL"}:
-                    out[(name, i, j)] = {
+                if severity in {"HIGH", "CRITICAL", "UNKNOWN"}:
+                    out[(name, i, j)] = ({
                         "component": name, "result_index": i,
                         "vulnerability_index": j,
                         "cve_id": vuln["VulnerabilityID"], "target": result["Target"],
                         "ecosystem": result["Type"], "package_name": vuln["PkgName"],
                         "installed_version": vuln["InstalledVersion"],
                         "finding_sha256": finding_hash, **image,
-                    }
+                    }, severity, vuln.get("FixedVersion"), vuln.get("Status"))
     return out
 
 
@@ -466,7 +484,8 @@ def final_v2_contract(plan: dict, reports: Path, scanner: dict, policy: dict,
     ensure(context == expected, "Altered signed A image/source/report/lock context")
     ensure(type(review_run) is int and review_run > 0 and review_run != scan_run,
            "Nonindependent review run")
-    ensure(type(reviewed) is dict and set(reviewed) == RESULT_FIELDS and
+    ensure(type(reviewed) is dict and
+           set(reviewed) in (RESULT_FIELDS, RESULT_FIELDS_RESIDUAL) and
            reviewed == revalidated and
            type(reviewed.get("schema_version")) is int and
            reviewed["schema_version"] == 1 and
@@ -492,21 +511,43 @@ def final_v2_contract(plan: dict, reports: Path, scanner: dict, policy: dict,
            dispositions.get("release_lock_sha256") == context["release_lock_sha256"],
            "Tampered or misbound disposition review document")
     ensure(type(dispositions.get("records")) is list, "Missing review records")
-    inventory = severe_inventory(context, reports)
+    residual_claim = reviewed.get("residual_risk")
+    residual_expected = "residual_risk" in reviewed
+    inventory = severe_detail(context, reports, unknown_in_scope=residual_expected)
     ensure(len(inventory) == len(dispositions["records"]) and
            type(reviewed["cleared_finding_count"]) is int and
            len(inventory) == reviewed["cleared_finding_count"],
            "Missing or extra HIGH/CRITICAL dispositions")
     seen = set()
+    residual_records = 0
+    allowed_status = {"FIXED", "NOT_AFFECTED"} | (
+        {"RESIDUAL_RISK"} if residual_expected else set())
     for rec in dispositions["records"]:
-        ensure(type(rec) is dict and rec.get("status") in {"FIXED", "NOT_AFFECTED"}
+        ensure(type(rec) is dict and rec.get("status") in allowed_status
                and type(rec.get("subject")) is dict, "Forged disposition record")
         subject = rec["subject"]
         key = (subject.get("component"), subject.get("result_index"),
                subject.get("vulnerability_index"))
-        ensure(key in inventory and key not in seen and subject == inventory[key],
+        ensure(key in inventory and key not in seen and subject == inventory[key][0],
                "Wrong digest, CVE, finding hash or duplicate disposition")
         seen.add(key)
+        _, severity, fixed, status = inventory[key]
+        if rec["status"] == "RESIDUAL_RISK":
+            residual_records += 1
+            ensure(severity in {"HIGH", "UNKNOWN"} and
+                   (fixed is None or (type(fixed) is str and not fixed.strip())) and
+                   type(status) is str and status in RESIDUAL_NO_FIX_STATUSES,
+                   "Residual risk on an ineligible or fixable finding")
+        else:
+            ensure(severity != "UNKNOWN", "UNKNOWN finding cannot be cleared")
+    if residual_expected:
+        ensure(type(residual_claim) is dict and set(residual_claim) == RESIDUAL_RESULT_FIELDS
+               and residual_claim["count"] == residual_records and residual_records > 0
+               and all(type(residual_claim[k]) is str and bool(DIGEST.fullmatch(residual_claim[k]))
+                       for k in ("policy_sha256", "authorization_sha256")),
+               "Residual risk result does not match the signed records")
+    else:
+        ensure(residual_records == 0, "Residual risk record without residual result")
     def valid_time(value: str) -> datetime:
         ensure(type(value) is str and bool(re.fullmatch(
             r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", value)),
@@ -514,6 +555,9 @@ def final_v2_contract(plan: dict, reports: Path, scanner: dict, policy: dict,
         return datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
     ensure(valid_time(reviewed["reviewed_at"]) <= now <
            valid_time(reviewed["expires_at"]), "Expired or future security review")
+    if residual_expected:
+        ensure(now < valid_time(residual_claim["earliest_reassess_by"]),
+               "Residual risk reassessment is overdue")
     ensure(type(reviewed_raw) is bytes and bool(reviewed_raw),
            "Missing original signed review result bytes")
     contract = build_contract(plan, reports, scanner, policy, source, r3_run,

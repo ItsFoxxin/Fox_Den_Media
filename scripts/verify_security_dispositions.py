@@ -46,6 +46,14 @@ SUBJECT_FIELDS = {"component", "result_index", "vulnerability_index",
                   "trivy_report_sha256", "spdx_sbom_sha256"}
 RECORD_FIELDS = {"status", "subject", "proof_path", "proof_sha256", "reviewer_id"}
 RESIDUAL_STATUS = "RESIDUAL_RISK"
+# Owner-pinned policy location in protected source, and the bundle file names
+# that carry the policy copy and the owner-signed authorization envelope.
+RESIDUAL_POLICY_PATH = "security/residual-risk-policy.json"
+RESIDUAL_BUNDLE_POLICY = "integration/residual-risk-policy.json"
+RESIDUAL_BUNDLE_AUTHORIZATION = "integration/residual-risk-authorization.json"
+RESIDUAL_ENVELOPE_FIELDS = {"schema_version", "authorization", "signature_base64"}
+RESIDUAL_RESULT_FIELDS = {"count", "policy_sha256", "authorization_sha256",
+                          "earliest_reassess_by"}
 RESIDUAL_DOMAIN = b"foxden.residual-risk.v1\n"
 RESIDUAL_POLICY_PURPOSE = "foxden.residual-risk-policy.v1"
 RESIDUAL_POLICY_FIELDS = {"schema_version", "repository", "purpose", "severities",
@@ -784,6 +792,16 @@ def validate_residual_policy(policy: object) -> dict:
     return policy
 
 
+def split_residual_envelope(envelope: object) -> tuple[dict, str]:
+    """Owner-signed authorization travels as {schema_version, authorization, signature_base64}."""
+    keys(envelope, RESIDUAL_ENVELOPE_FIELDS, "residual authorization envelope")
+    require(is_schema_version(envelope["schema_version"], 1) and
+            type(envelope["authorization"]) is dict and
+            type(envelope["signature_base64"]) is str,
+            "Unsupported residual authorization envelope")
+    return envelope["authorization"], envelope["signature_base64"]
+
+
 def validate_residual_authorization(
         authorization: object, signature: object, *, policy: dict, trust: dict,
         doc: dict, doc_hash: str, context: dict, residual: dict,
@@ -818,6 +836,10 @@ def validate_residual_authorization(
     doc_expiry = timestamp(doc["expires_at"])
     for item in items:
         keys(item, RESIDUAL_AUTH_FINDING_FIELDS, "residual authorization finding")
+        require(type(item["component"]) is str and
+                type(item["result_index"]) is int and
+                type(item["vulnerability_index"]) is int,
+                "Malformed residual authorization finding identity")
         occurrence = (item["component"], item["result_index"], item["vulnerability_index"])
         require(occurrence in residual and occurrence not in seen,
                 "Residual authorization lists a duplicate or unrecorded finding")
@@ -1008,6 +1030,7 @@ def verify_with_owner_state(
     doc_hash = canonical_digest(dispositions)
     validate_signatures(dispositions, signatures, trust, needs_owner)
     earliest_reassess = None
+    authorization_hash = None
     if residual:
         require(len(residual) <= residual_policy["max_records"],
                 "Too many residual risk records")
@@ -1015,6 +1038,7 @@ def verify_with_owner_state(
             residual_authorization, residual_authorization_signature,
             policy=residual_policy, trust=trust, doc=dispositions, doc_hash=doc_hash,
             context=context, residual=residual, now=now)
+        authorization_hash = canonical_digest(residual_authorization)
     else:
         require(residual_authorization is None and residual_authorization_signature is None,
                 "Residual risk authorization without residual risk records")
@@ -1022,10 +1046,6 @@ def verify_with_owner_state(
         lifecycle=lifecycle, lifecycle_signature=lifecycle_signature,
         trust=trust, key_policy=key_policy, ledger=ledger, now=now)
     lifecycle_hash = validate_lifecycle(owner_state, doc_hash)
-    expires_at = dispositions["expires_at"]
-    if earliest_reassess is not None:
-        # The attested result expires at the earliest mandatory reassessment.
-        expires_at = min(expires_at, earliest_reassess.strftime("%Y-%m-%dT%H:%M:%SZ"))
     result = {
         "schema_version": 1, "decision": "pass",
         "disposition_document_sha256": doc_hash, "lifecycle_sha256": lifecycle_hash,
@@ -1033,11 +1053,19 @@ def verify_with_owner_state(
         "release_lock_sha256": context["release_lock_sha256"],
         "r3_run_id": context["r3_run_id"], "scan_run_id": context["scan_run_id"],
         "reviewed_at": dispositions["reviewed_at"],
-        "expires_at": expires_at,
+        "expires_at": dispositions["expires_at"],
         "cleared_finding_count": len(seen), "image_count": len(context["images"]),
     }
     if residual:
-        result["residual_risk_count"] = len(residual)
+        # Consumers must not trust a bare count: these bind the exact pinned policy
+        # and owner authorization, and carry the mandatory reassessment deadline
+        # (the review's own expires_at is unchanged).
+        result["residual_risk"] = {
+            "count": len(residual),
+            "policy_sha256": canonical_digest(residual_policy),
+            "authorization_sha256": authorization_hash,
+            "earliest_reassess_by": earliest_reassess.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        }
     return result, owner_state
 
 
@@ -1089,8 +1117,8 @@ def main() -> int:
         p.add_argument("--" + name, required=True)
     p.add_argument("--residual-risk-policy",
                    help="Owner-pinned policy; omitting it keeps the original behavior")
-    p.add_argument("--residual-risk-authorization")
-    p.add_argument("--residual-risk-authorization-signature")
+    p.add_argument("--residual-risk-authorization",
+                   help="Owner-signed envelope: schema_version, authorization, signature_base64")
     p.add_argument("--owner-state-output",
                    help="Also write the verified lifecycle sequence/digest state")
     args = parser.parse_args()
@@ -1100,6 +1128,10 @@ def main() -> int:
     if state_out is not None:
         state_out.unlink(missing_ok=True)
     try:
+        residual_auth = residual_sig = None
+        if args.residual_risk_authorization:
+            residual_auth, residual_sig = split_residual_envelope(
+                load_json(Path(args.residual_risk_authorization)))
         result, owner_state = verify_with_owner_state(
             context=load_json(Path(args.context)),
             dispositions=load_json(Path(args.dispositions)),
@@ -1119,12 +1151,8 @@ def main() -> int:
             expected_producer_actor=args.expected_producer_actor,
             residual_policy=(load_json(Path(args.residual_risk_policy))
                              if args.residual_risk_policy else None),
-            residual_authorization=(load_json(Path(args.residual_risk_authorization))
-                                    if args.residual_risk_authorization else None),
-            residual_authorization_signature=(
-                Path(args.residual_risk_authorization_signature).read_text(
-                    encoding="ascii").strip()
-                if args.residual_risk_authorization_signature else None),
+            residual_authorization=residual_auth,
+            residual_authorization_signature=residual_sig,
         )
         out.parent.mkdir(parents=True, exist_ok=True)
         out.write_bytes(canonical(result) + b"\n")

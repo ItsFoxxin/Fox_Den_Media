@@ -1,0 +1,71 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$comment": "Inactive extension (Issue #76). Policy is owner-pinned in security/residual-risk-policy.json; the envelope is owner-signed (Ed25519, domain foxden.residual-risk.v1) over the canonical SHA-256 of 'authorization'.",
+  "$defs": {
+    "digest": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"},
+    "utc": {"type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"},
+    "policy": {
+      "type": "object", "additionalProperties": false,
+      "required": ["schema_version", "repository", "purpose", "severities",
+                   "max_accept_days", "max_reassess_days", "max_records"],
+      "properties": {
+        "schema_version": {"const": 1},
+        "repository": {"const": "ItsFoxxin/Fox_Den_Media"},
+        "purpose": {"const": "foxden.residual-risk-policy.v1"},
+        "severities": {"type": "array", "minItems": 1, "uniqueItems": true,
+                       "items": {"enum": ["HIGH", "UNKNOWN"]}},
+        "max_accept_days": {"type": "integer", "minimum": 1, "maximum": 30},
+        "max_reassess_days": {"type": "integer", "minimum": 1, "maximum": 14},
+        "max_records": {"type": "integer", "minimum": 1, "maximum": 100}
+      }
+    },
+    "authorization": {
+      "type": "object", "additionalProperties": false,
+      "required": ["schema_version", "repository", "purpose", "source_sha",
+                   "release_lock_sha256", "r3_run_id", "scan_run_id",
+                   "disposition_document_sha256", "policy_sha256", "issued_at", "findings"],
+      "properties": {
+        "schema_version": {"const": 1},
+        "repository": {"const": "ItsFoxxin/Fox_Den_Media"},
+        "purpose": {"const": "foxden.residual-risk-authorization.v1"},
+        "source_sha": {"type": "string", "pattern": "^[0-9a-f]{40}$"},
+        "release_lock_sha256": {"$ref": "#/$defs/digest"},
+        "r3_run_id": {"type": "integer", "minimum": 1},
+        "scan_run_id": {"type": "integer", "minimum": 1},
+        "disposition_document_sha256": {"$ref": "#/$defs/digest"},
+        "policy_sha256": {"$ref": "#/$defs/digest"},
+        "issued_at": {"$ref": "#/$defs/utc"},
+        "findings": {
+          "type": "array", "minItems": 1, "maxItems": 100,
+          "items": {
+            "type": "object", "additionalProperties": false,
+            "required": ["component", "result_index", "vulnerability_index", "severity",
+                         "finding_sha256", "manifest_digest", "platform_digest",
+                         "proof_sha256", "accepted_until", "reassess_by"],
+            "properties": {
+              "component": {"type": "string", "pattern": "^[a-z][a-z0-9_-]{0,39}$"},
+              "result_index": {"type": "integer", "minimum": 0},
+              "vulnerability_index": {"type": "integer", "minimum": 0},
+              "severity": {"enum": ["HIGH", "UNKNOWN"]},
+              "finding_sha256": {"$ref": "#/$defs/digest"},
+              "manifest_digest": {"$ref": "#/$defs/digest"},
+              "platform_digest": {"$ref": "#/$defs/digest"},
+              "proof_sha256": {"$ref": "#/$defs/digest"},
+              "accepted_until": {"$ref": "#/$defs/utc"},
+              "reassess_by": {"$ref": "#/$defs/utc"}
+            }
+          }
+        }
+      }
+    }
+  },
+  "oneOf": [
+    {"title": "policy", "$ref": "#/$defs/policy"},
+    {"title": "envelope", "type": "object", "additionalProperties": false,
+     "required": ["schema_version", "authorization", "signature_base64"],
+     "properties": {
+       "schema_version": {"const": 1},
+       "authorization": {"$ref": "#/$defs/authorization"},
+       "signature_base64": {"type": "string", "pattern": "^[A-Za-z0-9+/]{86}==$"}}}
+  ]
+}
