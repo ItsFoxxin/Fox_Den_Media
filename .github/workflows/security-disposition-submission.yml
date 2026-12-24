@@ -1,0 +1,237 @@
+name: Independent security disposition submission (v1)
+# Transports an externally prepared, offline-signed reviewer submission so the
+# independent review (security-disposition-review.yml, stage B) can consume it.
+# It never generates a decision, never holds a human signing key, never edits
+# a ledger or variable, and signs only the transport of exact original bytes.
+on:
+  workflow_dispatch:
+    inputs:
+      source_sha: {description: "Approved main SHA", required: true, type: string}
+      r3_run_id: {description: "Approved R3 run", required: true, type: string}
+      scan_run_id: {description: "Trusted Trivy scan input run (stage A)", required: true, type: string}
+      bundle_commit: {description: "Commit holding security-submissions/<source_sha>/bundle.json", required: true, type: string}
+      bundle_sha256: {description: "SHA-256 (hex) of the exact bundle.json bytes", required: true, type: string}
+permissions:
+  contents: read
+concurrency:
+  group: disposition-submission-${{ inputs.source_sha }}
+  cancel-in-progress: false
+jobs:
+  submit:
+    name: Validate reviewer-signed submission and attest transport
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    environment: security-disposition-submission
+    permissions:
+      contents: read
+      actions: read
+      attestations: write
+      id-token: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with: {persist-credentials: false}
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with: {python-version: '3.12'}
+      - name: Install pinned cryptography before any step that imports the verifier
+        shell: bash
+        run: python -m pip install cryptography==50.0.2
+      - name: Verify main SHA, run provenance, protected gate and distinct submitter
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_SHA: ${{ inputs.source_sha }}
+          R3_ID: ${{ inputs.r3_run_id }}
+          SCAN_ID: ${{ inputs.scan_run_id }}
+          BUNDLE_COMMIT: ${{ inputs.bundle_commit }}
+          BUNDLE_SHA256: ${{ inputs.bundle_sha256 }}
+          ENABLED: ${{ vars.SECURITY_DISPOSITION_REVIEW_ENABLED }}
+          APPROVED_SHA: ${{ vars.SECURITY_DISPOSITION_APPROVED_SOURCE_SHA }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+          ACTOR: ${{ github.actor }}
+          TRIGGERING_ACTOR: ${{ github.triggering_actor }}
+        run: |
+          set -euo pipefail
+          test "$ENABLED" = true
+          [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$BUNDLE_COMMIT" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$BUNDLE_SHA256" =~ ^[0-9a-f]{64}$ ]]
+          test "$SOURCE_SHA" = "$APPROVED_SHA"
+          test "$SOURCE_SHA" = "$GITHUB_SHA"
+          # A re-run could be triggered by another identity; require attempt 1.
+          test "$RUN_ATTEMPT" = 1
+          test "$ACTOR" = "$TRIGGERING_ACTOR"
+          test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq '.object.sha')" = "$SOURCE_SHA"
+          python -c 'import re,subprocess; x=subprocess.check_output(["gh","--version"],text=True).splitlines()[0]; m=re.search(r"([0-9]+)\.([0-9]+)\.([0-9]+)",x); assert m and tuple(map(int,m.groups())) >= (2,102,0), x'
+          for spec in "r3:$R3_ID:.github/workflows/ghcr-candidates.yml" \
+                      "scan:$SCAN_ID:.github/workflows/trivy-digest-security.yml"; do
+            kind="$(printf '%s' "$spec" | cut -d: -f1)"
+            id="$(printf '%s' "$spec" | cut -d: -f2)"
+            workflow="$(printf '%s' "$spec" | cut -d: -f3-)"
+            [[ "$id" =~ ^[1-9][0-9]*$ ]]
+            gh api "repos/$GITHUB_REPOSITORY/actions/runs/$id" > "$RUNNER_TEMP/$kind-run.json"
+            jq -e --arg repo "$GITHUB_REPOSITORY" --arg sha "$SOURCE_SHA" --arg wf "$workflow" '
+              .repository.full_name == $repo and .head_sha == $sha and
+              .head_branch == "main" and .event == "workflow_dispatch" and
+              .path == $wf and .status == "completed" and .conclusion == "success"
+            ' "$RUNNER_TEMP/$kind-run.json" >/dev/null
+          done
+          # Real environment and branch protection; a variable asserting it is
+          # not authorization.
+          gh api "repos/$GITHUB_REPOSITORY/environments/security-disposition-submission" > "$RUNNER_TEMP/environment.json"
+          jq -e '
+            .deployment_branch_policy.protected_branches == true and
+            ([.protection_rules[]? | select(.type == "required_reviewers" and
+              (.reviewers | type == "array" and length > 0))] | length > 0)
+          ' "$RUNNER_TEMP/environment.json" >/dev/null
+          gh api "repos/$GITHUB_REPOSITORY/branches/main" | jq -e '.protected == true' >/dev/null
+          scan_actor="$(jq -er '.actor.login' "$RUNNER_TEMP/scan-run.json")"
+          test -n "$scan_actor"
+          test "$scan_actor" != "$ACTOR"
+          echo "SCAN_PRODUCER=github:$scan_actor" >> "$GITHUB_ENV"
+      - name: Download and authenticate stage A scanner evidence
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_SHA: ${{ inputs.source_sha }}
+          SCAN_ID: ${{ inputs.scan_run_id }}
+        run: |
+          set -euo pipefail
+          mkdir -p security
+          gh run download "$SCAN_ID" --repo "$GITHUB_REPOSITORY" \
+            --name ghcr-security-contract-v2-inputs --dir security
+          test -s security/context.json
+          gh attestation verify security/context.json \
+            --repo "$GITHUB_REPOSITORY" --source-ref refs/heads/main \
+            --source-digest "$SOURCE_SHA" \
+            --signer-workflow \
+              "$GITHUB_REPOSITORY/.github/workflows/trivy-digest-security.yml"
+      - name: Fetch externally prepared bundle and unpack exact original bytes
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_SHA: ${{ inputs.source_sha }}
+          BUNDLE_COMMIT: ${{ inputs.bundle_commit }}
+          BUNDLE_SHA256: ${{ inputs.bundle_sha256 }}
+        run: |
+          set -euo pipefail
+          # Transport only: authenticity comes from the Ed25519 signatures
+          # checked below against owner-bound trust, not from this location.
+          gh api -H "Accept: application/vnd.github.raw" \
+            "repos/$GITHUB_REPOSITORY/contents/security-submissions/$SOURCE_SHA/bundle.json?ref=$BUNDLE_COMMIT" \
+            > "$RUNNER_TEMP/bundle.json"
+          python -m scripts.security_disposition_submission unpack \
+            --bundle "$RUNNER_TEMP/bundle.json" --bundle-sha256 "$BUNDLE_SHA256" \
+            --output review
+      - name: Load owner-controlled trust and latest lifecycle commitment
+        shell: bash
+        env:
+          TRUST_B64: ${{ vars.SECURITY_DISPOSITION_TRUST_B64 }}
+          LEDGER_B64: ${{ vars.SECURITY_DISPOSITION_LIFECYCLE_B64 }}
+          LEDGER_SIG_B64: ${{ vars.SECURITY_DISPOSITION_LIFECYCLE_SIG_B64 }}
+          LEDGER_SHA: ${{ vars.SECURITY_DISPOSITION_LIFECYCLE_SHA256 }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test -n "$TRUST_B64" && test -n "$LEDGER_B64" && test -n "$LEDGER_SIG_B64"
+          [[ "$LEDGER_SHA" =~ ^sha256:[0-9a-f]{64}$ ]]
+          printf %s "$TRUST_B64" | base64 --decode > "$RUNNER_TEMP/trust.json"
+          printf %s "$LEDGER_B64" | base64 --decode > "$RUNNER_TEMP/lifecycle.json"
+          printf %s "$LEDGER_SIG_B64" | base64 --decode > "$RUNNER_TEMP/lifecycle.sig"
+          test "sha256:$(sha256sum "$RUNNER_TEMP/lifecycle.json" | cut -d' ' -f1)" = "$LEDGER_SHA"
+          # Pinned lifecycle keys come from the authenticated source commit
+          # object (never the worktree) and continuity from the append-only
+          # lifecycle tag ledger, exactly as in stage B.
+          mkdir -p "$RUNNER_TEMP/owner-lifecycle"
+          git show "$GITHUB_SHA:security/disposition-owner-keys.json" \
+            > "$RUNNER_TEMP/owner-lifecycle/key-policy.json"
+          python -m scripts.lifecycle_ledger fetch --repository "$GITHUB_REPOSITORY" \
+            --output "$RUNNER_TEMP/owner-lifecycle/ledger.json"
+      - name: Check submission layout and submitter authorization
+        shell: bash
+        env:
+          SOURCE_SHA: ${{ inputs.source_sha }}
+          R3_ID: ${{ inputs.r3_run_id }}
+          SCAN_ID: ${{ inputs.scan_run_id }}
+          ACTOR: ${{ github.actor }}
+          TRIGGERING_ACTOR: ${{ github.triggering_actor }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          set -euo pipefail
+          python -m scripts.security_disposition_submission validate \
+            --dir review --trust "$RUNNER_TEMP/trust.json" \
+            --actor "$ACTOR" --triggering-actor "$TRIGGERING_ACTOR" \
+            --run-attempt "$RUN_ATTEMPT" --producer-actor "$SCAN_PRODUCER" \
+            --source-sha "$SOURCE_SHA" --r3-run-id "$R3_ID" --scan-run-id "$SCAN_ID"
+      - name: Pre-verify with the exact stage B verifier (result is not published)
+        shell: bash
+        env:
+          SOURCE_SHA: ${{ inputs.source_sha }}
+          R3_ID: ${{ inputs.r3_run_id }}
+          SCAN_ID: ${{ inputs.scan_run_id }}
+        run: |
+          set -euo pipefail
+          python scripts/verify_security_dispositions.py verify \
+            --context security/context.json --evidence-dir security \
+            --dispositions review/dispositions.json --proofs-dir review \
+            --signatures review/signatures.json \
+            --lifecycle "$RUNNER_TEMP/lifecycle.json" \
+            --lifecycle-signature "$RUNNER_TEMP/lifecycle.sig" \
+            --trust "$RUNNER_TEMP/trust.json" \
+            --key-policy "$RUNNER_TEMP/owner-lifecycle/key-policy.json" \
+            --ledger "$RUNNER_TEMP/owner-lifecycle/ledger.json" \
+            --lock security/release-lock.json --scanner security/scanner.json \
+            --exceptions security/vulnerability-exceptions.json \
+            --expected-source-sha "$SOURCE_SHA" --expected-r3-run-id "$R3_ID" \
+            --expected-scan-run-id "$SCAN_ID" \
+            --expected-producer-actor "$SCAN_PRODUCER" \
+            --output "$RUNNER_TEMP/preverify.json" \
+            --owner-state-output "$RUNNER_TEMP/owner-lifecycle/owner-state.json"
+      - name: Final source, key-policy and lifecycle revalidation before attestation
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_SHA: ${{ inputs.source_sha }}
+        run: |
+          set -euo pipefail
+          git diff --quiet "$GITHUB_SHA" -- scripts
+          test -z "$(git status --porcelain --untracked-files=all -- scripts)"
+          python -m scripts.lifecycle_final_gate --repository "$GITHUB_REPOSITORY" \
+            --source-sha "$SOURCE_SHA" \
+            --key-policy "$RUNNER_TEMP/owner-lifecycle/key-policy.json" \
+            --lifecycle "$RUNNER_TEMP/lifecycle.json" --lifecycle-signature "$RUNNER_TEMP/lifecycle.sig" \
+            --trust "$RUNNER_TEMP/trust.json" \
+            --owner-state "$RUNNER_TEMP/owner-lifecycle/owner-state.json" \
+            --bound-result "$RUNNER_TEMP/preverify.json"
+      - name: Write non-secret submission receipt
+        shell: bash
+        env:
+          SOURCE_SHA: ${{ inputs.source_sha }}
+          R3_ID: ${{ inputs.r3_run_id }}
+          SCAN_ID: ${{ inputs.scan_run_id }}
+          BUNDLE_SHA256: ${{ inputs.bundle_sha256 }}
+          ACTOR: ${{ github.actor }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          set -euo pipefail
+          python -m scripts.security_disposition_submission receipt \
+            --dir review --actor "$ACTOR" --run-attempt "$RUN_ATTEMPT" \
+            --producer-actor "$SCAN_PRODUCER" --source-sha "$SOURCE_SHA" \
+            --r3-run-id "$R3_ID" --scan-run-id "$SCAN_ID" \
+            --bundle-sha256 "$BUNDLE_SHA256" --run-id "$RUN_ID" \
+            --output review/submission-receipt.json
+      - name: Sign exact submission bytes through GitHub OIDC
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: |
+            review/dispositions.json
+            review/signatures.json
+            review/submission-receipt.json
+      - name: Upload exact independently authenticated submission
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: security-disposition-submission-v1
+          path: review/
+          if-no-files-found: error
+          retention-days: 30

@@ -2,10 +2,19 @@
 
 ## Unreleased
 
+### Fixed
+
+- Fixes #177: `release-publish.yml` ran `scripts.release_publication` before installing the pinned `cryptography`, which the module imports at load time (since #159), so both the preflight and publish jobs failed at their first publication step (fail closed). The pinned install now runs right after `setup-python` in each job, in a step with no secrets or step-level environment (job-level tokens are also unset), so `RELEASE_PROTECTION_CHECK_TOKEN` stays confined to the protection-check and publish steps. Workflow and test only: no runtime image, tag, release or NAS change, so VERSION is unchanged.
+- Refs #176: `release-acceptance.yml` now installs the pinned `cryptography==50.0.2` before running `scripts.release_acceptance`, which has imported it at module level since #159. Workflow-only and fail-closed before (no receipt was produced), so VERSION is unchanged; the install step carries no secret or token. A regression test checks every `scripts.*` module invoked by the workflow against its module-level imports.
+
 ### Added
 
 - Refs #171, #76: R4 stage A now records, per first-party image digest, the Debian FFmpeg source version, the installed `ffmpeg`/`libavformat61`/`libavcodec61` versions and any installed `librist*`/`libmbed*`/`libcjson*` package in an attested `ffmpeg-packages.json`, and fails closed unless Music and Media carry the librist-free `+fdm1` rebuild. Release evidence tooling only: no runtime image, publication or NAS change, so VERSION is unchanged.
 - Refs #143: `scripts/release_lock_producer.py` produces the schema-2 candidate release lock (typed `initial-operational-baseline` or `authenticated-release` rollback target) from R3 candidate evidence and owner-reviewed upstream pins, verifies the exact bytes with the shared FR-01 dispatcher and writes them once, privately. Tooling and tests only: no workflow, runtime image, tag, release or NAS change, so VERSION is unchanged.
+
+### Changed
+
+- Refs #170: the `ffmpeg-builder` stage of the Music and Media images now retries a failed Debian download up to three times (`Acquire::Retries=3`), so one connection reset no longer fails CI. The stage first prints the `apt` and `libapt-pkg7.0` versions and fails the build unless both are at least `3.0.4`, the CVE-2026-109518 fix that made retries unsafe before (#87). Signed-APT verification, version guards and the runtime stage are unchanged. CI/build hardening only, so VERSION is unchanged.
 
 ## 0.14.1 - 2026-12-23
 
