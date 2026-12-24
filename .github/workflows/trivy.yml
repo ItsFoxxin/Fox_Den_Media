@@ -63,6 +63,15 @@ jobs:
           trivy version --format json > "$report_dir/trivy-version.json"
           python scripts/trivy_report.py             --input "$report_dir/vulnerabilities.json"             --output-dir "$report_dir"             --component "${{ matrix.component }}"             --image "${{ steps.image.outputs.ref }}"             --image-id "${{ steps.image.outputs.id }}"             --source-sha "$GITHUB_SHA"
           cat "$report_dir/summary.md" >> "$GITHUB_STEP_SUMMARY"
+      - name: Guard removed dependencies and print High/Unknown inventory (Issue #76)
+        shell: bash
+        run: |
+          set -euo pipefail
+          report_dir="reports/${{ matrix.component }}"
+          python scripts/trivy_removed_dependency_guard.py \
+            --component "${{ matrix.component }}" \
+            --report "$report_dir/vulnerabilities.json" \
+            --sbom "$report_dir/sbom.cdx.json" | tee "$report_dir/removed-dependency-guard.txt"
       - name: Produce advisory release-facing security evidence contract
         shell: bash
         run: |
