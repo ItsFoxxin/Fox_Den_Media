@@ -17,6 +17,16 @@
 
 - Refs #170: the `ffmpeg-builder` stage of the Music and Media images now retries a failed Debian download up to three times (`Acquire::Retries=3`), so one connection reset no longer fails CI. The stage first prints the `apt` and `libapt-pkg7.0` versions and fails the build unless both are at least `3.0.4`, the CVE-2026-109518 fix that made retries unsafe before (#87). Signed-APT verification, version guards and the runtime stage are unchanged. CI/build hardening only, so VERSION is unchanged.
 
+## 0.17.0 - 2026-12-24
+
+### Changed
+
+- Refs #76: DRAFT, capability-removing, owner approval required. The shared `ffmpeg-builder` stage now builds Debian's FFmpeg with `--disable-filters` plus an allowlist of 19 filters (`security/ffmpeg-filter-allowlist.txt`: the filters ffmpeg itself inserts for the applications' commands, plus `color`/`sine` for the in-image smoke test), `--disable-opencl` and `--disable-libglslang`; the runtime stage fails unless `ffmpeg -filters` equals the allowlist. Removed: all user-specified filters (`-vf`, `-af`, `-filter_complex`, `-lavfi` graphs) and OpenCL/CUDA/Vulkan/libplacebo/zscale/vidstab/LADSPA/LV2/frei0r filters; codecs, demuxers, muxers, protocols and devices are unchanged. 20 filter-only runtime packages (libglib2.0-0t64, libharfbuzz0b, libplacebo349, libvulkan1, ocl-icd-libopencl1, ...) are no longer installed. See `docs/ffmpeg-filter-allowlist.md`.
+
+### Added
+
+- Refs #76: `scripts/ffmpeg_filter_regression.py` (real-binary baseline-vs-candidate matrix) and `tests/platform/test_ffmpeg_filter_allowlist.py`.
+
 ## 0.16.0 - 2026-12-24
 
 ### Changed

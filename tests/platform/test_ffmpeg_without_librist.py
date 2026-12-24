@@ -56,8 +56,8 @@ def test_builder_only_drops_reviewed_dependencies(path):
     assert 'DEB_BUILD_OPTIONS="nocheck nodoc noautodbgsym' in stage
     assert "+fdm1" in stage
     assert "--allow-unauthenticated" not in stage and "--allow-insecure" not in stage
-    # Only the two reviewed edits (configure flags in rules, build dependencies in control) modify the Debian packaging.
-    assert len(re.findall(r"\bsed -i\b", stage)) == 3
+    # Only the reviewed edits (configure flags in rules, build dependencies in control, vdpau symbols, filter allowlist) modify the Debian packaging.
+    assert len(re.findall(r"\bsed -i\b", stage)) == 4
 
 
 def test_music_and_media_builder_stages_are_identical():
