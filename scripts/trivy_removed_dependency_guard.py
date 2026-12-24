@@ -15,7 +15,9 @@ from pathlib import Path
 REMOVED_CVES = ("CVE-2026-115490", "CVE-2026-116375", "CVE-2026-6653")
 # Families removed from the FFmpeg rebuild (Issues #150, #76); Music and Media only.
 REMOVED_PACKAGES = ("librist*", "libmbed*", "libcjson*", "libxml2*", "libbluray*",
-                    "librsvg*", "libsdl2*", "libllvm*")
+                    "librsvg*", "libsdl2*", "libllvm*", "libssh-*", "libssh2*", "libpulse*", "librabbitmq*",
+                    "libopenjp2*", "libass[0-9]*", "libzmq*", "libvdpau*", "libsphinxbase*",
+                    "libpocketsphinx*", "libkrb5*", "libgssapi-krb5*", "libk5crypto*")
 FFMPEG_COMPONENTS = ("music", "media")
 INVENTORY_SEVERITIES = ("CRITICAL", "HIGH", "UNKNOWN")
 

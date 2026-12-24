@@ -29,6 +29,13 @@ class RemovedDependencyGuardTests(unittest.TestCase):
         self.assertTrue(violations("media", [], {"components": [{"name": "libxml2"}]}))
         self.assertEqual(violations("portal", [], {"components": [{"name": "libxml2"}]}), [])
 
+    def test_ffmpeg_dependency_reduction_families_are_guarded(self):
+        for name in ("libssh-4", "libpulse0", "librabbitmq4", "libopenjp2-7", "libass9", "libzmq5",
+                     "libvdpau1", "libsphinxbase3t64", "libgssapi-krb5-2", "libkrb5-3"):
+            self.assertTrue(violations("media", [], {"components": [{"name": name}]}), name)
+        for name in ("libassuan9", "libx11-6", "libexpat1"):
+            self.assertEqual(violations("media", [], {"components": [{"name": name}]}), [], name)
+
     def test_inventory_lists_only_critical_high_unknown_in_order(self):
         rows = list(findings(report(vuln("A", "b", "MEDIUM"), vuln("B", "b", "HIGH"),
                                     vuln("C", "a", "CRITICAL"), vuln("D", "a", "UNKNOWN"))))

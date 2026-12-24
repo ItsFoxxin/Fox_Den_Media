@@ -18,6 +18,14 @@
 
 - Refs #170: the `ffmpeg-builder` stage of the Music and Media images now retries a failed Debian download up to three times (`Acquire::Retries=3`), so one connection reset no longer fails CI. The stage first prints the `apt` and `libapt-pkg7.0` versions and fails the build unless both are at least `3.0.4`, the CVE-2026-109518 fix that made retries unsafe before (#87). Signed-APT verification, version guards and the runtime stage are unchanged. CI/build hardening only, so VERSION is unchanged.
 
+## 0.16.0 - 2026-12-24
+
+### Changed
+
+- Refs #76: the `ffmpeg-builder` stage of the Music and Media Dockerfiles now also configures Debian's FFmpeg source with `--disable-libssh`, `--disable-libpulse`, `--disable-xlib`, `--disable-libxcb`, `--disable-vdpau`, `--disable-librabbitmq`, `--disable-libfontconfig`, `--disable-libopenjpeg`, `--disable-libass`, `--disable-libzmq` and `--disable-pocketsphinx` (and drops their `-dev` build dependencies), the same class of change as the librist and libxml2 removals; version suffix `+fdm1` unchanged. `--disable-libzmq`, `--disable-libass` and `--disable-pocketsphinx` are needed to remove the `krb5`, `libpulse`, `libsndfile` and `dbus` packages, which Debian's `libzmq5` and `libsphinxbase3t64` pull in. The X11, fontconfig and expat packages still remain in the image: `libavcodec61` reaches them through `libtheoradec1` -> `libcairo2`, so the xlib/xcb/vdpau/fontconfig flags only remove FFmpeg's own use of them. `--disable-vdpau` removes six public VDPAU symbols (`av_vdpau_*`, `av_alloc_vdpaucontext`) from `libavcodec` (no application links against them); the builder deletes exactly those lines from the libavcodec symbols template so `dpkg-gensymbols` remains a hard check for every other symbol. The runtime stage now also fails the build if any `libssh*`, `libpulse*`, `librabbitmq*`, `libopenjp2*`, `libass[0-9]*`, `libzmq*`, `libvdpau*`, `libsphinxbase*`, `libpocketsphinx*` or Kerberos (`libkrb5*`, `libgssapi-krb5*`, `libk5crypto*`) package (besides the existing guards) is installed. No filter allowlist or other capability reduction is included.
+- Refs #76: the advisory Trivy removed-dependency guard (`scripts/trivy_removed_dependency_guard.py`) now also fails Music/Media scans that list a `libssh`, `libpulse`, `librabbitmq`, `libopenjp2`, `libass`, `libzmq`, `libvdpau`, `libsphinxbase`, `libpocketsphinx` or Kerberos package, so the removals cannot silently return.
+- Functionality removed from FFmpeg (unused by the applications, which allow only the `file` protocol): the `sftp`, `amqp` and `zmq` protocols, PulseAudio input (and the pocketsphinx speech filter dependency), X11 grab devices, VDPAU hardware decoding, the `subtitles`/`ass` filters (libass), `drawtext` font lookup via fontconfig, the `asr` filter and the libopenjpeg JPEG 2000 wrapper (the native JPEG 2000 codec remains).
+
 ## 0.15.0 - 2026-12-24
 
 ### Changed
