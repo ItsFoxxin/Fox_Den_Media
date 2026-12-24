@@ -77,24 +77,71 @@ def test_probe_descriptor_input_keeps_restrictions(calls, tmp_path):
         assert cmd[-1].startswith("/proc/self/fd/") or _option(cmd, "-i").startswith("/proc/self/fd/")
 
 
-def _subprocess_calls(tree):
+SPAWN_FUNCS = {"run", "Popen", "call", "check_call", "check_output", "getoutput", "getstatusoutput"}
+
+
+def _spawn_calls(tree):
+    """Yield every call that can spawn a process, however subprocess is imported or aliased."""
+    modules, funcs = set(), set()
     for node in ast.walk(tree):
-        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and isinstance(node.func.value, ast.Name) \
-                and node.func.value.id == "subprocess":
+        if isinstance(node, ast.Import):
+            modules |= {a.asname or a.name for a in node.names if a.name == "subprocess"}
+        elif isinstance(node, ast.ImportFrom) and node.module == "subprocess":
+            funcs |= {a.asname or a.name for a in node.names if a.name in SPAWN_FUNCS or a.name == "*"}
+            assert not any(a.name == "*" for a in node.names), "star-import of subprocess is not allowed"
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        fn = node.func
+        if isinstance(fn, ast.Attribute) and isinstance(fn.value, ast.Name) and (
+                (fn.value.id in modules and fn.attr in SPAWN_FUNCS) or (fn.value.id == "os" and fn.attr in {"system", "popen", "execv", "execvp", "execl", "execlp", "spawnv", "spawnvp"})):
+            yield node
+        elif isinstance(fn, ast.Name) and fn.id in funcs:
             yield node
 
 
 def test_no_unrestricted_ffmpeg_call_sites_in_media_app():
-    """Any subprocess call in apps/media/app naming FFmpeg/ffprobe must carry both whitelists."""
+    """Every process spawn in apps/media/app must use a literal argv list; ffmpeg/ffprobe ones carry both whitelists."""
     found = 0
     for source in sorted(APP_DIR.rglob("*.py")):
         tree = ast.parse(source.read_text(encoding="utf-8"))
-        for call in _subprocess_calls(tree):
+        for call in _spawn_calls(tree):
+            where = f"{source.name}:{call.lineno}"
+            # A literal argv keeps the restriction reviewable; a variable argv could hide a missing whitelist.
+            assert call.args and isinstance(call.args[0], ast.List), f"{where}: spawn must use a literal argv list"
             segment = ast.unparse(call)
             if "ffmpeg" not in segment and "ffprobe" not in segment:
                 continue
             found += 1
-            where = f"{source.name}:{call.lineno}"
             assert "'-protocol_whitelist', 'file'" in segment, where
             assert "'-format_whitelist', DEMUXERS" in segment, where
     assert found == 2, "expected exactly the ffprobe and ffmpeg call sites in files.probe"
+
+
+def _violations(source):
+    out = []
+    for call in _spawn_calls(ast.parse(source)):
+        segment = ast.unparse(call)
+        literal = bool(call.args) and isinstance(call.args[0], ast.List)
+        if not literal or (("ffmpeg" in segment or "ffprobe" in segment) and (
+                "'-protocol_whitelist', 'file'" not in segment or "'-format_whitelist', DEMUXERS" not in segment)):
+            out.append(call.lineno)
+    return out
+
+
+@pytest.mark.parametrize("snippet", [
+    "import subprocess\nsubprocess.run(['ffmpeg', '-i', x])",
+    "import subprocess as sp\nsp.run(['ffmpeg', '-i', x])",
+    "from subprocess import run\nrun(['ffprobe', x])",
+    "from subprocess import Popen as P\nP(['ffmpeg', x])",
+    "import subprocess\ncmd = ['ffmpeg', '-i', x]\nsubprocess.run(cmd)",
+    "import subprocess\nsubprocess.check_output(['ffprobe', '-format_whitelist', DEMUXERS, x])",
+    "import os\nos.system('ffmpeg -i x')",
+])
+def test_guard_detects_bypass_forms(snippet):
+    assert _violations(snippet)
+
+
+def test_guard_accepts_restricted_call():
+    ok = "from subprocess import run\nrun(['ffprobe', '-protocol_whitelist', 'file', '-format_whitelist', DEMUXERS, x])"
+    assert not _violations(ok)
