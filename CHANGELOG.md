@@ -16,6 +16,17 @@
 
 - Refs #170: the `ffmpeg-builder` stage of the Music and Media images now retries a failed Debian download up to three times (`Acquire::Retries=3`), so one connection reset no longer fails CI. The stage first prints the `apt` and `libapt-pkg7.0` versions and fails the build unless both are at least `3.0.4`, the CVE-2026-109518 fix that made retries unsafe before (#87). Signed-APT verification, version guards and the runtime stage are unchanged. CI/build hardening only, so VERSION is unchanged.
 
+## 0.15.0 - 2026-12-24
+
+### Changed
+
+- Refs #76 (CVE-2026-6653): the `ffmpeg-builder` stage of the Music and Media Dockerfiles now also configures Debian's FFmpeg source with `--disable-libxml2`, `--disable-libbluray`, `--disable-librsvg`, `--disable-sdl2` and `--disable-opengl` (and drops their `-dev` build dependencies), version suffix `+fdm1` unchanged (the package set differs, so the image digest identifies the build). The runtime images no longer contain `libxml2`, `libbluray2`, `librsvg2-2`, `libsdl2-2.0-0`, `libllvm19`, `mesa-libgallium`, `gdk-pixbuf` or `shared-mime-info` (55 fewer packages). Package names, signed-archive source verification and all other configure options are unchanged. The runtime stage fails the build if any `libxml2*`, `libbluray*`, `librsvg*`, `libsdl2*` or `libllvm*` package (besides the existing librist/mbed/cjson guard) is installed, and requires `+fdm1` on `ffmpeg`, `libavformat61` and `libavcodec61`.
+
+### Security impact
+
+- Same-database Trivy comparison of the Media image's apt layer (before this change vs after): CRITICAL 1 -> 0 (CVE-2026-6653 gone), HIGH 84 -> 75, 0 added, 0 fixable either way. No suppression, exception or disposition is involved.
+- Functionality removed from FFmpeg (unused by the applications): DASH and IMF demuxers (the DASH muxer remains), the SVG decoder, the `bluray:` protocol, and the SDL/OpenGL output devices. Audio and video decoders, encoders, demuxers, muxers and protocols are otherwise identical (full `-codecs`, `-formats`, `-protocols`, `-filters` lists diffed).
+
 ## 0.14.1 - 2026-12-23
 
 ### Fixed
