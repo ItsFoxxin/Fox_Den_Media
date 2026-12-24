@@ -1,4 +1,4 @@
-"""Static checks that Music and Media keep the librist/libxml2-free FFmpeg build and its fail-closed guards (Issues #150, #76)."""
+"""Static checks that Music and Media keep the reduced-dependency FFmpeg build and its fail-closed guards (Issues #150, #76)."""
 import re
 from pathlib import Path
 
@@ -31,11 +31,13 @@ def test_runtime_guards_fail_closed(path):
     assert "grep -c -- '+fdm1$')\" = 3" in text
     assert "'librist*' 'libmbed*' 'libcjson*'" in text
     assert "'libxml2*' 'libbluray*' 'librsvg*' 'libsdl2*' 'libllvm*'" in text
+    # Issue #76: the libssh/libpulse/librabbitmq/openjpeg/libass/libzmq/vdpau/pocketsphinx closures (X11, fontconfig and expat still arrive via libtheoradec1 -> cairo) must also stay out of the runtime image.
+    assert "'libssh-*' 'libssh2*' 'libpulse*' 'librabbitmq*' 'libopenjp2*' 'libass[0-9]*' 'libzmq*' 'libvdpau*' 'libsphinxbase*' 'libpocketsphinx*'" in text
     assert "&& ! { dpkg-query" in text
 
 
 @pytest.mark.parametrize("path", FILES)
-def test_builder_changes_only_librist(path):
+def test_builder_only_drops_reviewed_dependencies(path):
     stage = builder((ROOT / path).read_text())
     assert "apt-get -o Acquire::Retries=3 source ffmpeg" in stage
     # Issue #170: every builder download retries transient mirror errors, a bounded number of times.
@@ -44,14 +46,18 @@ def test_builder_changes_only_librist(path):
     for package in ("apt", "libapt-pkg7.0"):
         guard = f"""dpkg --compare-versions "$(dpkg-query -W -f='${{Version}}' {package})" ge '3.0.4'; \\"""
         assert stage.index(guard) < stage.index("apt-get ")
-    assert "sed -i -e '/--enable-librist/d' -e 's/--enable-\\(libxml2\\|libbluray\\|librsvg\\|sdl2\\|opengl\\)\\b/--disable-\\1/' debian/rules" in stage
-    assert "-e '/^ librist-dev/d' -e '/^ libxml2-dev/d' -e '/^ libbluray-dev/d' -e '/^ librsvg2-dev/d' -e '/^ libsdl2-dev/d' -e '/^ libgl-dev/d' debian/control" in stage
-    assert "! grep -n -i -E 'enable-(librist|libxml2|libbluray|librsvg|sdl2|opengl)' debian/rules" in stage
+    assert "sed -i -e '/--enable-librist/d' -e 's/--enable-\\(libxml2\\|libbluray\\|librsvg\\|sdl2\\|opengl\\|libssh\\|libpulse\\|librabbitmq\\|libfontconfig\\|libopenjpeg\\|libass\\|libzmq\\|pocketsphinx\\)\\b/--disable-\\1/' -e 's/^CONFIG += --disable-sndio$/& --disable-xlib --disable-libxcb --disable-vdpau/' debian/rules" in stage
+    assert "-e '/^ librist-dev/d' -e '/^ libxml2-dev/d' -e '/^ libbluray-dev/d' -e '/^ librsvg2-dev/d' -e '/^ libsdl2-dev/d' -e '/^ libgl-dev/d' -e '/^ libssh-dev/d' -e '/^ libpulse-dev/d' -e '/^ librabbitmq-dev/d' -e '/^ libfontconfig-dev/d' -e '/^ libopenjp2-7-dev/d' -e '/^ libxcb[a-z0-9-]*-dev/d' -e '/^ libxv-dev/d' -e '/^ libass-dev/d' -e '/^ libzmq3-dev/d' -e '/^ libpocketsphinx-dev/d' -e '/^ libvdpau-dev/d' debian/control" in stage
+    assert "! grep -n -i -E 'enable-(librist|libxml2|libbluray|librsvg|sdl2|opengl|libssh|libpulse|librabbitmq|libfontconfig|libopenjpeg|libass|libzmq|pocketsphinx)' debian/rules" in stage
     assert "ge '7:7.1.6-0+deb13u1'" in stage
+    assert "DPKG_GENSYMBOLS_CHECK_LEVEL" not in stage
+    assert "sed -i -e '/ av_vdpau_/d' -e '/ av_alloc_vdpaucontext@/d' debian/libavcodec61.symbols.in" in stage
+    assert "grep -q -- '--disable-xlib --disable-libxcb --disable-vdpau' debian/rules" in stage
+    assert 'DEB_BUILD_OPTIONS="nocheck nodoc noautodbgsym' in stage
     assert "+fdm1" in stage
     assert "--allow-unauthenticated" not in stage and "--allow-insecure" not in stage
     # Only the two reviewed edits (configure flags in rules, build dependencies in control) modify the Debian packaging.
-    assert len(re.findall(r"\bsed -i\b", stage)) == 2
+    assert len(re.findall(r"\bsed -i\b", stage)) == 3
 
 
 def test_music_and_media_builder_stages_are_identical():
