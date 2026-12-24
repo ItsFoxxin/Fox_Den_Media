@@ -16,6 +16,13 @@
 
 - Refs #170: the `ffmpeg-builder` stage of the Music and Media images now retries a failed Debian download up to three times (`Acquire::Retries=3`), so one connection reset no longer fails CI. The stage first prints the `apt` and `libapt-pkg7.0` versions and fails the build unless both are at least `3.0.4`, the CVE-2026-109518 fix that made retries unsafe before (#87). Signed-APT verification, version guards and the runtime stage are unchanged. CI/build hardening only, so VERSION is unchanged.
 
+## 0.16.0 - 2026-12-24
+
+### Changed
+
+- Refs #76: the `ffmpeg-builder` stage of the Music and Media Dockerfiles now also configures Debian's FFmpeg source with `--disable-libssh`, `--disable-libpulse`, `--disable-xlib`, `--disable-libxcb`, `--disable-vdpau`, `--disable-librabbitmq`, `--disable-libfontconfig`, `--disable-libopenjpeg`, `--disable-libass`, `--disable-libzmq` and `--disable-pocketsphinx` (and drops their `-dev` build dependencies), the same class of change as the librist and libxml2 removals; version suffix `+fdm1` unchanged. The last four are required to actually remove the `fontconfig`/`expat`, `krb5`, `libpulse` and `libx11` packages from the image, because Debian's `libass9`, `libzmq5`, `libsphinxbase3t64` and `libvdpau1` packages pull them in. `DPKG_GENSYMBOLS_CHECK_LEVEL=0` is set for the build because `--disable-vdpau` removes five public `av_vdpau_*` symbols from `libavcodec` (no application links against them). The runtime stage now also fails the build if any `libssh*`, `libpulse*`, `librabbitmq*`, `libopenjp2*`, `libass*`, `libzmq*`, `libvdpau*`, `libsphinxbase*`, `libpocketsphinx*` or Kerberos (`libkrb5*`, `libgssapi-krb5*`, `libk5crypto*`) package (besides the existing guards) is installed. No filter allowlist or other capability reduction is included.
+- Functionality removed from FFmpeg (unused by the applications, which allow only the `file` protocol): the `sftp`, `amqp` and `zmq` protocols, PulseAudio input (and the pocketsphinx speech filter dependency), X11 grab devices, VDPAU hardware decoding, the `subtitles`/`ass` filters (libass), `drawtext` font lookup via fontconfig, the `asr` filter and the libopenjpeg JPEG 2000 wrapper (the native JPEG 2000 codec remains).
+
 ## 0.15.0 - 2026-12-24
 
 ### Changed
