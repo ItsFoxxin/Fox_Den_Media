@@ -37,7 +37,7 @@ Companion documents: [release checklist](release-1.0-checklist.md), [owner setup
 | R3 | `ghcr-candidates.yml` builds and attests Portal, Music and Media once | Approval issue with `GHCR-CANDIDATE-GO <sha>` |
 | Baseline acceptance | Owner accepts the reviewed baseline, which fixes its digest | Done right before the lock. The lock through the acceptance run must fit in 24 h |
 | Lock | Owner runs `scripts.release_lock_producer` offline (schema 2) | R3 evidence, reviewed upstream pins, baseline digest, rendered Compose |
-| A | `trivy-digest-security.yml`, `stage=collect` | R3 run ID, lock and rendered Compose variables |
+| A | `trivy-digest-security.yml`, `stage=collect`. Also attests `ffmpeg-packages.json` (Debian source version, `+fdm1` suffix, installed `ffmpeg`/`libavformat61`/`libavcodec61` per image digest); an inventory only, not part of the signed security contract | R3 run ID, lock and rendered Compose variables |
 | Review | Reviewer prepares and signs dispositions offline | Reviewer identity and a signing helper (none exists yet) |
 | SEC-SUB | Submission workflow (draft PR #147, not on `dev`) | Lifecycle record, R3 and A run IDs, the reviewer-signed bundle (commit and SHA-256) and a dispatcher other than A's |
 | B | `security-disposition-review.yml` | A and SEC-SUB |
