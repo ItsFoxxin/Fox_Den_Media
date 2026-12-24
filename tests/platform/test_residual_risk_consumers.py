@@ -531,3 +531,59 @@ def test_secsub_unpack_allows_the_envelope_name_only(tmp_path):
     bundle.write_bytes(raw)
     with pytest.raises(sub.SubmissionError, match="Unexpected bundle path"):
         sub.unpack(bundle, hashlib.sha256(raw).hexdigest(), tmp_path / "out2")
+
+
+# ----------------------------------------- R5 static survivors (delta review)
+
+def test_r5_authorization_must_name_this_document(tmp_path):
+    c = r4_case(tmp_path)
+    document, verification, sha = r5_bundle(c)
+    rewrite_envelope(c, verification, lambda e: e["authorization"].update(
+        disposition_document_sha256="sha256:" + "0" * 64))
+    # Make the signed result agree with the rewritten authorization, so only the
+    # document-hash binding can still refuse it.
+    path = c["output"] / "integration/disposition-verification.json"
+    result = json.loads(path.read_text())
+    envelope = json.loads((c["output"] / "integration/residual-risk-authorization.json").read_text())
+    result["residual_risk"]["authorization_sha256"] = R5.canonical_hash(envelope["authorization"])
+    write(path, result)
+    verification["files"]["integration/disposition-verification.json"] = R5.hash_file(path)
+    verification["disposition_review"]["verification_sha256"] = "sha256:" + R5.hash_file(path)
+    with pytest.raises(Exception, match="not bound to the signed policy and authorization"):
+        validate(c, verification, sha)
+
+
+def test_r5_claim_count_must_equal_residual_record_count(tmp_path):
+    c = r4_case(tmp_path)
+    document, verification, sha = r5_bundle(c)
+    path = c["output"] / "integration/disposition-verification.json"
+    result = json.loads(path.read_text())
+    result["residual_risk"]["count"] = 2
+    write(path, result)
+    verification["files"]["integration/disposition-verification.json"] = R5.hash_file(path)
+    verification["disposition_review"]["verification_sha256"] = "sha256:" + R5.hash_file(path)
+    with pytest.raises(Exception, match="not bound to the signed policy and authorization"):
+        validate(c, verification, sha)
+
+
+def test_r5_residual_files_without_residual_records_are_refused(tmp_path):
+    """No residual record and no claim in the result, yet residual files are sealed."""
+    from test_r4_integrated_v2_consumer import evidence as plain_evidence
+    case = plain_evidence(tmp_path, "HIGH", "FIXED")
+    signed, document = accept(case)
+    binding = consumer.stage_independent_dispositions(
+        review_dir=case["review"], output=case["output"], dispositions=document,
+        signed_result=signed, binding=case["contract"]["disposition_review"], review_id=236)
+    files = {p.relative_to(case["output"]).as_posix(): consumer.sha_file(p)
+             for p in case["output"].rglob("*.json")}
+    (case["output"] / "security-contract.json").write_text(json.dumps(case["contract"]))
+    files["security-contract.json"] = R5.hash_file(case["output"] / "security-contract.json")
+    verification = {"disposition_review": binding, "files": files}
+    sha = R5.hash_file(case["scan"] / "release-lock.json")
+    assert R5.validate_disposition_bundle(case["output"], verification, SOURCE, sha,
+                                          case["lock"])["result"]["cleared_finding_count"] == 1
+    smuggled = case["output"] / "integration/residual-risk-policy.json"
+    write(smuggled, policy_doc())
+    verification["files"]["integration/residual-risk-policy.json"] = R5.hash_file(smuggled)
+    with pytest.raises(Exception, match="Residual risk evidence without residual risk records"):
+        R5.validate_disposition_bundle(case["output"], verification, SOURCE, sha, case["lock"])

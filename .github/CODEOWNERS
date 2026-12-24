@@ -1,0 +1,8 @@
+# Code owners (Issue #76). Review by an owner is enforced only where the branch
+# ruleset enables "Require review from Code Owners"; that setting is an owner
+# decision and is NOT changed by this file.
+#
+# Owner-pinned residual-risk policy (inactive extension of the disposition
+# verifier). The file does not exist yet; creating or changing it must need the
+# repository owner. Its hash is also bound into every owner-signed authorization.
+/security/residual-risk-policy.json @ItsFoxxin
