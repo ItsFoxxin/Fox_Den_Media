@@ -1,0 +1,6 @@
+# actionlint v1.7.12 predates GitHub's `vulnerability-alerts` GITHUB_TOKEN scope (2026-09-03),
+# which R4 needs to read Dependabot alerts (Issue #186). Ignore only that message, only here.
+paths:
+  .github/workflows/ghcr-verify.yml:
+    ignore:
+      - 'unknown permission scope "vulnerability-alerts"'
