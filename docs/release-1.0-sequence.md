@@ -1,6 +1,6 @@
 # 1.0.0 release sequence
 
-**Status:** explanatory, written against `dev` `0fc6690` (0.14.1). It authorizes nothing and adds no gate. It puts the existing gates in the order the workflows and verifiers require. Where it disagrees with a workflow or verifier, the source wins. Every step that changes GitHub settings, `main`, a registry, a Release or the NAS needs the owner's separate approval. 1.0.0 is **NO-GO**.
+**Status:** explanatory, written against `dev` `d581a7f` (0.14.1). It authorizes nothing and adds no gate. It puts the existing gates in the order the workflows and verifiers require. Where it disagrees with a workflow or verifier, the source wins. Every step that changes GitHub settings, `main`, a registry, a Release or the NAS needs the owner's separate approval. 1.0.0 is **NO-GO**.
 
 Companion documents: [release checklist](release-1.0-checklist.md), [owner setup](owner-release-infrastructure-setup.md), [NAS campaign](nas-consolidated-campaign.md), [attended execution plan](nas-attended-execution-plan.md), [R5 publication](release-publication-r5.md).
 
@@ -17,7 +17,7 @@ Companion documents: [release checklist](release-1.0-checklist.md), [owner setup
 
 ### 1. Before promotion (on `dev`)
 
-1. Finish engineering, including every source change the release chain needs: the pinned keys in `security/disposition-owner-keys.json`, the submission workflow (PR #147) and the disposition signing helper. Set `VERSION=1.0.0` and the matching README, Compose, Media version and changelog. Any later source change produces a new SHA.
+1. Finish engineering, including every source change the release chain needs: the pinned keys in `security/disposition-owner-keys.json`, the disposition signing helper (the submission workflow, PR #147, is on `dev`; it must also reach `main`). Set `VERSION=1.0.0` and the matching README, Compose, Media version and changelog. Any later source change produces a new SHA.
 2. Freeze an exact SHA with required checks green (S0).
 3. Run NAS sessions S1, S2 and S3 against that SHA with locally built test images. Final GHCR digests do not exist yet and are not required here.
 4. Prepare the operational baseline evidence and have it independently reviewed. The owner acceptance is dated later (stage 3).
@@ -39,7 +39,7 @@ Companion documents: [release checklist](release-1.0-checklist.md), [owner setup
 | Lock | Owner runs `scripts.release_lock_producer` offline (schema 2) | R3 evidence, reviewed upstream pins, baseline digest, rendered Compose |
 | A | `trivy-digest-security.yml`, `stage=collect`. Also attests `ffmpeg-packages.json` (Debian source version, `+fdm1` suffix, installed `ffmpeg`/`libavformat61`/`libavcodec61` per image digest); an inventory only, not part of the signed security contract | R3 run ID, lock and rendered Compose variables |
 | Review | Reviewer prepares and signs dispositions offline | Reviewer identity and a signing helper (none exists yet) |
-| SEC-SUB | Submission workflow (draft PR #147, not on `dev`) | Lifecycle record, R3 and A run IDs, the reviewer-signed bundle (commit and SHA-256) and a dispatcher other than A's |
+| SEC-SUB | `security-disposition-submission.yml` (merged to `dev` via #147; must be on `main`) | Lifecycle record, R3 and A run IDs, the reviewer-signed bundle (commit and SHA-256) and a dispatcher other than A's |
 | B | `security-disposition-review.yml` | A and SEC-SUB |
 | C | `trivy-digest-security.yml`, `stage=finalize` | A and B run IDs |
 | Acceptance | `release-acceptance.yml` with `disposition=accepted` | Baseline owner acceptance at most 24 h old |
