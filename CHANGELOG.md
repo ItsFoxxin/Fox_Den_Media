@@ -4,6 +4,7 @@
 
 ### Added
 
+- Refs #171, #76: R4 stage A now records, per first-party image digest, the Debian FFmpeg source version, the installed `ffmpeg`/`libavformat61`/`libavcodec61` versions and any installed `librist*`/`libmbed*`/`libcjson*` package in an attested `ffmpeg-packages.json`, and fails closed unless Music and Media carry the librist-free `+fdm1` rebuild. Release evidence tooling only: no runtime image, publication or NAS change, so VERSION is unchanged.
 - Refs #143: `scripts/release_lock_producer.py` produces the schema-2 candidate release lock (typed `initial-operational-baseline` or `authenticated-release` rollback target) from R3 candidate evidence and owner-reviewed upstream pins, verifies the exact bytes with the shared FR-01 dispatcher and writes them once, privately. Tooling and tests only: no workflow, runtime image, tag, release or NAS change, so VERSION is unchanged.
 
 ## 0.14.1 - 2026-12-23
