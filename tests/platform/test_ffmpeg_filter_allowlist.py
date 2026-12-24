@@ -59,12 +59,18 @@ def test_runtime_guard_compares_the_real_filter_list(path):
 
 
 def test_applications_only_use_commands_that_need_no_user_filters():
-    """No application code may ask ffmpeg/ffprobe for a user-specified filter; if one starts to, the allowlist must be revisited."""
+    """No application code may ask ffmpeg/ffprobe for a user-specified filter or bitstream filter; if one starts to, revisit the allowlist."""
+    pattern = re.compile(r"""["'`](?:-(?:vf|af|lavfi|filter_complex|filter_complex_script|filter_script|bsf|absf|vbsf)(?::[\w:]+)?|-filter(?::[\w:]+)?)["'`]|lavfi""")
     offenders = []
     for base in ("apps/media/app", "apps/music/backend/src"):
         for path in (ROOT / base).rglob("*.py"):
-            text = path.read_text()
-            for flag in ("-vf", "-af", "-filter_complex", "-lavfi", "-filter:", "-bsf", "-f\", \"lavfi"):
-                if f'"{flag}"' in text:
-                    offenders.append(f"{path.relative_to(ROOT)}: {flag}")
+            for number, line in enumerate(path.read_text().splitlines(), 1):
+                if pattern.search(line):
+                    offenders.append(f"{path.relative_to(ROOT)}:{number}: {line.strip()}")
     assert not offenders, offenders
+
+
+@pytest.mark.parametrize("flag", ['"-vf"', '"-af"', "'-filter:a'", '"-bsf:a"', '"-filter:v:0"', '"-filter_complex"', '"-lavfi"', '"-f", "lavfi"'])
+def test_tripwire_pattern_matches_flag_variants(flag):
+    pattern = re.compile(r"""["'`](?:-(?:vf|af|lavfi|filter_complex|filter_complex_script|filter_script|bsf|absf|vbsf)(?::[\w:]+)?|-filter(?::[\w:]+)?)["'`]|lavfi""")
+    assert pattern.search(f"cmd = [{flag}, x]")

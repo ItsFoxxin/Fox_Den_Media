@@ -34,13 +34,13 @@ The Music pipeline needs no filter at all (`ffprobe`, and `-c:a copy` M4A remux 
 
 ## Removed capabilities (explicit)
 
-Everything not listed above is gone from the shipped `ffmpeg`/`ffprobe`/libavfilter: all user-specified filters (`-vf`, `-af`,
-`-filter_complex`, `-lavfi`), including audio effects (volume, loudnorm, aecho, equalizer, ...), video effects (overlay, drawtext,
+Everything not listed above is gone from the shipped `ffmpeg`/`ffprobe`/libavfilter. `-vf`/`-af`/`-filter_complex`/`-lavfi` still parse, but only the 19
+allowlisted filters can be named in them (e.g. `-vf scale`, `-vf hflip`, `-af aresample` still work); every other filter is gone, including audio effects (volume, loudnorm, aecho, equalizer, ...), video effects (overlay, drawtext,
 subtitles, fps, eq, thumbnail, ...), `movie`/`amovie`, `amix`, `concat`, `showwaves`/`showspectrum`, test sources (`testsrc`,
 `anullsrc`, `nullsrc`, ...), and every OpenCL/CUDA/Vulkan/VAAPI/QSV/libplacebo/zscale/vidstab/LADSPA/LV2/frei0r/rubberband
 filter. OpenCL and glslang support is gone. No application command uses any of it (`tests/platform/test_ffmpeg_filter_allowlist.py`
 fails if application code ever passes `-vf/-af/-filter_complex/-lavfi/-bsf`). A rotated-video or cropped-stream decode still works
-(covered by the matrix). Runtime packages no longer installed because libavfilter no longer links them: libglib2.0-0t64,
+(covered by the matrix). OpenCL/GPU filter support cannot be added later without a new allowlist decision. Runtime packages no longer installed because libavfilter no longer links them: libglib2.0-0t64,
 libharfbuzz0b, libfribidi0, libgraphite2-3, libplacebo349, libvulkan1, ocl-icd-libopencl1, libvidstab1.1, libzimg2, librubberband2,
 libmysofa1, libflite1, libbs2b0, liblilv/serd/sord/sratom/zix, libfftw3-double3, libatomic1 (20 packages; image 554 -> 460 MB Media, 660 -> 567 MB Music).
 
@@ -68,8 +68,7 @@ libmysofa1, libflite1, libbs2b0, liblilv/serd/sord/sratom/zix, libfftw3-double3,
 * A Debian FFmpeg update that changes `debian/rules` makes the builder `grep` assertions fail (intended); one that makes ffmpeg auto-insert
   another filter shows up as a failing decode in the matrix and the image smoke test, not in production.
 * Applications must not start using filters (e.g. loudness normalisation, thumbnails, waveform images) without extending the allowlist.
-* CI note: the Python app suites use the Debian FFmpeg installed by `scripts/ci_install_ffmpeg.sh`, not the image build. The image-level checks are the
-  runtime guard, `scripts/smoke_containers.py` and `scripts/ffmpeg_filter_regression.py` below (not wired into CI by this PR).
+* CI note (not wired in): the regression script needs a full-filter baseline ffmpeg to generate fixtures, so it is a documented **pre-release/pre-activation step**, not a CI job. In CI the allowlist is enforced by the static tests, the builder `grep` asserts and the runtime `ffmpeg -filters` guard. The Python app suites use the Debian FFmpeg from `scripts/ci_install_ffmpeg.sh`, not the image build; the image-level checks are the runtime guard and `scripts/smoke_containers.py`.
 
 ## Reproducing the regression
 

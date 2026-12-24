@@ -51,6 +51,7 @@ jobs:
       packages: read
       issues: read
       security-events: read
+      vulnerability-alerts: read
       id-token: write
       attestations: write
     steps:
@@ -299,6 +300,11 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           SOURCE_ISSUE: ${{ inputs.source_approval_issue }}
+          # Issue #186: GITHUB_TOKEN cannot read secret-scanning alerts at all
+          # (GitHub requires an App or PAT). Step-level only; read-only, this
+          # repository only, "Secret scanning alerts: read". Never falls back
+          # to github.token and never skips the family.
+          SECRET_SCANNING_READ_TOKEN: ${{ secrets.SECRET_SCANNING_ALERTS_READ_TOKEN }}
         run: |
           set -euo pipefail
           mkdir -p governance/alerts
@@ -310,8 +316,14 @@ jobs:
             > governance/comments.json
           # Unavailable APIs or incomplete pagination are blocking, not
           # permission to describe unknown native security alerts as clear.
+          if [ -z "$SECRET_SCANNING_READ_TOKEN" ]; then
+            echo "::error::Missing SECRET_SCANNING_ALERTS_READ_TOKEN environment secret (Issue #186)"
+            exit 1
+          fi
           for family in code-scanning dependabot secret-scanning; do
-            gh api --paginate --slurp \
+            token="$GH_TOKEN"
+            if [ "$family" = "secret-scanning" ]; then token="$SECRET_SCANNING_READ_TOKEN"; fi
+            GH_TOKEN="$token" gh api --paginate --slurp \
               "repos/$GITHUB_REPOSITORY/$family/alerts?state=open&per_page=100" \
               | jq -e 'add // [] | select(type == "array")' \
               > "governance/alerts/$family.json"
