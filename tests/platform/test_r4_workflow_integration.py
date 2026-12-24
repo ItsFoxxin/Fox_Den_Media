@@ -210,3 +210,23 @@ def test_r4_rejects_missing_unsigned_or_mismatched_provenance():
     ):
         with pytest.raises(r4.ReleaseEvidenceError):
             r4.verify_attested_provenance(evidence, image, digest)
+
+
+def test_r4_native_alert_reads_have_the_token_capability_github_requires():
+    """Issue #186: Dependabot alerts need `vulnerability-alerts: read`; secret-scanning
+    alerts cannot be read with GITHUB_TOKEN, so a dedicated step-level secret is mandatory."""
+    import yaml
+    workflow = yaml.safe_load((ROOT / ".github/workflows/ghcr-verify.yml").read_text())
+    job = workflow["jobs"]["verify"]
+    assert job["permissions"]["vulnerability-alerts"] == "read"
+    assert job["permissions"]["security-events"] == "read"
+    step = next(s for s in job["steps"] if "native security alert" in s.get("name", ""))
+    # Step-level only: never workflow- or job-level, and no fallback to github.token.
+    assert "SECRET_SCANNING_ALERTS_READ_TOKEN" not in str(workflow.get("env", {}))
+    assert "SECRET_SCANNING_ALERTS_READ_TOKEN" not in str(job.get("env", {}))
+    assert step["env"]["SECRET_SCANNING_READ_TOKEN"] == "${{ secrets.SECRET_SCANNING_ALERTS_READ_TOKEN }}"
+    script = step["run"]
+    assert 'if [ -z "$SECRET_SCANNING_READ_TOKEN" ]' in script and "exit 1" in script
+    assert "|| true" not in script
+    for family in ("code-scanning", "dependabot", "secret-scanning"):
+        assert family in script
