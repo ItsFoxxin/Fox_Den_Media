@@ -1,4 +1,4 @@
-"""Static checks that Music and Media keep the librist-free FFmpeg build and its fail-closed guards (Issue #150)."""
+"""Static checks that Music and Media keep the librist/libxml2-free FFmpeg build and its fail-closed guards (Issues #150, #76)."""
 import re
 from pathlib import Path
 
@@ -27,9 +27,10 @@ def test_runtime_installs_only_the_locally_built_ffmpeg(path):
 @pytest.mark.parametrize("path", FILES)
 def test_runtime_guards_fail_closed(path):
     text = (ROOT / path).read_text()
-    assert "ge '7:7.1.6-0+deb13u1+fdm1'" in text
-    assert "grep -c -- '+fdm1$')\" = 3" in text
+    assert "ge '7:7.1.6-0+deb13u1+fdm2'" in text
+    assert "grep -c -- '+fdm2$')\" = 3" in text
     assert "'librist*' 'libmbed*' 'libcjson*'" in text
+    assert "'libxml2*' 'libbluray*' 'librsvg*' 'libsdl2*' 'libllvm*'" in text
     assert "&& ! { dpkg-query" in text
 
 
@@ -37,13 +38,13 @@ def test_runtime_guards_fail_closed(path):
 def test_builder_changes_only_librist(path):
     stage = builder((ROOT / path).read_text())
     assert "apt-get -o Acquire::Retries=0 source ffmpeg" in stage
-    assert "sed -i '/--enable-librist/d' debian/rules" in stage
-    assert "sed -i '/librist-dev/d' debian/control" in stage
-    assert "! grep -n -i 'rist' debian/rules debian/control" in stage
+    assert "sed -i -e '/--enable-librist/d' -e 's/--enable-\\(libxml2\\|libbluray\\|librsvg\\|sdl2\\|opengl\\)\\b/--disable-\\1/' debian/rules" in stage
+    assert "-e '/^ librist-dev/d' -e '/^ libxml2-dev/d' -e '/^ libbluray-dev/d' -e '/^ librsvg2-dev/d' -e '/^ libsdl2-dev/d' -e '/^ libgl-dev/d' debian/control" in stage
+    assert "! grep -n -i -E 'enable-(librist|libxml2|libbluray|librsvg|sdl2|opengl)' debian/rules" in stage
     assert "ge '7:7.1.6-0+deb13u1'" in stage
-    assert "+fdm1" in stage
+    assert "+fdm2" in stage
     assert "--allow-unauthenticated" not in stage and "--allow-insecure" not in stage
-    # Only the two librist edits modify the Debian packaging.
+    # Only the two reviewed edits (configure flags in rules, build dependencies in control) modify the Debian packaging.
     assert len(re.findall(r"\bsed -i\b", stage)) == 2
 
 

@@ -7,6 +7,17 @@
 - Refs #171, #76: R4 stage A now records, per first-party image digest, the Debian FFmpeg source version, the installed `ffmpeg`/`libavformat61`/`libavcodec61` versions and any installed `librist*`/`libmbed*`/`libcjson*` package in an attested `ffmpeg-packages.json`, and fails closed unless Music and Media carry the librist-free `+fdm1` rebuild. Release evidence tooling only: no runtime image, publication or NAS change, so VERSION is unchanged.
 - Refs #143: `scripts/release_lock_producer.py` produces the schema-2 candidate release lock (typed `initial-operational-baseline` or `authenticated-release` rollback target) from R3 candidate evidence and owner-reviewed upstream pins, verifies the exact bytes with the shared FR-01 dispatcher and writes them once, privately. Tooling and tests only: no workflow, runtime image, tag, release or NAS change, so VERSION is unchanged.
 
+## 0.15.0 - 2026-12-24
+
+### Changed
+
+- Refs #76 (CVE-2026-6653): the `ffmpeg-builder` stage of the Music and Media Dockerfiles now also configures Debian's FFmpeg source with `--disable-libxml2`, `--disable-libbluray`, `--disable-librsvg`, `--disable-sdl2` and `--disable-opengl` (and drops their `-dev` build dependencies), version suffix `+fdm2`. The runtime images no longer contain `libxml2`, `libbluray2`, `librsvg2-2`, `libsdl2-2.0-0`, `libllvm19`, `mesa-libgallium`, `gdk-pixbuf` or `shared-mime-info` (55 fewer packages). Package names, signed-archive source verification and all other configure options are unchanged. The runtime stage fails the build if any `libxml2*`, `libbluray*`, `librsvg*`, `libsdl2*` or `libllvm*` package (besides the existing librist/mbed/cjson guard) is installed, and requires `+fdm2` on `ffmpeg`, `libavformat61` and `libavcodec61`.
+
+### Security impact
+
+- Same-database Trivy comparison of the Media image's apt layer (before this change vs after): CRITICAL 1 -> 0 (CVE-2026-6653 gone), HIGH 84 -> 75, 0 added, 0 fixable either way. No suppression, exception or disposition is involved.
+- Functionality removed from FFmpeg (unused by the applications): DASH and IMF demuxers (the DASH muxer remains), the SVG decoder, the `bluray:` protocol, and the SDL/OpenGL output devices. Audio and video decoders, encoders, demuxers, muxers and protocols are otherwise identical (full `-codecs`, `-formats`, `-protocols`, `-filters` lists diffed).
+
 ## 0.14.1 - 2026-12-23
 
 ### Fixed
