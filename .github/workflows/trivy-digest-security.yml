@@ -199,6 +199,17 @@ jobs:
             --output security/context.json
           test -s security/context.json
           echo "Unfiltered A evidence collected; no vulnerability disposition or acceptance claimed." >> "$GITHUB_STEP_SUMMARY"
+      - name: Record FFmpeg packages per first-party image digest
+        shell: bash
+        env:
+          SOURCE_SHA: ${{ inputs.source_sha }}
+        run: |
+          set -euo pipefail
+          # Inventory of the SPDX bytes above; fails closed unless Music and Media
+          # carry the librist-free +fdm1 FFmpeg rebuild (Issue #171).
+          python -m scripts.ffmpeg_evidence \
+            --plan security/scan-plan.json --reports security/reports \
+            --source-sha "$SOURCE_SHA" --output security/ffmpeg-packages.json
       - name: Attest exact Phase A source, lock, scanner and policy bytes
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
@@ -208,6 +219,7 @@ jobs:
             security/rendered-release-compose.json
             security/scanner.json
             security/vulnerability-exceptions.json
+            security/ffmpeg-packages.json
       - name: Upload signed original A inputs without clearing severe findings
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
@@ -218,6 +230,7 @@ jobs:
             security/rendered-release-compose.json
             security/scanner.json
             security/vulnerability-exceptions.json
+            security/ffmpeg-packages.json
             security/reports/
           if-no-files-found: error
           retention-days: 30
