@@ -5,6 +5,7 @@
 ### Fixed
 
 - Fixes #177: `release-publish.yml` ran `scripts.release_publication` before installing the pinned `cryptography`, which the module imports at load time (since #159), so both the preflight and publish jobs failed at their first publication step (fail closed). The pinned install now runs right after `setup-python` in each job, in a step with no secrets or step-level environment (job-level tokens are also unset), so `RELEASE_PROTECTION_CHECK_TOKEN` stays confined to the protection-check and publish steps. Workflow and test only: no runtime image, tag, release or NAS change, so VERSION is unchanged.
+- Refs #176: `release-acceptance.yml` now installs the pinned `cryptography==50.0.2` before running `scripts.release_acceptance`, which has imported it at module level since #159. Workflow-only and fail-closed before (no receipt was produced), so VERSION is unchanged; the install step carries no secret or token. A regression test checks every `scripts.*` module invoked by the workflow against its module-level imports.
 
 ### Added
 
