@@ -156,8 +156,10 @@ def norm(text: bytes) -> str:
 def main_run(args) -> int:
     fixtures, work = Path(args.fixtures), Path(args.work)
     work.mkdir(parents=True, exist_ok=True)
-    os.chmod(work, 0o777)
     uid = args.uid
+    os.chmod(work, 0o700)
+    if uid is not None:
+        os.chown(work, uid, uid)  # only the non-root test user (and root) may write here
     results = {"label": args.label, "uid": uid, "checks": {}}
     ffmpeg, ffprobe = args.ffmpeg, args.ffprobe
 
