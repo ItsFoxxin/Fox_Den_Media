@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Fixed
+
+- Refs #176: `release-acceptance.yml` now installs the pinned `cryptography==50.0.2` before running `scripts.release_acceptance`, which has imported it at module level since #159. Workflow-only and fail-closed before (no receipt was produced), so VERSION is unchanged; the install step carries no secret or token. A regression test checks every `scripts.*` module invoked by the workflow against its module-level imports.
+
 ### Added
 
 - Refs #171, #76: R4 stage A now records, per first-party image digest, the Debian FFmpeg source version, the installed `ffmpeg`/`libavformat61`/`libavcodec61` versions and any installed `librist*`/`libmbed*`/`libcjson*` package in an attested `ffmpeg-packages.json`, and fails closed unless Music and Media carry the librist-free `+fdm1` rebuild. Release evidence tooling only: no runtime image, publication or NAS change, so VERSION is unchanged.
