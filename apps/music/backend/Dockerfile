@@ -2,7 +2,7 @@
 
 # Debian-source FFmpeg rebuilt WITHOUT librist (Issue #150) and WITHOUT libxml2, libbluray, librsvg, SDL2 and OpenGL (Issue #76,
 # CVE-2026-6653). Same signed Debian source package (apt-get source verifies the archive signatures); only those configure flags
-# and their -dev build dependencies are removed, version suffix +fdm2. Removes librist4, libmbedcrypto16 (CVE-2026-115490/-116375),
+# and their -dev build dependencies are removed, version suffix +fdm1. Removes librist4, libmbedcrypto16 (CVE-2026-115490/-116375),
 # libcjson1, libxml2 and everything only they pulled in (librsvg2, libbluray2, libsdl2, mesa/libllvm19, gdk-pixbuf, shared-mime-info)
 # from the runtime closure; package names and every audio/video codec, demuxer, muxer and protocol the applications use are
 # unchanged. Dropped: DASH/IMF demuxers (XML), SVG decoder, bluray protocol, SDL/OpenGL output devices. The runtime stage asserts
@@ -22,7 +22,7 @@ RUN set -eux; \
     sed -i -e '/^ librist-dev/d' -e '/^ libxml2-dev/d' -e '/^ libbluray-dev/d' -e '/^ librsvg2-dev/d' -e '/^ libsdl2-dev/d' -e '/^ libgl-dev/d' debian/control; \
     ! grep -n -i -E 'enable-(librist|libxml2|libbluray|librsvg|sdl2|opengl)' debian/rules; \
     ! grep -n -i -E '^ (librist|libxml2|libbluray|librsvg2|libsdl2|libgl)-dev' debian/control; \
-    dch --force-bad-version --newversion "${version}+fdm2" --distribution trixie 'Rebuild without librist, libxml2, libbluray, librsvg, sdl2 and opengl (Fox Den Media Issues #150, #76).'; \
+    dch --force-bad-version --newversion "${version}+fdm1" --distribution trixie 'Rebuild without librist, libxml2, libbluray, librsvg, sdl2 and opengl (Fox Den Media Issues #150, #76).'; \
     DEB_BUILD_OPTIONS="nocheck nodoc noautodbgsym parallel=$(nproc)" dpkg-buildpackage -b -uc -us -j"$(nproc)"; \
     cd /build; \
     cp ffmpeg_*.deb libavcodec[0-9]*.deb libavdevice[0-9]*.deb libavfilter[0-9]*.deb libavformat[0-9]*.deb libavutil[0-9]*.deb libpostproc[0-9]*.deb libswresample[0-9]*.deb libswscale[0-9]*.deb /out/; \
@@ -74,8 +74,8 @@ RUN --mount=type=bind,from=ffmpeg-builder,source=/out,target=/ffmpeg-debs \
     && dpkg --compare-versions "$(dpkg-query -W -f='${Version}' liblastlog2-2)" ge '2.41.5-0+deb13u1' \
     && dpkg --compare-versions "$(dpkg-query -W -f='${Version}' mount)" ge '2.41.5-0+deb13u1' \
     && dpkg --compare-versions "$(dpkg-query -W -f='${Version}' util-linux)" ge '2.41.5-0+deb13u1' \
-    && dpkg --compare-versions "$(dpkg-query -W -f='${Version}' ffmpeg)" ge '7:7.1.6-0+deb13u1+fdm2' \
-    && test "$(dpkg-query -W -f='${Version}\n' ffmpeg libavformat61 libavcodec61 | grep -c -- '+fdm2$')" = 3 \
+    && dpkg --compare-versions "$(dpkg-query -W -f='${Version}' ffmpeg)" ge '7:7.1.6-0+deb13u1+fdm1' \
+    && test "$(dpkg-query -W -f='${Version}\n' ffmpeg libavformat61 libavcodec61 | grep -c -- '+fdm1$')" = 3 \
     && ! { dpkg-query -W -f='${Package} ${Status}\n' 'librist*' 'libmbed*' 'libcjson*' 'libxml2*' 'libbluray*' 'librsvg*' 'libsdl2*' 'libllvm*' 2>/dev/null | grep -q 'install ok installed'; } \
     && dpkg-query -W -f='installed-package ${Package} ${Version}\n' apt libapt-pkg7.0 openssl libssl3t64 openssl-provider-legacy libpam0g libpam-modules libpam-modules-bin libpam-runtime libzstd1 zlib1g libc6 libc-bin login.defs passwd bsdutils libblkid1 libmount1 libsmartcols1 libuuid1 liblastlog2-2 mount util-linux \
     && rm -rf /var/lib/apt/lists/* \
