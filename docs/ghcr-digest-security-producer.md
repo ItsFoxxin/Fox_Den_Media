@@ -73,6 +73,17 @@ Stage A and Stage C parse the **original unmodified Trivy vulnerability report J
 
 On the existing assigned branch, `python -m pytest tests/platform/test_ghcr_digest_security.py -q`; repository validation additionally runs all platform tests, actionlint, CodeQL, advisory Dependency Review and Trivy. Fixtures exercise A HIGH/CRITICAL evidence retention, v2 structural compatibility under synthetic B input, UNKNOWN final rejection, missing/unmatched findings, exact review hash, wrong lock/scan/source/digest, stale review and incomplete upstream scope. The cross-stage regression separately uses actual merged `verify_security_dispositions.verify()` and ephemeral synthetic Ed25519 reviewer/owner signatures with complete R2 lock, original nested CVSS decimals `3.7`, `7.8`, `8.1`, current signed synthetic lifecycle, CRITICAL NOT_AFFECTED owner concurrence and original-byte tamper rejection; its verification output is passed through the actual producer C and merged `require_r4_contract_v2()` adapter. **This does not authenticate GitHub OIDC workflow attestations, owner-managed identities/keys or protected environments.** PR #93's independent verifier tests also run in platform CI. The C workflow imports the integrated verifier's `require_r4_contract_v2` helper and independently re-runs its CLI against authenticated B and fresh owner-managed trust. Synthetic success does not replace actual attestations, keys, or lifecycle anti-rollback.
 
+## FFmpeg package record (Issue #171)
+
+Stage A writes `ffmpeg-packages.json` beside `context.json`, attests it and uploads it in `ghcr-security-contract-v2-inputs`. `scripts/ffmpeg_evidence.py` derives it from the same SPDX files, one entry for each of Portal, Music and Media:
+
+- `ref`, `manifest_digest`, `platform_digest` and `sbom_sha256` bind the entry to the scanned image and SBOM bytes.
+- `ffmpeg_source_versions` is the exact Debian source version (including epoch), and `fdm1_suffix` says whether it ends in `+fdm1`.
+- `packages` lists the installed `ffmpeg`, `libavformat61` and `libavcodec61` versions, or `null` when absent.
+- `excluded_packages_installed` lists any `librist*`, `libmbed*` or `libcjson*` package.
+
+The step fails when Music or Media lacks one of the three packages, does not use one consistent `+fdm1` source version, or has an excluded package. Portal is recorded without that requirement. The record is a package inventory only: it is not part of the signed v2 context or security contract, disposes no finding and approves no release. Verify it with `gh attestation verify ffmpeg-packages.json` using the same signer and source digest as `context.json`.
+
 **Rollback:** this PR changes only a draft manual producer workflow and scripts, never images or user data. Disable the unapproved dispatch/arming variables and do not promote the code to `main` until separately reviewed. No root VERSION bump for preparatory security infrastructure.
 
 **Integration note (2026-11-11):** PR #84's existing draft branch was synchronized with protected `dev` at `3baeb97c9b053e352f47da9c1074a4e53ab244e9` after #95 merged. The independent #93/#95 verifier code is used unchanged; the five-file producer-only diff and root VERSION `0.9.9` are preserved. This branch reconciliation is not a protected `dev` merge, version release or operational security acceptance. Hosted CI results apply only to their exact respective commit SHA.
