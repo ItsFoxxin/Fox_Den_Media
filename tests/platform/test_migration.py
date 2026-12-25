@@ -1944,7 +1944,17 @@ import stat as _stat  # noqa: E402
 
 SPECIAL_FILE_MODES = {"setuid.bin": 0o4755, "setgid.bin": 0o2755, "setuid-setgid.bin": 0o6750, "plain.bin": 0o640}
 SPECIAL_ROLE_DIR = "gluetun-config"  # a role directory; its setgid bit is recorded as the role mode
-needs_root = pytest.mark.skipif(os.geteuid() != 0, reason="PRIVILEGED: real chown needs root; run in a disposable root identity")
+@pytest.fixture
+def require_root() -> None:
+    """Real chown needs root. CI's root step sets FOXDEN_REQUIRE_PRIVILEGED=1 so a missing capability fails there."""
+    if os.geteuid() != 0:
+        message = "not-exercised: PRIVILEGED real chown needs root; run in a disposable root identity"
+        if os.environ.get("FOXDEN_REQUIRE_PRIVILEGED") == "1":
+            pytest.fail(f"{message} (FOXDEN_REQUIRE_PRIVILEGED=1 forbids skipping this capability)", pytrace=False)
+        pytest.skip(message)
+
+
+needs_root = pytest.mark.usefixtures("require_root")
 
 
 def special_bit_archive(tmp_path: Path, owner: tuple[int, int] | None = None) -> tuple[Path, dict[str, int]]:
