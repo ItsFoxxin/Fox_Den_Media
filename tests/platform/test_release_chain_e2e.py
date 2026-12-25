@@ -247,20 +247,101 @@ def test_swapped_receipt_breaks_initialization_binding(tmp_path, monkeypatch):
         _publish_check(case, monkeypatch, bad, x["source"], ia.MemoryNonceStore())
 
 
-def test_tampered_initialization_signature_is_refused(tmp_path, monkeypatch):
+def test_modified_initialization_document_is_refused_before_signature(tmp_path, monkeypatch):
     case, x, out = _bundle(tmp_path, monkeypatch)
     bad = _copy(out, tmp_path)
     doc = bad / "integration" / "first-release-initialization.json"
     obj = json.loads(doc.read_bytes())
     obj["version"] = "1.0.1"
     doc.write_bytes(json.dumps(obj, sort_keys=True).encode())
-    with pytest.raises(R5.ReleaseBlocked):
+    with pytest.raises(R5.ReleaseBlocked, match="FR01_"):
         _publish_check(case, monkeypatch, bad, x["source"], ia.MemoryNonceStore())
+
+
+def _direct_verify(case, x, root, store=None):
+    """Call the init verifier on the bundle's staged files so the exact refusal message is visible."""
+    lock_raw = (root / "release-lock.json").read_bytes()
+    lock = c.verify_lock_bytes(lock_raw, expected_source=x["source"])
+    return ia.verify_first_release(
+        document_raw=(root / "integration/first-release-initialization.json").read_bytes(),
+        signature_raw=(root / "integration/first-release-initialization-signature.json").read_bytes(),
+        lock_raw=lock_raw, receipt_raw=(root / "integration/rollback-report.json").read_bytes(),
+        baseline_sha256=c.rollback_binding(lock)[1], source_sha=x["source"],
+        now=case["now"].strftime("%Y-%m-%dT%H:%M:%SZ"),
+        key_policy=json.loads((case["trust"] / "key-policy.json").read_bytes()),
+        lifecycle_sequence=case["owner_lifecycle"]["lifecycle"]["sequence"], store=store)
+
+
+def test_untouched_bundle_initialization_verifies_directly(tmp_path, monkeypatch):
+    case, x, out = _bundle(tmp_path, monkeypatch)
+    assert _direct_verify(case, x, out)["nonce"] == h("nonce")
+
+
+def test_reserialized_initialization_document_no_longer_matches_signature(tmp_path, monkeypatch):
+    # Same fields, different bytes: only the signature's document digest can catch this.
+    case, x, out = _bundle(tmp_path, monkeypatch)
+    bad = _copy(out, tmp_path)
+    doc = bad / "integration" / "first-release-initialization.json"
+    doc.write_bytes(json.dumps(json.loads(doc.read_bytes()), sort_keys=True, indent=1).encode())
+    with pytest.raises(c.ContractError, match="does not cover these document bytes") as err:
+        _direct_verify(case, x, bad)
+    assert err.value.code == "FR01_BINDING_MISMATCH"
+    with pytest.raises(R5.ReleaseBlocked, match="FR01_BINDING_MISMATCH"):
+        _publish_check(case, monkeypatch, bad, x["source"], ia.MemoryNonceStore())
+
+
+def test_flipped_signature_bytes_fail_the_ed25519_check(tmp_path, monkeypatch):
+    import base64
+    case, x, out = _bundle(tmp_path, monkeypatch)
+    bad = _copy(out, tmp_path)
+    sig = bad / "integration" / "first-release-initialization-signature.json"
+    record = json.loads(sig.read_bytes())
+    raw = bytearray(base64.b64decode(record["signature"]))
+    raw[0] ^= 0x01
+    record["signature"] = base64.b64encode(bytes(raw)).decode("ascii")
+    sig.write_bytes(json.dumps(record, sort_keys=True, separators=(",", ":")).encode())
+    with pytest.raises(c.ContractError, match="invalid initialization signature") as err:
+        _direct_verify(case, x, bad)
+    assert err.value.code == "FR01_APPROVAL_INVALID"
+    with pytest.raises(R5.ReleaseBlocked, match="FR01_APPROVAL_INVALID"):
+        _publish_check(case, monkeypatch, bad, x["source"], ia.MemoryNonceStore())
+
+
+def test_signature_by_unpinned_key_is_refused(tmp_path, monkeypatch):
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    case, x, out = _bundle(tmp_path, monkeypatch)
+    bad = _copy(out, tmp_path)
+    doc = bad / "integration" / "first-release-initialization.json"
+    stranger = Ed25519PrivateKey.generate()
+    (bad / "integration" / "first-release-initialization-signature.json").write_bytes(
+        ia.sign(stranger, doc.read_bytes(), "unpinned-key-b"))
+    with pytest.raises(c.ContractError, match="unpinned key") as err:
+        _direct_verify(case, x, bad)
+    assert err.value.code == "FR01_APPROVAL_INVALID"
+    # Right key id but a different private key: the signature must fail, not the key lookup.
+    (bad / "integration" / "first-release-initialization-signature.json").write_bytes(
+        ia.sign(stranger, doc.read_bytes(), lf.KEY_ID))
+    with pytest.raises(c.ContractError, match="invalid initialization signature"):
+        _direct_verify(case, x, bad)
+
+
+def test_initialization_validity_window_boundaries(tmp_path, monkeypatch):
+    case, x, out = _bundle(tmp_path, monkeypatch)
+    expires = _dt.datetime.strptime(json.loads((out / "integration/first-release-initialization.json")
+                                               .read_bytes())["expires_at"], "%Y-%m-%dT%H:%M:%SZ")
+    just_before = (expires - _dt.timedelta(seconds=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    at_expiry = expires.strftime("%Y-%m-%dT%H:%M:%SZ")
+    assert _publish_check(case, monkeypatch, out, x["source"], ia.MemoryNonceStore(), now=just_before)
+    with pytest.raises(R5.ReleaseBlocked):
+        _publish_check(case, monkeypatch, out, x["source"], ia.MemoryNonceStore(), now=at_expiry)
 
 
 @pytest.mark.parametrize("dropped", [1, 2, 3])
 def test_missing_owner_approval_stops_assembly_without_bundle(tmp_path, monkeypatch, dropped):
-    with pytest.raises(Exception) as err:
+    expected = {1: "owner approval missing: FOX_DEN_SOURCE_PROMOTION_CONFIRMED",
+                2: "owner approval missing: FOX_DEN_ROLLBACK_VERIFIED",
+                3: "expected exactly one owner initialization authorization comment"}
+    with pytest.raises(Exception, match=expected[dropped]) as err:
         assemble(tmp_path, monkeypatch, drop_comment_ids=(dropped,))
     assert not isinstance(err.value, (TypeError, KeyError, AttributeError)), repr(err.value)
     assert not (tmp_path / "release-bundle" / "release-lock.json").exists()
