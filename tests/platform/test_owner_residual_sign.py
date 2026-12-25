@@ -352,3 +352,88 @@ def test_cli_render_and_check_round_trip(tmp_path, capsys):
     # the synthetic review is dated 2026-11, so the CLI's real clock rejects it
     assert H.main(["render"] + common) == 1
     assert "expired" in capsys.readouterr().err
+
+
+# ----------------------------------------------------- gap closure (review T2)
+
+def test_post_sign_verifier_recheck_blocks_output_when_it_fails(tmp_path, monkeypatch):
+    c = setup(tmp_path)
+
+    def boom(self, authorization, signature):
+        raise v.DispositionError("synthetic verifier refusal")
+    monkeypatch.setattr(H.Prepared, "validate", boom)
+    with pytest.raises(v.DispositionError, match="synthetic verifier refusal"):
+        do_sign(c)
+    assert not (tmp_path / "out").exists()
+
+
+def test_zero_residual_records_message_is_the_explicit_guard(tmp_path):
+    c = setup(tmp_path)
+    c["doc"]["records"][0]["status"] = "FIXED"
+    c["paths"]["dispositions"].write_text(json.dumps(c["doc"]))
+    with pytest.raises(v.DispositionError):
+        H.Prepared(c["ns"], NOW)
+
+
+def test_max_records_guard_rejects_before_any_signing(tmp_path):
+    c = setup(tmp_path)
+    c["paths"]["policy"].write_text(json.dumps(dict(c["policy"], max_records=0)))
+    with pytest.raises(v.DispositionError, match="max_records"):
+        H.Prepared(c["ns"], NOW)
+    assert not (tmp_path / "out").exists()
+
+
+def test_review_that_expires_before_reassessment_can_start_is_refused(tmp_path):
+    c = setup(tmp_path)
+    prepared = H.Prepared(c["ns"], NOW)
+    prepared.dispositions = dict(prepared.dispositions, expires_at=utc(NOW))
+    with pytest.raises(v.DispositionError, match="expires too soon"):
+        prepared.build_authorization(None, None)
+
+
+@pytest.mark.parametrize("var", ["GITHUB_ACTIONS", "CI", "GITLAB_CI", "BUILDKITE", "JENKINS_URL"])
+def test_cli_render_and_sign_refuse_in_ci(tmp_path, monkeypatch, capsys, var):
+    c = setup(tmp_path)
+    monkeypatch.setenv(var, "true")
+    ns = c["ns"]
+    common = ["--context", ns.context, "--evidence-dir", ns.evidence_dir,
+              "--dispositions", ns.dispositions, "--proofs-dir", ns.proofs_dir,
+              "--policy", ns.policy, "--trust", ns.trust]
+    assert H.main(["render"] + common) == 1
+    assert "CI environment" in capsys.readouterr().err
+    assert H.main(["sign"] + common + [
+        "--key-policy", ns.key_policy, "--private-key", ns.private_key,
+        "--expect-document-sha256", ns.expect_document_sha256,
+        "--expect-policy-sha256", ns.expect_policy_sha256, "--output", ns.output]) == 1
+    assert not (tmp_path / "out").exists()
+
+
+def test_non_verifier_errors_print_only_the_exception_type(tmp_path, capsys):
+    argv = ["check", "--context", str(tmp_path / "missing.json"),
+            "--evidence-dir", str(tmp_path), "--dispositions", str(tmp_path / "x"),
+            "--proofs-dir", str(tmp_path), "--policy", str(tmp_path / "x"),
+            "--trust", str(tmp_path / "x"), "--envelope", str(tmp_path / "x")]
+    assert H.main(argv) == 1
+    err = capsys.readouterr().err.strip()
+    assert err == H.STATIC_REFUSAL + "FileNotFoundError"
+
+
+def test_non_ed25519_private_key_is_refused(tmp_path):
+    from cryptography.hazmat.primitives.asymmetric import ec
+    key = tmp_path / "ec.pem"
+    key.write_bytes(ec.generate_private_key(ec.SECP256R1()).private_bytes(
+        serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+        serialization.NoEncryption()))
+    key.chmod(0o600)
+    with pytest.raises(v.DispositionError, match="not Ed25519"):
+        H.load_private_key(key)
+
+
+def test_reviewer_key_check_is_independent_of_the_owner_equality_check(tmp_path):
+    c = setup(tmp_path)
+    prepared = H.Prepared(c["ns"], NOW)
+    # owner trust entry deliberately equal to a reviewer key: the reviewer rule must still fire
+    prepared.owner = dict(prepared.owner, public_key_pem=prepared.reviewers[
+        "github:independent-reviewer"]["public_key_pem"])
+    with pytest.raises(v.DispositionError, match="reviewer key"):
+        H.require_owner_key(c["reviewer"], prepared, c["key_policy"])
