@@ -26,6 +26,9 @@ torrents, VPN routing, clients, or prior images until an authorized rehearsal.
 | Media permissions | Stop publishers/importers | Re-apply the recorded numeric UID/GID and mode only through a root-run, reviewed restore (`--apply-ownership` or `--privileged-restore`); ACLs, extended attributes and file capabilities are not restored by the legacy archive path and must be reviewed by hand. Validate synthetic write/rename before reopening |
 | Reverse proxy | Revert routing while direct services remain private | Validate prior Caddy config, TLS, WebSockets, cookies and module routes |
 
+Interrupted or failed operations (backup, restore, Restic, deploy, teardown) have their own manual
+procedures in [interrupted operations](interrupted-operations.md).
+
 ## Rollback order
 
 1. Close ingress to state-changing operations.

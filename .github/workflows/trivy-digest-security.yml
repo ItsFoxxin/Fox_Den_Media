@@ -419,6 +419,20 @@ jobs:
           # approved main. Do NOT copy it from another Worker's branch here.
           test -s scripts/verify_security_dispositions.py
           python -m pip install cryptography==50.0.2
+          # INACTIVE BY DEFAULT: same rule as the independent review workflow. The
+          # policy comes from the source commit object; with none committed, an
+          # authorization file blocks and no residual-risk flag is passed.
+          residual=()
+          if git cat-file -e "$GITHUB_SHA:security/residual-risk-policy.json" 2>/dev/null; then
+            git show "$GITHUB_SHA:security/residual-risk-policy.json" \
+              > "$RUNNER_TEMP/residual-risk-policy.json"
+            residual=(--residual-risk-policy "$RUNNER_TEMP/residual-risk-policy.json")
+            if test -f reviewed/review/residual-risk-authorization.json; then
+              residual+=(--residual-risk-authorization reviewed/review/residual-risk-authorization.json)
+            fi
+          else
+            test ! -e reviewed/review/residual-risk-authorization.json
+          fi
           python scripts/verify_security_dispositions.py verify \
             --context security/context.json --evidence-dir security \
             --dispositions reviewed/review/dispositions.json \
@@ -435,7 +449,8 @@ jobs:
             --expected-scan-run-id "$SCAN_RUN" \
             --expected-producer-actor "$SCAN_PRODUCER" \
             --output trusted/revalidated.json \
-            --owner-state-output "$RUNNER_TEMP/owner-lifecycle/owner-state.json"
+            --owner-state-output "$RUNNER_TEMP/owner-lifecycle/owner-state.json" \
+            "${residual[@]}"
           cmp reviewed/security/disposition-verification.json trusted/revalidated.json
       - name: Assemble strict v2 only, keeping every original report and independent proof
         shell: bash

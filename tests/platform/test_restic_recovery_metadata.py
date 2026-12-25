@@ -253,6 +253,7 @@ def fake_restic(tmp_path: Path, owner: int) -> tuple[Path, Path]:
     return program, marker
 
 
+@real  # builds a real Restic repository; absent Restic is an explicit skip (a failure under FOXDEN_REQUIRE_RESTIC=1)
 @needs_root
 @pytest.mark.parametrize("command", ["restore", "backup"])
 def test_r2_non_root_owned_restic_binary_is_refused_before_it_is_ever_executed(h_factory, tmp_path, command) -> None:

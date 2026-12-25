@@ -1,0 +1,21 @@
+{
+  "schema_version": 1,
+  "kind": "RESIDUAL_RISK",
+  "source_sha": "REPLACE: 40 hex, the frozen source commit",
+  "release_lock_sha256": "REPLACE: sha256:<64 hex> from the signed context",
+  "r3_run_id": 0,
+  "scan_run_id": 0,
+  "image_repository": "REPLACE: copy from the finding subject",
+  "manifest_digest": "REPLACE: sha256:<64 hex> from the finding subject",
+  "platform_digest": "REPLACE: sha256:<64 hex> from the finding subject",
+  "finding_sha256": "REPLACE: sha256:<64 hex> from the finding subject",
+  "installed_version": "REPLACE: copy from the finding subject",
+  "binary_sha256": "REPLACE: sha256:<64 hex> of the vulnerable binary in the image",
+  "advisory_url": "REPLACE: https URL of the authoritative advisory",
+  "advisory_sha256": "REPLACE: sha256:<64 hex> of the advisory bytes you read",
+  "no_fix_basis": "REPLACE: one of no-fixed-version-in-supported-suite, vendor-will-not-fix, fix-deferred, end-of-life (must match the scanner status)",
+  "no_fix_evidence_url": "REPLACE: https URL of the distribution tracker entry",
+  "no_fix_evidence_sha256": "REPLACE: sha256:<64 hex> of the tracker bytes you read",
+  "exposure_analysis": "REPLACE: at least 60 characters, concrete: how the code is present and what an attacker must control to reach it. No wildcards.",
+  "remediation_plan": "REPLACE: at least 30 characters: what is monitored and what rebuild or removal follows when a fix exists."
+}

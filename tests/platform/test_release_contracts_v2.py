@@ -1,6 +1,7 @@
 """FR-01 contract tests: schema/validator drift, positive and negative cases."""
 import copy
 import json
+import os
 from pathlib import Path
 import pytest
 from scripts import release_contracts_v2 as c
@@ -62,12 +63,22 @@ def test_fixture_files_validate_and_match_builders():
 
 try:
     import jsonschema
-except ImportError:  # optional cross-check; not a repository dependency
+except ImportError:  # optional locally; mandatory in CI (see test_json_schema_cross_check_is_not_silently_skipped)
     jsonschema = None
 
+JSONSCHEMA_REQUIRED = os.environ.get("CI") == "true" or os.environ.get("FOXDEN_REQUIRE_JSONSCHEMA") == "1"
 
-@pytest.mark.skipif(jsonschema is None, reason="jsonschema not installed")
+
+def test_json_schema_cross_check_is_not_silently_skipped():
+    """In CI the schema/validator agreement test must run, never skip for a missing optional package."""
+    if jsonschema is None and not JSONSCHEMA_REQUIRED:
+        pytest.skip("jsonschema not installed (not required here; CI and FOXDEN_REQUIRE_JSONSCHEMA=1 require it)")
+    assert jsonschema is not None, "jsonschema is required in CI so the release schemas are cross-checked"
+
+
+@pytest.mark.skipif(jsonschema is None and not JSONSCHEMA_REQUIRED, reason="jsonschema not installed")
 def test_json_schema_agrees_with_validator():
+    assert jsonschema is not None, "jsonschema is required in CI"
     raw = make_lock_v2()
     jsonschema.validate(raw, schema("release-lock-v2.schema.json"))
     jsonschema.validate(make_baseline(), schema("operational-baseline-v1.schema.json"))
