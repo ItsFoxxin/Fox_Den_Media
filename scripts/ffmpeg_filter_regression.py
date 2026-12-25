@@ -51,6 +51,7 @@ AUDIO = {
 }
 VIDEO = {
     "mp4_mpeg4_aac": ("mp4", ["-c:v", "mpeg4", "-c:a", "aac"]),
+    "ogv_theora_vorbis": ("ogv", ["-c:v", "libtheora", "-q:v", "5", "-c:a", "libvorbis"]),  # Theora video must keep decoding after --disable-libtheora (native decoder)
     "mkv_vp9_opus": ("mkv", ["-c:v", "libvpx-vp9", "-c:a", "libopus", "-deadline", "realtime"]),
     "webm_vp8_vorbis": ("webm", ["-c:v", "libvpx", "-c:a", "libvorbis", "-deadline", "realtime"]),
     "avi_mpeg4_mp3": ("avi", ["-c:v", "mpeg4", "-c:a", "libmp3lame"]),
@@ -127,14 +128,21 @@ def media_probe(ffprobe, path):
             "-show_streams", "-of", "json", str(path)]
 
 
+NOAUTOROTATE = False  # set by `run --noautorotate`: the Media full decode then passes -noautorotate (it only feeds a null sink)
+
+
+def _rot():
+    return ["-noautorotate"] if NOAUTOROTATE else []
+
+
 def media_decode(ffmpeg, path):  # apps/media/app/files.py full decode
     return [ffmpeg, "-nostdin", "-v", "error", "-xerror", "-protocol_whitelist", "file", "-format_whitelist", MEDIA_DEMUXERS,
-            "-i", str(path), "-map", "0:v?", "-map", "0:a?", "-f", "null", "-"]
+            *_rot(), "-i", str(path), "-map", "0:v?", "-map", "0:a?", "-f", "null", "-"]
 
 
 def media_decode_hash(ffmpeg, path):  # same graph, but with a content hash so the two binaries can be compared bit for bit
     return [ffmpeg, "-nostdin", "-v", "error", "-xerror", "-protocol_whitelist", "file", "-format_whitelist", MEDIA_DEMUXERS,
-            "-i", str(path), "-map", "0:v?", "-map", "0:a?", "-f", "streamhash", "-hash", "sha256", "-"]
+            *_rot(), "-i", str(path), "-map", "0:v?", "-map", "0:a?", "-f", "streamhash", "-hash", "sha256", "-"]
 
 
 def music_probe(ffprobe, path):  # apps/music/backend/src/foxden_music/audio.py
@@ -157,10 +165,12 @@ def main_run(args) -> int:
     fixtures, work = Path(args.fixtures), Path(args.work)
     work.mkdir(parents=True, exist_ok=True)
     uid = args.uid
+    global NOAUTOROTATE
+    NOAUTOROTATE = args.noautorotate
     os.chmod(work, 0o700)
     if uid is not None:
         os.chown(work, uid, uid)  # only the non-root test user (and root) may write here
-    results = {"label": args.label, "uid": uid, "checks": {}}
+    results = {"label": args.label, "uid": uid, "noautorotate": bool(args.noautorotate), "checks": {}}
     ffmpeg, ffprobe = args.ffmpeg, args.ffprobe
 
     def record(name, ok, detail=""):
@@ -226,6 +236,18 @@ def main_run(args) -> int:
         r = run([ffmpeg, "-hide_banner", flag], uid=uid)
         sec[flag] = hashlib.sha256(r["out"]).hexdigest()[:16] + f":{len(r['out'].splitlines())}"
     results["inventories"] = sec
+    names_by_flag = {}
+    for flag in ("-bsfs", "-encoders", "-decoders", "-demuxers", "-muxers", "-protocols"):
+        r = run([ffmpeg, "-hide_banner", flag], uid=uid)
+        text = r["out"].decode(errors="replace")
+        if flag == "-bsfs":
+            names = [line.strip() for line in text.split("Bitstream filters:", 1)[-1].splitlines() if line.strip()]
+        elif flag == "-protocols":
+            names = [line.strip() for line in text.splitlines() if line.startswith("  ")]
+        else:
+            names = re.findall(r"^\s[A-Z.]{6}\s(\S+)\s", text, re.M) or re.findall(r"^\s[A-Z. ]{2,3}\s(\S+)\s", text, re.M)
+        names_by_flag[flag] = sorted(set(names))
+    results["names"] = names_by_flag
     Path(args.out).write_text(json.dumps(results, indent=1, sort_keys=True))
     bad = [k for k, v in results["checks"].items() if not v["ok"]]
     print(f"{args.label}: {len(results['checks'])} checks, {len(bad)} crash/timeout/whitelist failures, {len(listed)} filters")
@@ -259,6 +281,17 @@ def main_compare(args) -> int:
     print("capability probes that changed (baseline rc, candidate rc):", json.dumps(removed, sort_keys=True))
     print("inventories identical (codecs/demuxers/muxers/protocols/bsfs/devices):",
           {k: base["inventories"][k] == cand["inventories"][k] for k in base["inventories"]})
+    expected = {tuple(item.split(":", 1)) for item in args.expect_removed}
+    for flag in sorted(base.get("names", {})):
+        gone = set(base["names"][flag]) - set(cand.get("names", {}).get(flag, []))
+        new = set(cand.get("names", {}).get(flag, [])) - set(base["names"][flag])
+        want = {name for f, name in expected if f == flag}
+        print(f"inventory {flag}: removed={sorted(gone)} added={sorted(new)}")
+        if gone != want or new:
+            problems.append(f"inventory {flag}: removed={sorted(gone)} (expected {sorted(want)}) added={sorted(new)}")
+    for flag, name in expected:
+        if name not in base.get("names", {}).get(flag, []):
+            problems.append(f"expected removal {flag}:{name} was not present in the baseline")
     for item in problems:
         print("PROBLEM", item)
     return 1 if problems else 0
@@ -278,10 +311,13 @@ def main() -> int:
     p.add_argument("--out", required=True)
     p.add_argument("--work", default="/tmp/ffmpeg-regression-work")
     p.add_argument("--uid", type=int, default=None, help="run every command as this non-root uid via setpriv")
+    p.add_argument("--noautorotate", action="store_true", help="pass -noautorotate on the Media full-decode commands")
     p = sub.add_parser("compare")
     p.add_argument("baseline")
     p.add_argument("candidate")
     p.add_argument("--allowlist", required=True)
+    p.add_argument("--expect-removed", action="append", default=[], metavar="FLAG:NAME",
+                   help="inventory entry that must be absent in the candidate and present in the baseline, e.g. -bsfs:setts or -encoders:libtheora")
     args = parser.parse_args()
     if args.cmd == "fixtures":
         make_fixtures(args.ffmpeg, Path(args.out))

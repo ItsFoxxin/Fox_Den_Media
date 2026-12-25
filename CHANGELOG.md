@@ -20,6 +20,12 @@
 
 - Refs #170: the `ffmpeg-builder` stage of the Music and Media images now retries a failed Debian download up to three times (`Acquire::Retries=3`), so one connection reset no longer fails CI. The stage first prints the `apt` and `libapt-pkg7.0` versions and fails the build unless both are at least `3.0.4`, the CVE-2026-109518 fix that made retries unsafe before (#87). Signed-APT verification, version guards and the runtime stage are unchanged. CI/build hardening only, so VERSION is unchanged.
 
+## 0.18.0 - 2026-12-25
+
+### Changed
+
+- Refs #76: DRAFT, capability-removing, owner approval required. The shared `ffmpeg-builder` stage now also builds Debian's FFmpeg with `--disable-libtheora` (the Theora *encoder*; FFmpeg's native Theora decoder stays) and `--disable-bsf=setts`. libtheora was the only path to `libcairo2`, `libexpat1`, `libx11`, `libxrender1` and fontconfig/freetype in the Music and Media images, so 8 High rows (expat 5, libx11 2, libxrender1 1) and 20 Medium/Low rows disappear; same-DB Trivy 0.76.2: HIGH 61 -> 53, UNKNOWN unchanged, no rows added. The 311-check real-binary matrix shows 0 behavioural drift. The runtime stage now also fails if `libtheora*`/`libcairo*` are installed, if the `setts` bitstream filter or the `libtheora` encoder exists, or if the native `theora` decoder is missing. `-noautorotate` was evaluated and is not adopted (FFmpeg's `configure` forces the rotation filters on); see `docs/ffmpeg-filter-allowlist.md`.
+
 ## 0.17.0 - 2026-12-24
 
 ### Changed

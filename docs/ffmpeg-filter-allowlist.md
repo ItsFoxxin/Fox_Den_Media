@@ -1,4 +1,4 @@
-# FFmpeg filter allowlist (Issue #76, proposed for 0.17.0)
+# FFmpeg filter allowlist (Issue #76, 0.17.0; follow-ups evaluated in 0.18.0)
 
 Status: **DRAFT, capability-removing, needs explicit owner approval before it is merged or activated.** Evidence below was
 produced on 2026-12-24 against Debian trixie `ffmpeg 7:7.1.6-0+deb13u1`, rebuilt as `+fdm1`, stacked on PR #189 (head `68db3cc`).
@@ -57,8 +57,8 @@ libmysofa1, libflite1, libbs2b0, liblilv/serd/sord/sratom/zix, libfftw3-double3,
   report). 4 more were already absent (CVE-2026-150003, -151027, -156395 not in the 7.1.6 source; -156408 lensfun not built).
   5 remain built: CVE-2026-150646 (libswscale core), -154765 (H.263 encoder; upstream range excludes 7.1.6, needs a range proof),
   -154768 (big-endian only, h274), -155675 (setts bitstream filter), -151033 (hflip, kept for auto-rotation).
-* Follow-ups that would remove the last two removable ones, each a separate owner decision: `--disable-bsf=setts` (CVE-2026-155675)
-  and `-noautorotate` on the Media full-decode command, after which `transpose/hflip/vflip/rotate` can leave the allowlist (CVE-2026-151033).
+* Follow-ups evaluated in 0.18.0 (see "0.18.0 follow-up evaluation" below): `--disable-bsf=setts` and `--disable-libtheora` are done (owner approval pending);
+  `-noautorotate` is **not** a build-level reduction (FFmpeg's `configure` forces `hflip`, `rotate`, `transpose` and `vflip` on for the `ffmpeg` binary) and is not adopted.
 * The per-CVE `vulnerable-implementation-absent` evidence records and signed dispositions still have to be produced against the real
   release digests (R4); this change makes them *possible*, it does not create them.
 
@@ -81,7 +81,23 @@ python scripts/ffmpeg_filter_regression.py run --ffmpeg ffmpeg --ffprobe ffprobe
 python scripts/ffmpeg_filter_regression.py run --ffmpeg ffmpeg --ffprobe ffprobe --fixtures /fx --label candidate --out candidate.json --uid 10001  # allowlisted binary
 python scripts/ffmpeg_filter_regression.py compare baseline.json candidate.json --allowlist security/ffmpeg-filter-allowlist.txt
 ```
-The matrix (74 fixtures, 307 checks): 18 audio formats, 13 video containers/codecs, 5 rotation cases, HEVC with cropping, 10-bit and 4:4:4, malformed input
+The matrix (75 fixtures, 311 checks): 18 audio formats, 13 video containers/codecs, 5 rotation cases, HEVC with cropping, 10-bit and 4:4:4, malformed input
 (truncated, corrupted, zeroed header, empty, junk, text), Media probe + full decode + content hash, Music probe, Music AAC remux, protocol/format
 whitelists (`http`, `concat`, `subfile`, concat/HLS/SDP/DASH-disguised) and removed-capability probes. Result 2026-12-24: **0 drift** in return code, stderr,
 ffprobe JSON, decode hashes or remux output; no crash or timeout; codec/demuxer/muxer/protocol/bsf/device inventories identical; only the five removed-capability probes change.
+
+## 0.18.0 follow-up evaluation (Issue #76, owner approval required)
+
+Same Debian source and the same builder; isolated experimental builds; same Trivy 0.76.2 database (`--skip-db-update`) for every comparison;
+the 311-check real-binary matrix above, run as uid 10001 inside the exact full Media images built from `dev` (baseline) and from this change (candidate), once with the application's decode command and once with `-noautorotate`.
+The matrix includes a Theora/Vorbis `.ogv` fixture: probe, full decode and decode hash are identical before and after (native decoder), and every rotation fixture decodes with identical results in both builds with the default autorotate command.
+
+| Follow-up | Result | Decision |
+|---|---|---|
+| `--disable-bsf=setts` | `ffmpeg -bsfs` loses only `setts`; no application command uses a bitstream filter; 0 drift. Makes CVE-2026-155675 (UNKNOWN) provably absent. No scanner row changes. | included (drafted, owner approval needed) |
+| `--disable-libtheora` | `libtheora` *encoder* is removed (the applications never encode); FFmpeg's native `theora` decoder stays, so Theora input is still probed and decoded identically (0 drift). Removes `libtheoradec1`, `libtheoraenc1` and with them `libcairo2`, `libexpat1`, `libfontconfig1`, `libfreetype6`, `libpixman-1-0`, `libx11-6`, `libx11-data`, `libxrender1` and the other X11/font packages (19 packages). Same-DB scan: **HIGH 61 -> 53, MEDIUM 362 -> 348, LOW 141 -> 135, UNKNOWN unchanged, 0 rows added.** | included (drafted, owner approval needed) |
+| `-noautorotate` + drop `transpose/hflip/vflip/rotate` from the allowlist | Not possible with configure flags: `ffmpeg_select` in FFmpeg's `configure` forces `aformat anull atrim crop format hflip null rotate transpose trim vflip`, so `--disable-filters` cannot remove them (this corrects the 0.17.0 assumption above). A throwaway build that also patched `configure` did remove the four filters and passed the matrix with `-noautorotate` (0 drift), but without the flag every rotated input fails to decode (rc 190, "Error reinitializing filters"). Trivy rows do not change (same package) and the only finding served is CVE-2026-151033 (UNKNOWN, which the verifier cannot clear anyway). | **not adopted**: it would need a source patch to Debian's FFmpeg beyond configure flags, a hard dependency on a command-line flag in every ffmpeg call, and buys one UNKNOWN row of evidence |
+
+`scripts/ffmpeg_filter_regression.py` gained `run --noautorotate` and `compare --expect-removed FLAG:NAME` (for example `-bsfs:setts`,
+`-encoders:libtheora`): the compare step now fails on any inventory (bsfs, encoders, decoders, demuxers, muxers, protocols) entry that is
+removed or added without being declared.
