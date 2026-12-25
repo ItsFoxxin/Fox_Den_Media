@@ -45,6 +45,45 @@ SUBJECT_FIELDS = {"component", "result_index", "vulnerability_index",
                   "manifest_digest", "platform_digest",
                   "trivy_report_sha256", "spdx_sbom_sha256"}
 RECORD_FIELDS = {"status", "subject", "proof_path", "proof_sha256", "reviewer_id"}
+RESIDUAL_STATUS = "RESIDUAL_RISK"
+# Owner-pinned policy location in protected source, and the bundle file names
+# that carry the policy copy and the owner-signed authorization envelope.
+RESIDUAL_POLICY_PATH = "security/residual-risk-policy.json"
+RESIDUAL_BUNDLE_POLICY = "integration/residual-risk-policy.json"
+RESIDUAL_BUNDLE_AUTHORIZATION = "integration/residual-risk-authorization.json"
+RESIDUAL_ENVELOPE_FIELDS = {"schema_version", "authorization", "signature_base64"}
+RESIDUAL_RESULT_FIELDS = {"count", "policy_sha256", "authorization_sha256",
+                          "earliest_reassess_by"}
+RESIDUAL_DOMAIN = b"foxden.residual-risk.v1\n"
+RESIDUAL_POLICY_PURPOSE = "foxden.residual-risk-policy.v1"
+RESIDUAL_POLICY_FIELDS = {"schema_version", "repository", "purpose", "severities",
+                          "max_accept_days", "max_reassess_days", "max_records"}
+RESIDUAL_AUTH_PURPOSE = "foxden.residual-risk-authorization.v1"
+RESIDUAL_AUTH_FIELDS = {"schema_version", "repository", "purpose", "source_sha",
+                        "release_lock_sha256", "r3_run_id", "scan_run_id",
+                        "disposition_document_sha256", "policy_sha256", "issued_at",
+                        "findings"}
+RESIDUAL_AUTH_FINDING_FIELDS = {"component", "result_index", "vulnerability_index",
+                                "severity", "finding_sha256", "manifest_digest",
+                                "platform_digest", "proof_sha256", "accepted_until",
+                                "reassess_by"}
+# Only these two severities can ever be eligible; CRITICAL is never eligible,
+# whatever a policy file says.
+RESIDUAL_ELIGIBLE_SEVERITIES = {"HIGH", "UNKNOWN"}
+# Trivy statuses that mean "no upstream fix is available", with the matching
+# `no_fix_basis` the reviewer must state. Any other status (including a missing
+# one or "fixed") cannot be a residual risk.
+RESIDUAL_NO_FIX = {"affected": "no-fixed-version-in-supported-suite",
+                   "will_not_fix": "vendor-will-not-fix",
+                   "fix_deferred": "fix-deferred",
+                   "end_of_life": "end-of-life"}
+RESIDUAL_PROOF_FIELDS = {"schema_version", "kind", "source_sha", "release_lock_sha256",
+                         "r3_run_id", "scan_run_id", "image_repository",
+                         "manifest_digest", "platform_digest", "finding_sha256",
+                         "installed_version", "binary_sha256", "advisory_url",
+                         "advisory_sha256", "no_fix_basis", "no_fix_evidence_url",
+                         "no_fix_evidence_sha256", "exposure_analysis",
+                         "remediation_plan"}
 PROOF_FIELDS = {"schema_version", "kind", "source_sha", "release_lock_sha256",
                 "r3_run_id", "scan_run_id", "image_repository", "manifest_digest",
                 "platform_digest", "finding_sha256", "reference_url",
@@ -630,7 +669,8 @@ def finding_subject(component: str, index: int, ordinal: int, result: dict,
     }
 
 
-def collect_findings(context: dict, evidence_dir: Path) -> dict:
+def collect_findings(context: dict, evidence_dir: Path, *,
+                     unknown_in_scope: bool = False) -> dict:
     findings = {}
     identities = set()
     for component, image in context["images"].items():
@@ -685,22 +725,156 @@ def collect_findings(context: dict, evidence_dir: Path) -> dict:
                 require(identity not in identities, "Ambiguous duplicate finding identity")
                 identities.add(identity)
                 severity = vulnerability["Severity"]
-                require(severity != "UNKNOWN", "UNKNOWN severity blocks acceptance")
-                if severity in {"HIGH", "CRITICAL"}:
+                require(severity != "UNKNOWN" or unknown_in_scope,
+                        "UNKNOWN severity blocks acceptance")
+                if severity in {"HIGH", "CRITICAL"} or severity == "UNKNOWN":
                     findings[(component, i, j)] = (
                         finding_subject(component, i, j, result, vulnerability, image),
-                        severity)
+                        severity,
+                        {"fixed_version": vulnerability.get("FixedVersion"),
+                         "status": vulnerability.get("Status")})
     return findings
 
 
-def validate_proof(record: dict, proof_dir: Path, context: dict) -> None:
+def https_url(value: object, label: str) -> str:
+    url = nonempty(value, label)
+    parsed = urlsplit(url)
+    require(parsed.scheme == "https" and bool(parsed.hostname) and
+            not parsed.username and not parsed.password and not parsed.fragment,
+            "Non-authoritative or malformed evidence URL")
+    return url
+
+
+def validate_residual_proof(proof: dict, fix: dict | None) -> None:
+    """Per-finding evidence that no upstream fix exists and what the exposure is.
+
+    This proves facts about the *scan record*; it never claims NOT_AFFECTED.
+    """
+    require(fix is not None, "Residual risk proof without scanner fix data")
+    require(is_schema_version(proof["schema_version"], 1) and
+            proof["kind"] == RESIDUAL_STATUS, "Proof type mismatch")
+    # Scanner-side facts: an upstream fix, or an unrecognized status, forbids this path.
+    fixed = fix["fixed_version"]
+    require(fixed is None or (type(fixed) is str and not fixed.strip()),
+            "Upstream fix is available; residual risk is not permitted")
+    status = fix["status"]
+    require(type(status) is str and status in RESIDUAL_NO_FIX,
+            "Scanner status does not establish an unfixed upstream finding")
+    require(proof["no_fix_basis"] == RESIDUAL_NO_FIX[status],
+            "No-fix basis disagrees with scanner status")
+    for k in ("binary_sha256", "advisory_sha256", "no_fix_evidence_sha256"):
+        digest(proof[k], "proof " + k)
+    https_url(proof["advisory_url"], "advisory URL")
+    https_url(proof["no_fix_evidence_url"], "no-fix evidence URL")
+    exposure = nonempty(proof["exposure_analysis"], "exposure analysis")
+    plan = nonempty(proof["remediation_plan"], "remediation plan")
+    require(len(exposure) >= 60 and len(plan) >= 30,
+            "Exposure analysis or remediation plan too thin")
+
+
+def validate_residual_policy(policy: object) -> dict:
+    """Owner-pinned activation policy; its absence leaves the old behavior intact."""
+    keys(policy, RESIDUAL_POLICY_FIELDS, "residual risk policy")
+    require(is_schema_version(policy["schema_version"], 1) and
+            policy["repository"] == REPOSITORY and
+            policy["purpose"] == RESIDUAL_POLICY_PURPOSE,
+            "Unsupported residual risk policy")
+    sev = policy["severities"]
+    require(type(sev) is list and len(sev) > 0 and len(set(sev)) == len(sev) and
+            all(type(x) is str and x in RESIDUAL_ELIGIBLE_SEVERITIES for x in sev),
+            "Residual risk policy severities must be HIGH and/or UNKNOWN")
+    for field, ceiling in (("max_accept_days", 30), ("max_reassess_days", 14),
+                           ("max_records", 100)):
+        require(type(policy[field]) is int and 1 <= policy[field] <= ceiling,
+                "Invalid residual risk policy " + field)
+    require(policy["max_reassess_days"] <= policy["max_accept_days"],
+            "Reassessment cannot outlast acceptance")
+    return policy
+
+
+def split_residual_envelope(envelope: object) -> tuple[dict, str]:
+    """Owner-signed authorization travels as {schema_version, authorization, signature_base64}."""
+    keys(envelope, RESIDUAL_ENVELOPE_FIELDS, "residual authorization envelope")
+    require(is_schema_version(envelope["schema_version"], 1) and
+            type(envelope["authorization"]) is dict and
+            type(envelope["signature_base64"]) is str,
+            "Unsupported residual authorization envelope")
+    return envelope["authorization"], envelope["signature_base64"]
+
+
+def validate_residual_authorization(
+        authorization: object, signature: object, *, policy: dict, trust: dict,
+        doc: dict, doc_hash: str, context: dict, residual: dict,
+        now: datetime) -> datetime:
+    """Owner-signed, finding-by-finding authorization. Returns earliest reassess_by.
+
+    `residual` maps occurrence -> (record, severity). The authorization must list
+    exactly those occurrences: no blanket cover, no extra or missing finding.
+    """
+    _reviewers, owner = validate_trust(trust)
+    auth = keys(authorization, RESIDUAL_AUTH_FIELDS, "residual risk authorization")
+    require(is_schema_version(auth["schema_version"], 1) and
+            auth["repository"] == REPOSITORY and
+            auth["purpose"] == RESIDUAL_AUTH_PURPOSE,
+            "Unsupported residual risk authorization")
+    for field in ("source_sha", "release_lock_sha256", "r3_run_id", "scan_run_id"):
+        require(auth[field] == context[field], "Residual authorization for wrong release")
+    require(auth["disposition_document_sha256"] == doc_hash and
+            auth["policy_sha256"] == canonical_digest(policy),
+            "Residual authorization not bound to this document and policy")
+    owner_pem = owner["public_key_pem"]
+    verify_sig(owner_pem, signature if type(signature) is str else "",
+               RESIDUAL_DOMAIN, canonical_digest(auth))
+    issued = timestamp(auth["issued_at"])
+    reviewed = timestamp(doc["reviewed_at"])
+    require(reviewed <= issued <= now, "Residual authorization predates review or is future")
+    items = auth["findings"]
+    require(type(items) is list and len(items) == len(residual) and
+            len(items) <= policy["max_records"], "Residual authorization count mismatch")
+    seen = set()
+    earliest = None
+    doc_expiry = timestamp(doc["expires_at"])
+    for item in items:
+        keys(item, RESIDUAL_AUTH_FINDING_FIELDS, "residual authorization finding")
+        require(type(item["component"]) is str and
+                type(item["result_index"]) is int and
+                type(item["vulnerability_index"]) is int,
+                "Malformed residual authorization finding identity")
+        occurrence = (item["component"], item["result_index"], item["vulnerability_index"])
+        require(occurrence in residual and occurrence not in seen,
+                "Residual authorization lists a duplicate or unrecorded finding")
+        seen.add(occurrence)
+        record, severity = residual[occurrence]
+        subject = record["subject"]
+        require(item["severity"] == severity and
+                item["finding_sha256"] == subject["finding_sha256"] and
+                item["manifest_digest"] == subject["manifest_digest"] and
+                item["platform_digest"] == subject["platform_digest"] and
+                item["proof_sha256"] == record["proof_sha256"],
+                "Residual authorization not bound to the exact finding, digest and proof")
+        until = timestamp(item["accepted_until"])
+        reassess = timestamp(item["reassess_by"])
+        require(issued < reassess <= until <= doc_expiry and
+                until - issued <= timedelta(days=policy["max_accept_days"]) and
+                reassess - issued <= timedelta(days=policy["max_reassess_days"]),
+                "Residual acceptance window exceeds policy or review")
+        require(now < reassess, "Residual risk reassessment is overdue or expired")
+        earliest = reassess if earliest is None else min(earliest, reassess)
+    require(seen == set(residual), "Residual authorization does not cover every record")
+    return earliest
+
+
+def validate_proof(record: dict, proof_dir: Path, context: dict,
+                   fix: dict | None = None) -> None:
     rel = record["proof_path"]
     require(type(rel) is str and bool(PROOF.fullmatch(rel)),
             "Unsafe or ambiguous proof path")
     proof_path = proof_dir / rel
     require(raw_digest(proof_path) == digest(record["proof_sha256"], "proof hash"),
             "Modified or missing proof bytes")
-    proof = keys(load_json(proof_path), PROOF_FIELDS, "disposition proof")
+    residual = record["status"] == RESIDUAL_STATUS
+    proof = keys(load_json(proof_path),
+                 RESIDUAL_PROOF_FIELDS if residual else PROOF_FIELDS, "disposition proof")
     subject = record["subject"]
     integer(proof["r3_run_id"], "proof R3 run ID")
     integer(proof["scan_run_id"], "proof scan run ID")
@@ -711,13 +885,12 @@ def validate_proof(record: dict, proof_dir: Path, context: dict) -> None:
         require(proof[k] == subject[k], "Proof not bound to exact finding/image")
     require(is_schema_version(proof["schema_version"], 1) and proof["kind"] == record["status"],
             "Proof type mismatch")
+    if residual:
+        validate_residual_proof(proof, fix)
+        return
     for k in ("binary_sha256", "reference_sha256"):
         digest(proof[k], "proof " + k)
-    url = nonempty(proof["reference_url"], "technical evidence URL")
-    parsed = urlsplit(url)
-    require(parsed.scheme == "https" and bool(parsed.hostname) and
-            not parsed.username and not parsed.password and not parsed.fragment,
-            "Non-authoritative or malformed evidence URL")
+    https_url(proof["reference_url"], "technical evidence URL")
     method = nonempty(proof["verification_method"], "technical proof method")
     require(len(method) >= 20 and not re.search(
         r"non.?reproduc|failed.?exploit|passing.?test|compensating.?control|no.?observed.?call",
@@ -744,7 +917,16 @@ def verify_with_owner_state(
         scanner_path: Path, exceptions: dict, expected_source_sha: str,
         expected_r3_run_id: int, expected_scan_run_id: int,
         expected_producer_actor: str,
+        residual_policy: dict | None = None,
+        residual_authorization: dict | None = None,
+        residual_authorization_signature: str | None = None,
         now: datetime | None = None) -> tuple[dict, dict]:
+    """Verify a signed disposition review.
+
+    `residual_policy` is None unless the owner has activated the residual-risk
+    path; None keeps the original behavior exactly (only FIXED/NOT_AFFECTED, any
+    UNKNOWN blocks).
+    """
     now = now or datetime.now(timezone.utc)
     require(now.tzinfo is not None, "Validation clock must have timezone")
     now = now.astimezone(timezone.utc)
@@ -780,7 +962,14 @@ def verify_with_owner_state(
     db_at = timestamp(scanner["VulnerabilityDB"].get("UpdatedAt"))
     require(timedelta(0) <= now - db_at <= timedelta(days=14),
             "Stale or future scanner database")
-    findings = collect_findings(context, evidence_dir)
+    if residual_policy is None:
+        require(residual_authorization is None and residual_authorization_signature is None,
+                "Residual risk authorization without an active policy")
+        unknown_in_scope = False
+    else:
+        validate_residual_policy(residual_policy)
+        unknown_in_scope = "UNKNOWN" in residual_policy["severities"]
+    findings = collect_findings(context, evidence_dir, unknown_in_scope=unknown_in_scope)
     keys(dispositions, DOCUMENT_FIELDS, "disposition document")
     require(is_schema_version(dispositions["schema_version"], 1) and
             dispositions["repository"] == context["repository"],
@@ -802,9 +991,13 @@ def verify_with_owner_state(
     seen = set()
     paths = set()
     needs_owner = False
+    residual: dict = {}
+    allowed = {"FIXED", "NOT_AFFECTED"}
+    if residual_policy is not None:
+        allowed = allowed | {RESIDUAL_STATUS}
     for record in records:
         keys(record, RECORD_FIELDS, "review record")
-        require(record["status"] in {"FIXED", "NOT_AFFECTED"},
+        require(type(record["status"]) is str and record["status"] in allowed,
                 "Unsupported security disposition")
         subject = keys(record["subject"], SUBJECT_FIELDS, "finding subject")
         component = subject["component"]
@@ -816,23 +1009,44 @@ def verify_with_owner_state(
         require(occurrence in required and occurrence not in seen,
                 "Duplicate, missing or cross-image disposition occurrence")
         seen.add(occurrence)
-        expected, severity = findings[occurrence]
+        expected, severity, fix = findings[occurrence]
         require(subject == expected, "Changed CVE/package/target/version/digest finding")
+        if record["status"] == RESIDUAL_STATUS:
+            require(severity != "CRITICAL" and severity in RESIDUAL_ELIGIBLE_SEVERITIES and
+                    severity in residual_policy["severities"],
+                    "Severity is not eligible for residual risk")
+            residual[occurrence] = (record, severity)
+        else:
+            require(severity != "UNKNOWN",
+                    "UNKNOWN finding requires an authorized residual risk record")
         require(record["proof_path"] not in paths, "Duplicate proof path")
         paths.add(record["proof_path"])
         nonempty(record["reviewer_id"], "reviewer identity")
         require(record["reviewer_id"] != context["producer_actor"],
                 "Security producer cannot approve own disposition")
-        validate_proof(record, proofs_dir, context)
+        validate_proof(record, proofs_dir, context, fix)
         needs_owner |= severity == "CRITICAL" and record["status"] == "NOT_AFFECTED"
     require(seen == required, "Unresolved HIGH or CRITICAL finding")
     doc_hash = canonical_digest(dispositions)
     validate_signatures(dispositions, signatures, trust, needs_owner)
+    earliest_reassess = None
+    authorization_hash = None
+    if residual:
+        require(len(residual) <= residual_policy["max_records"],
+                "Too many residual risk records")
+        earliest_reassess = validate_residual_authorization(
+            residual_authorization, residual_authorization_signature,
+            policy=residual_policy, trust=trust, doc=dispositions, doc_hash=doc_hash,
+            context=context, residual=residual, now=now)
+        authorization_hash = canonical_digest(residual_authorization)
+    else:
+        require(residual_authorization is None and residual_authorization_signature is None,
+                "Residual risk authorization without residual risk records")
     owner_state = verify_owner_state(
         lifecycle=lifecycle, lifecycle_signature=lifecycle_signature,
         trust=trust, key_policy=key_policy, ledger=ledger, now=now)
     lifecycle_hash = validate_lifecycle(owner_state, doc_hash)
-    return {
+    result = {
         "schema_version": 1, "decision": "pass",
         "disposition_document_sha256": doc_hash, "lifecycle_sha256": lifecycle_hash,
         "source_sha": context["source_sha"],
@@ -841,7 +1055,18 @@ def verify_with_owner_state(
         "reviewed_at": dispositions["reviewed_at"],
         "expires_at": dispositions["expires_at"],
         "cleared_finding_count": len(seen), "image_count": len(context["images"]),
-    }, owner_state
+    }
+    if residual:
+        # Consumers must not trust a bare count: these bind the exact pinned policy
+        # and owner authorization, and carry the mandatory reassessment deadline
+        # (the review's own expires_at is unchanged).
+        result["residual_risk"] = {
+            "count": len(residual),
+            "policy_sha256": canonical_digest(residual_policy),
+            "authorization_sha256": authorization_hash,
+            "earliest_reassess_by": earliest_reassess.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        }
+    return result, owner_state
 
 
 
@@ -890,6 +1115,10 @@ def main() -> int:
                  "lock", "scanner", "exceptions", "expected-source-sha",
                  "expected-r3-run-id", "expected-scan-run-id", "expected-producer-actor", "output"):
         p.add_argument("--" + name, required=True)
+    p.add_argument("--residual-risk-policy",
+                   help="Owner-pinned policy; omitting it keeps the original behavior")
+    p.add_argument("--residual-risk-authorization",
+                   help="Owner-signed envelope: schema_version, authorization, signature_base64")
     p.add_argument("--owner-state-output",
                    help="Also write the verified lifecycle sequence/digest state")
     args = parser.parse_args()
@@ -899,6 +1128,10 @@ def main() -> int:
     if state_out is not None:
         state_out.unlink(missing_ok=True)
     try:
+        residual_auth = residual_sig = None
+        if args.residual_risk_authorization:
+            residual_auth, residual_sig = split_residual_envelope(
+                load_json(Path(args.residual_risk_authorization)))
         result, owner_state = verify_with_owner_state(
             context=load_json(Path(args.context)),
             dispositions=load_json(Path(args.dispositions)),
@@ -916,6 +1149,10 @@ def main() -> int:
             expected_r3_run_id=int(args.expected_r3_run_id),
             expected_scan_run_id=int(args.expected_scan_run_id),
             expected_producer_actor=args.expected_producer_actor,
+            residual_policy=(load_json(Path(args.residual_risk_policy))
+                             if args.residual_risk_policy else None),
+            residual_authorization=residual_auth,
+            residual_authorization_signature=residual_sig,
         )
         out.parent.mkdir(parents=True, exist_ok=True)
         out.write_bytes(canonical(result) + b"\n")

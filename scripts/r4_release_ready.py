@@ -256,7 +256,9 @@ def revalidate_independent_dispositions(*, security: dict, lock: dict,
                                         lifecycle_path: Path,
                                         lifecycle_signature_path: Path,
                                         key_policy_path: Path,
-                                        ledger_path: Path) -> tuple[dict, dict]:
+                                        ledger_path: Path,
+                                        residual_policy_path: Path | None = None
+                                        ) -> tuple[dict, dict]:
     """Signed B result and dispositions after fresh revalidation."""
     signed, dispositions, _ = revalidate_with_owner_state(**locals())
     return signed, dispositions
@@ -272,7 +274,9 @@ def revalidate_with_owner_state(*, security: dict, lock: dict,
                                 lifecycle_path: Path,
                                 lifecycle_signature_path: Path,
                                 key_policy_path: Path,
-                                ledger_path: Path) -> tuple[dict, dict, dict]:
+                                ledger_path: Path,
+                                residual_policy_path: Path | None = None
+                                ) -> tuple[dict, dict, dict]:
     """Fresh independent Ed25519/lifecycle and raw A/C evidence verification.
 
     Also returns the verified owner lifecycle state that R4 itself used, so
@@ -280,6 +284,11 @@ def revalidate_with_owner_state(*, security: dict, lock: dict,
 
     The independently merged PR #93/#95 verifier is mandatory at runtime;
     a self-declared JSON "pass" never substitutes for its cryptographic checks.
+
+    Residual-risk records (inactive extension) need ``residual_policy_path``, read
+    by the caller from the authenticated source commit, plus the owner-signed
+    envelope ``review/residual-risk-authorization.json`` from review artifact B.
+    Without residual records both must be absent: nothing changes by default.
     """
     try:
         from scripts.verify_security_dispositions import (
@@ -315,6 +324,8 @@ def revalidate_with_owner_state(*, security: dict, lock: dict,
                        key_policy_path, ledger_path):
         require(owner_path.is_file() and not owner_path.is_symlink(),
                 "Missing or unsafe owner-managed disposition trust/lifecycle input")
+    residual_kwargs = residual_verifier_inputs(
+        dispositions, review_dir, residual_policy_path, load_json)
     fresh_result, owner_state = verify_with_owner_state(
         context=load_json(scan_dir / "context.json"),
         dispositions=dispositions,
@@ -328,7 +339,7 @@ def revalidate_with_owner_state(*, security: dict, lock: dict,
         scanner=scanner, scanner_path=scan_dir / "scanner.json",
         exceptions=ledger, expected_source_sha=source,
         expected_r3_run_id=r3_id, expected_scan_run_id=scan_id,
-        expected_producer_actor=scan_actor,
+        expected_producer_actor=scan_actor, **residual_kwargs,
     )
     require(type(signed_result) is dict and
             set(signed_result) == set(fresh_result) and
@@ -340,10 +351,46 @@ def revalidate_with_owner_state(*, security: dict, lock: dict,
     return signed_result, dispositions, owner_state
 
 
+RESIDUAL_STATUS = "RESIDUAL_RISK"
+RESIDUAL_AUTH_NAME = "residual-risk-authorization.json"
+RESIDUAL_FILES = ("integration/residual-risk-policy.json",
+                  "integration/residual-risk-authorization.json")
+
+
+def has_residual(dispositions: dict) -> bool:
+    return any(type(r) is dict and r.get("status") == RESIDUAL_STATUS
+               for r in dispositions.get("records", []))
+
+
+def residual_verifier_inputs(dispositions: dict, review_dir: Path,
+                             policy_path: Path | None, load_json) -> dict:
+    """Extra verifier arguments, empty unless residual-risk records exist.
+
+    Fails closed on any mismatch: records without both the pinned policy and the
+    owner-signed envelope, or either input without records.
+    """
+    auth_path = review_dir / "review" / RESIDUAL_AUTH_NAME
+    if not has_residual(dispositions):
+        require(policy_path is None and not auth_path.exists()
+                and not auth_path.is_symlink(),
+                "Residual risk inputs supplied without residual risk records")
+        return {}
+    require(policy_path is not None and policy_path.is_file()
+            and not policy_path.is_symlink() and auth_path.is_file()
+            and not auth_path.is_symlink(),
+            "Residual risk records need the pinned policy and signed authorization")
+    from scripts.verify_security_dispositions import split_residual_envelope
+    authorization, signature = split_residual_envelope(load_json(auth_path))
+    return {"residual_policy": load_json(policy_path),
+            "residual_authorization": authorization,
+            "residual_authorization_signature": signature}
+
+
 def stage_independent_dispositions(*, review_dir: Path, output: Path,
                                    dispositions: dict,
                                    signed_result: dict, binding: dict,
-                                   review_id: int) -> dict:
+                                   review_id: int,
+                                   residual_policy_path: Path | None = None) -> dict:
     """Flat, deterministic signed v1 manifest paths; no unsigned sidecar.
 
     This stages *already authenticated* B evidence. Upstream verification and
@@ -387,6 +434,17 @@ def stage_independent_dispositions(*, review_dir: Path, output: Path,
     for slug in sorted(paths):
         copy_evidence(proof_root / (slug + ".json"),
                       output / ("integration/disposition-proof-" + slug + ".json"))
+    if has_residual(dispositions):
+        require(residual_policy_path is not None,
+                "Residual risk records need the pinned policy")
+        require(isinstance(signed_result.get("residual_risk"), dict),
+                "Signed review result lacks the residual risk binding")
+        copy_evidence(residual_policy_path, output / RESIDUAL_FILES[0])
+        copy_evidence(review_dir / "review" / RESIDUAL_AUTH_NAME,
+                      output / RESIDUAL_FILES[1])
+    else:
+        require(residual_policy_path is None and "residual_risk" not in signed_result,
+                "Residual risk evidence without residual risk records")
     verification_hash = "sha256:" + sha_file(
         output / "integration/disposition-verification.json")
     require(verification_hash == binding["verification_sha256"] and
@@ -419,12 +477,14 @@ def validate_disposition_file_map(*, files: dict, output: Path,
         "integration/security-disposition-signatures.json",
     }
     expected = set(fixed)
+    if has_residual(dispositions):
+        expected |= set(RESIDUAL_FILES)
     for item in dispositions["records"]:
         require(type(item) is dict, "Malformed review proof record")
         match = PROOF_BASENAME.fullmatch(item.get("proof_path", ""))
         require(match is not None, "Invalid disposition proof path")
         expected.add("integration/disposition-proof-" + match.group(1) + ".json")
-    actual = {key for key in files if key in fixed or
+    actual = {key for key in files if key in fixed or key in RESIDUAL_FILES or
               key.startswith("integration/disposition-proof-")}
     require(actual == expected, "Signed file map omitted or added disposition proof")
     for key in expected:
@@ -448,7 +508,8 @@ def assemble_bundle(*, source: str, r3_id: int, r4_id: int,
                     issue_path: Path, comments_path: Path, alerts_dir: Path,
                     compose_path: Path, policy_path: Path,
                     output: Path, owner_state_output: Path | None = None,
-                    now: str | None = None, nonce_store=None) -> dict:
+                    now: str | None = None, nonce_store=None,
+                    residual_policy_path: Path | None = None) -> dict:
     """Create files only after validating genuine independent input subjects.
 
     ``owner_state_output`` receives the verified owner lifecycle state for the
@@ -489,7 +550,8 @@ def assemble_bundle(*, source: str, r3_id: int, r4_id: int,
         policy_path=policy_path, review_dir=review_dir, trust_path=trust_path,
         lifecycle_path=lifecycle_path,
         lifecycle_signature_path=lifecycle_signature_path,
-        key_policy_path=key_policy_path, ledger_path=ledger_path)
+        key_policy_path=key_policy_path, ledger_path=ledger_path,
+        residual_policy_path=residual_policy_path)
     require(security.get("policy_version") == "v1:" + hashlib.sha256(
         json.dumps(ledger, sort_keys=True, separators=(",", ":")).encode()).hexdigest(),
         "Wrong independently reviewed security policy")
@@ -569,7 +631,8 @@ def assemble_bundle(*, source: str, r3_id: int, r4_id: int,
     disposition_binding = stage_independent_dispositions(
         review_dir=review_dir, output=output, dispositions=dispositions,
         signed_result=signed_review_result,
-        binding=security["disposition_review"], review_id=review_id)
+        binding=security["disposition_review"], review_id=review_id,
+        residual_policy_path=residual_policy_path)
     review = {
         "schema_version": 1, "source_sha": source,
         "source_promotion": promotion, "native_alert_counts": counts,

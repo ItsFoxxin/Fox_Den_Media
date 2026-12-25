@@ -69,3 +69,22 @@ The reviewed output and all evidence remain in the existing signed file map, not
 The scanner contract's earlier disposition_review.verification_file stays disposition-verification.json, naming the review artifact ROOT entry, while the R4 release bundle's verification.json extension explicitly uses integration/disposition-verification.json after copying. This is a deliberately documented path transformation.
 
 Current owner-managed blockers: verify protected environment settings, approved reviewer/owner Ed25519 public keys and private key custody, independent reviewer artifact submission transport, trusted latest-state lifecycle distribution and rollback protection, exact #84 R3/Trivy provenance, and separate #84/#81/#80 integration. Fail closed if absent; no fabricated signer, exceptions, release pass or production approval.
+
+## Residual-risk extension (inactive; Issue #76)
+
+**Inactive and not approved for use.** Without an owner-pinned `--residual-risk-policy` the verifier behaves exactly as described above. With one, a HIGH or UNKNOWN finding that has **no upstream fix** may be cleared by a `RESIDUAL_RISK` record, never a CRITICAL one. Rules, all fail-closed:
+
+- Scanner facts decide eligibility: no `FixedVersion`, and Trivy `Status` is `affected`, `will_not_fix`, `fix_deferred` or `end_of_life` (the proof's `no_fix_basis` must match that status). Anything else, including a missing status or an available fix, must be remediated and recorded as `FIXED`.
+- One record and one proof per finding (`RESIDUAL_RISK` proof schema in `scripts/verify_security_dispositions.py`: advisory and no-fix evidence URL plus hash, exposure analysis, remediation plan), bound to the exact finding hash, image and platform digests, scan run, R3 run, source and lock.
+- Owner authorization: a separate owner-signed object (domain `foxden.residual-risk.v1`) that lists every residual finding with its own `accepted_until` and `reassess_by`, and binds the disposition document hash and the policy hash. Reviewer signatures never suffice. A changed document, policy, finding or proof invalidates it.
+- Limits (policy, capped by the verifier): acceptance at most 30 days and not past the review expiry, reassessment at most 14 days after issue, at most 100 records. Once `reassess_by` passes the review fails, and the attested result expires at the earliest `reassess_by`.
+- No status exists for blanket acceptance, `exceptions` stay empty, and the policy can only list HIGH and/or UNKNOWN.
+
+Result and carriage (still inactive, nothing passes the new flags in any workflow):
+- `disposition-verification.json` gains a `residual_risk` object (`count`, `policy_sha256`, `authorization_sha256`, `earliest_reassess_by`) only when residual records exist; `expires_at` stays the review expiry. Without residual records the result is byte-for-byte what it was.
+- Producer C (`ghcr_digest_security.final_v2_contract`) re-derives eligibility from the original Trivy report (HIGH/UNKNOWN only, no `FixedVersion`, no-fix status) and requires the result's count to match the records.
+- R4 (`r4_release_ready`) takes the pinned policy from the authenticated source commit (`security/residual-risk-policy.json`, `residual_policy_path`) and the owner-signed envelope `review/residual-risk-authorization.json` from review artifact B, re-verifies both with the verifier, and carries them as `integration/residual-risk-policy.json` and `integration/residual-risk-authorization.json` in the signed file map (exactly when residual records exist).
+- R5 (`release_publication`) checks the bundle binding statically and re-runs the verifier at publication, requiring the bundled policy to equal the one pinned at the source commit. A passed `earliest_reassess_by` blocks publication.
+- SEC-SUB accepts `residual-risk-authorization.json` exactly when residual records exist. Schemas: `docs/residual-risk-v1.schema.json`; `RESIDUAL_RISK` added to the status enum.
+
+Workflows are not changed: activation needs the owner to pin the policy file and a reviewed workflow change that passes it. Design and open questions: `research/issue-76/verifier-residual-risk-policy-design-2026-12-24.md` in the project files.

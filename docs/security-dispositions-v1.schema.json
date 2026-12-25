@@ -67,8 +67,10 @@
           "status": {
             "enum": [
               "FIXED",
-              "NOT_AFFECTED"
-            ]
+              "NOT_AFFECTED",
+              "RESIDUAL_RISK"
+            ],
+            "description": "RESIDUAL_RISK is accepted only when the verifier runs with an owner-pinned residual-risk policy (inactive by default); never for CRITICAL."
           },
           "subject": {
             "type": "object",
