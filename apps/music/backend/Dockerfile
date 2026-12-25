@@ -7,6 +7,8 @@
 # from the runtime closure; package names and every audio/video codec, demuxer, muxer and protocol the applications use are
 # unchanged. Dropped: DASH/IMF demuxers (XML), SVG decoder, bluray protocol, SDL/OpenGL output devices, and (Issue #76, 0.16.0) libssh,
 # libpulse, xlib/xcb, vdpau, librabbitmq, fontconfig, openjpeg, libass, libzmq and pocketsphinx, which pulled krb5, sndfile, dbus and the libzmq/libass/sphinxbase stacks (X11, fontconfig and expat still arrive via libtheoradec1 -> cairo). The runtime stage asserts
+# FFmpeg filters are an allowlist (Issue #76, 0.17.0): --disable-filters plus the 19 filters ffmpeg/ffprobe insert for the applications' own
+# commands (see security/ffmpeg-filter-allowlist.txt); the runtime stage fails if `ffmpeg -filters` differs from that list. OpenCL and glslang (Vulkan shader compiler, filters only) are disabled.
 # the result and fails closed. --disable-vdpau drops six public VDPAU symbols (av_vdpau_*, av_alloc_vdpaucontext), which are removed from the libavcodec symbols template (dpkg-gensymbols stays a hard check for every other symbol).
 FROM python:3.12.16-slim-trixie@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016 AS ffmpeg-builder
 RUN set -eux; \
@@ -25,6 +27,9 @@ RUN set -eux; \
     sed -i -e '/--enable-librist/d' -e 's/--enable-\(libxml2\|libbluray\|librsvg\|sdl2\|opengl\|libssh\|libpulse\|librabbitmq\|libfontconfig\|libopenjpeg\|libass\|libzmq\|pocketsphinx\)\b/--disable-\1/' -e 's/^CONFIG += --disable-sndio$/& --disable-xlib --disable-libxcb --disable-vdpau/' debian/rules; \
     sed -i -e '/^ librist-dev/d' -e '/^ libxml2-dev/d' -e '/^ libbluray-dev/d' -e '/^ librsvg2-dev/d' -e '/^ libsdl2-dev/d' -e '/^ libgl-dev/d' -e '/^ libssh-dev/d' -e '/^ libpulse-dev/d' -e '/^ librabbitmq-dev/d' -e '/^ libfontconfig-dev/d' -e '/^ libopenjp2-7-dev/d' -e '/^ libxcb[a-z0-9-]*-dev/d' -e '/^ libxv-dev/d' -e '/^ libass-dev/d' -e '/^ libzmq3-dev/d' -e '/^ libpocketsphinx-dev/d' -e '/^ libvdpau-dev/d' debian/control; \
     sed -i -e '/ av_vdpau_/d' -e '/ av_alloc_vdpaucontext@/d' debian/libavcodec61.symbols.in; \
+    sed -i -e 's/--enable-\(opencl\|libglslang\)\b/--disable-\1/' -e '/^CONFIG += --disable-sndio/a CONFIG += --disable-filters --enable-filter=aformat,anull,aresample,atrim,color,crop,format,hflip,null,rotate,scale,sine,transpose,trim,vflip' debian/rules; \
+    grep -q -- '--disable-filters --enable-filter=aformat,anull,aresample,atrim,color,crop,format,hflip,null,rotate,scale,sine,transpose,trim,vflip$' debian/rules; \
+    grep -q -- '--disable-opencl' debian/rules; grep -q -- '--disable-libglslang' debian/rules; ! grep -n -E -- '--enable-(opencl|libglslang)' debian/rules; \
     grep -q -- '--disable-xlib --disable-libxcb --disable-vdpau' debian/rules; \
     ! grep -n -i -E 'enable-(librist|libxml2|libbluray|librsvg|sdl2|opengl|libssh|libpulse|librabbitmq|libfontconfig|libopenjpeg|libass|libzmq|pocketsphinx)' debian/rules; \
     ! grep -n -i -E '^ (librist|libxml2|libbluray|librsvg2|libsdl2|libgl|libssh|libpulse|librabbitmq|libfontconfig|libopenjp2-7|libxv|libass|libzmq3|libpocketsphinx|libvdpau|libxcb[a-z0-9-]*)-dev' debian/control; \
@@ -83,6 +88,7 @@ RUN --mount=type=bind,from=ffmpeg-builder,source=/out,target=/ffmpeg-debs \
     && dpkg --compare-versions "$(dpkg-query -W -f='${Version}' ffmpeg)" ge '7:7.1.6-0+deb13u1+fdm1' \
     && test "$(dpkg-query -W -f='${Version}\n' ffmpeg libavformat61 libavcodec61 | grep -c -- '+fdm1$')" = 3 \
     && ! { dpkg-query -W -f='${Package} ${Status}\n' 'librist*' 'libmbed*' 'libcjson*' 'libxml2*' 'libbluray*' 'librsvg*' 'libsdl2*' 'libllvm*' 'libssh-*' 'libssh2*' 'libpulse*' 'librabbitmq*' 'libopenjp2*' 'libass[0-9]*' 'libzmq*' 'libvdpau*' 'libsphinxbase*' 'libpocketsphinx*' 'libkrb5*' 'libgssapi-krb5*' 'libk5crypto*' 2>/dev/null | grep -q 'install ok installed'; } \
+    && test "$(ffmpeg -hide_banner -filters | awk '$1 ~ /^[TSC.][TSC.][TSC.]$/ && $2 != "=" {print $2}' | sort | tr '\n' ' ')" = "abuffer abuffersink aformat anull aresample atrim buffer buffersink color crop format hflip null rotate scale sine transpose trim vflip " \
     && dpkg-query -W -f='installed-package ${Package} ${Version}\n' apt libapt-pkg7.0 openssl libssl3t64 openssl-provider-legacy libpam0g libpam-modules libpam-modules-bin libpam-runtime libzstd1 zlib1g libc6 libc-bin login.defs passwd bsdutils libblkid1 libmount1 libsmartcols1 libuuid1 liblastlog2-2 mount util-linux \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --gid "${APP_GID}" foxden \

@@ -1,0 +1,22 @@
+# FFmpeg filters shipped in the Music and Media images (Issue #76). One name per line, sorted.
+# Source of truth for tests/platform/test_ffmpeg_filter_allowlist.py and the runtime guard in apps/*/Dockerfile.
+# abuffer, abuffersink, buffer, buffersink are always built into libavfilter; atrim and trim are forced on by FFmpeg's configure.
+abuffer
+abuffersink
+aformat
+anull
+aresample
+atrim
+buffer
+buffersink
+color
+crop
+format
+hflip
+null
+rotate
+scale
+sine
+transpose
+trim
+vflip
