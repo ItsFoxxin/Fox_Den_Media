@@ -2396,3 +2396,45 @@ def test_backup_refuses_and_preserves_preexisting_same_stamp_sidecars(tmp_path: 
             create_backup(values, backups, mode="full-managed", execute=True, writers_stopped=True)
         assert path.read_text(encoding="utf-8") == "keep-" + name
         path.unlink()
+
+
+# --- rollback validation coverage (Workstream E) -------------------------------------------------
+
+def test_rollback_rehearsal_refuses_tampered_archive_before_writing(tmp_path: Path) -> None:
+    archive = create_backup(complete_values(tmp_path), tmp_path / "backups", mode="full-managed", execute=True,
+                            writers_stopped=True)
+    with archive.open("ab") as handle:
+        handle.write(b"tamper")
+    destination = tmp_path / "rollback"
+    with pytest.raises(ConfigError):
+        rollback_rehearsal(archive, destination, execute=True)
+    assert not destination.exists()
+
+
+def test_rollback_rehearsal_refuses_missing_sidecars_and_nonempty_destination(tmp_path: Path) -> None:
+    archive = create_backup(complete_values(tmp_path), tmp_path / "backups", mode="full-managed", execute=True,
+                            writers_stopped=True)
+    busy = tmp_path / "busy"
+    busy.mkdir()
+    (busy / "keep.txt").write_text("x", encoding="utf-8")
+    with pytest.raises(ConfigError, match="empty"):
+        rollback_rehearsal(archive, busy, execute=True)
+    assert (busy / "keep.txt").read_text(encoding="utf-8") == "x"
+    archive.with_suffix(archive.suffix + ".manifest.json").unlink()
+    with pytest.raises(ConfigError, match="missing"):
+        rollback_rehearsal(archive, tmp_path / "rollback2", execute=True)
+    assert not (tmp_path / "rollback2").exists()
+
+
+def test_rollback_rehearsal_dry_run_writes_nothing_and_report_records_the_rule(tmp_path: Path) -> None:
+    archive = create_backup(complete_values(tmp_path), tmp_path / "backups", mode="full-managed", execute=True,
+                            writers_stopped=True)
+    destination = tmp_path / "rollback"
+    assert rollback_rehearsal(archive, destination, execute=False) is None
+    assert not destination.exists()
+    report = rollback_rehearsal(archive, destination, execute=True)
+    assert report["old_binary_database_rule"] == "never-use-a-database-modified-by-a-newer-incompatible-version"
+    assert report["recovery_source"] == "immutable-pre-migration-backup"
+    assert report["failures"] == [] and report["files_verified"] > 0
+    assert report["isolation"]["operational_acceptance"] == "not-granted"
+    assert report["isolation"]["isolation_verified"] is False
