@@ -521,6 +521,7 @@ EXPECTED_PERMISSIONS = {
                                   "id-token": "write"},
     "ghcr-verify.yml": {"contents": "read", "actions": "read", "packages": "read",
                         "issues": "read", "security-events": "read",
+                        "vulnerability-alerts": "read",  # Issue #186
                         "id-token": "write", "attestations": "write"},
 }
 

@@ -221,5 +221,8 @@ def test_dash_manifest_disguised_as_audio_is_not_probed(
         inspect_audio(source, settings)
     assert str(caught.value) == "ffprobe rejected the audio content"
     debug = "".join(logs)
-    assert "Format not on whitelist" in debug
+    # With a DASH-capable FFmpeg the whitelist is what refuses the manifest. The production images build FFmpeg
+    # without libxml2 (Issue #76), so there is no DASH demuxer at all and the probe fails as invalid data instead.
+    # Either way the manifest is never parsed as DASH, which is what the two assertions below pin.
+    assert "Format not on whitelist" in debug or "Invalid data found when processing input" in debug
     assert "DASH request" not in debug and "Error when loading first fragment" not in debug
