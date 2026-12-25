@@ -94,7 +94,7 @@ def build_inputs(tmp: Path):
                       lock_raw=lock_raw, root=root, source=source)
 
 
-def assemble(tmp: Path, monkeypatch):
+def assemble(tmp: Path, monkeypatch, drop_comment_ids=()):
     case, x = build_inputs(tmp)
     # The shared A/B/C fixture lock carries a synthetic Compose hash and an empty rendered
     # file; Compose/rendered binding is covered by test_release_lock_producer.
@@ -117,6 +117,7 @@ def assemble(tmp: Path, monkeypatch):
         {"id": 3, "user": owner, "author_association": "OWNER", "created_at": "2026-12-24T10:02:00Z",
          "body": ia.render_comment(init_raw, sig)},
     ]
+    comments = [cm for cm in comments if cm["id"] not in drop_comment_ids]
     issue = _write(x["root"] / "issue.json", {"number": APPROVAL_ISSUE, "state": "open", "pull_request": None})
     comments_path = _write(x["root"] / "comments.json", comments)
     compose = tmp / "compose.yaml"
@@ -159,3 +160,105 @@ def test_real_r4_bundle_passes_publish_time_initialization_check(tmp_path, monke
         out, x["source"], {"lifecycle_sequence": case["owner_lifecycle"]["lifecycle"]["sequence"]},
         ia.MemoryNonceStore(), now=now)
     assert state["nonce"] == h("nonce")
+
+
+# ---- Negative coverage on the real assembler output (tamper, identity, staleness, replay, loss) ----
+
+import shutil
+import datetime as _dt
+
+
+def _bundle(tmp_path, monkeypatch):
+    case, x, out, _ = assemble(tmp_path, monkeypatch)
+    return case, x, out
+
+
+def _copy(out: Path, tmp_path: Path) -> Path:
+    dest = tmp_path / "tampered"
+    shutil.copytree(out, dest)
+    return dest
+
+
+def _publish_check(case, monkeypatch, root, source, store, now=None):
+    policy = json.loads((case["trust"] / "key-policy.json").read_bytes())
+    monkeypatch.setattr(R5, "source_key_policy", lambda sha: json.dumps(policy).encode())
+    return R5.verify_initialization_at_publish(
+        root, source, {"lifecycle_sequence": case["owner_lifecycle"]["lifecycle"]["sequence"]},
+        store, now=now or case["now"].strftime("%Y-%m-%dT%H:%M:%SZ"))
+
+
+@pytest.mark.parametrize("name", ["release-lock.json", "verification.json", "release-notes.md"])
+def test_tampered_bundle_file_is_refused(tmp_path, monkeypatch, name):
+    case, x, out = _bundle(tmp_path, monkeypatch)
+    bad = _copy(out, tmp_path)
+    target = bad / name
+    target.write_bytes(target.read_bytes() + b" ")
+    with pytest.raises((R5.ReleaseBlocked, c.ContractError)) as _e:
+        R5.validate_bundle(bad, x["source"], R4_RUN)
+
+
+@pytest.mark.parametrize("relative", ["release-lock.json", "integration/rollback-report.json"])
+def test_missing_bundle_artifact_is_refused(tmp_path, monkeypatch, relative):
+    case, x, out = _bundle(tmp_path, monkeypatch)
+    bad = _copy(out, tmp_path)
+    (bad / relative).unlink()
+    with pytest.raises((R5.ReleaseBlocked, c.ContractError)) as _e:
+        R5.validate_bundle(bad, x["source"], R4_RUN)
+
+
+def test_wrong_source_or_r4_run_identity_is_refused(tmp_path, monkeypatch):
+    case, x, out = _bundle(tmp_path, monkeypatch)
+    with pytest.raises((R5.ReleaseBlocked, c.ContractError)) as _e:
+        R5.validate_bundle(out, "0" * 40, R4_RUN)
+    with pytest.raises((R5.ReleaseBlocked, c.ContractError)) as _e:
+        R5.validate_bundle(out, x["source"], R4_RUN + 1)
+
+
+def test_initialization_nonce_replay_is_refused(tmp_path, monkeypatch):
+    case, x, out = _bundle(tmp_path, monkeypatch)
+    store = ia.MemoryNonceStore()
+    state = _publish_check(case, monkeypatch, out, x["source"], store)
+    store.consume(state["nonce"], source_sha=x["source"])
+    with pytest.raises(R5.ReleaseBlocked):
+        _publish_check(case, monkeypatch, out, x["source"], store)
+
+
+def test_expired_initialization_is_refused(tmp_path, monkeypatch):
+    case, x, out = _bundle(tmp_path, monkeypatch)
+    late = (case["now"] + _dt.timedelta(hours=25)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    with pytest.raises(R5.ReleaseBlocked):
+        _publish_check(case, monkeypatch, out, x["source"], ia.MemoryNonceStore(), now=late)
+
+
+def test_initialization_for_other_source_is_refused(tmp_path, monkeypatch):
+    case, x, out = _bundle(tmp_path, monkeypatch)
+    with pytest.raises(R5.ReleaseBlocked):
+        _publish_check(case, monkeypatch, out, "1" * 40, ia.MemoryNonceStore())
+
+
+def test_swapped_receipt_breaks_initialization_binding(tmp_path, monkeypatch):
+    case, x, out = _bundle(tmp_path, monkeypatch)
+    bad = _copy(out, tmp_path)
+    receipt = bad / "integration" / "rollback-report.json"
+    receipt.write_bytes(receipt.read_bytes() + b"\n")
+    with pytest.raises(R5.ReleaseBlocked):
+        _publish_check(case, monkeypatch, bad, x["source"], ia.MemoryNonceStore())
+
+
+def test_tampered_initialization_signature_is_refused(tmp_path, monkeypatch):
+    case, x, out = _bundle(tmp_path, monkeypatch)
+    bad = _copy(out, tmp_path)
+    doc = bad / "integration" / "first-release-initialization.json"
+    obj = json.loads(doc.read_bytes())
+    obj["version"] = "1.0.1"
+    doc.write_bytes(json.dumps(obj, sort_keys=True).encode())
+    with pytest.raises(R5.ReleaseBlocked):
+        _publish_check(case, monkeypatch, bad, x["source"], ia.MemoryNonceStore())
+
+
+@pytest.mark.parametrize("dropped", [1, 2, 3])
+def test_missing_owner_approval_stops_assembly_without_bundle(tmp_path, monkeypatch, dropped):
+    with pytest.raises(Exception) as err:
+        assemble(tmp_path, monkeypatch, drop_comment_ids=(dropped,))
+    assert not isinstance(err.value, (TypeError, KeyError, AttributeError)), repr(err.value)
+    assert not (tmp_path / "release-bundle" / "release-lock.json").exists()
