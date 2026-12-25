@@ -6,3 +6,15 @@
 # verifier). The file does not exist yet; creating or changing it must need the
 # repository owner. Its hash is also bound into every owner-signed authorization.
 /security/residual-risk-policy.json @ItsFoxxin
+
+# Proposed owner coverage of the residual-risk and disposition-signing surface.
+# Same limit as above: these rules take effect only if the owner enables
+# "Require review from Code Owners" in a ruleset; this file does not change it.
+# Covering this file itself stops a later PR from quietly removing the rules.
+/.github/CODEOWNERS @ItsFoxxin
+/security/disposition-owner-keys.json @ItsFoxxin
+/scripts/verify_security_dispositions.py @ItsFoxxin
+/scripts/owner_residual_sign.py @ItsFoxxin
+/scripts/owner_lifecycle_sign.py @ItsFoxxin
+/docs/templates/ @ItsFoxxin
+/.github/workflows/security-disposition-review.yml @ItsFoxxin
