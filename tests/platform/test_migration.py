@@ -2363,3 +2363,26 @@ def test_restore_with_failed_verification_keeps_the_marker(tmp_path: Path, monke
     with pytest.raises(ConfigError, match="verification failed"):
         restore_rehearsal(archive, destination, execute=True)
     assert (destination / migration.RESTORE_INCOMPLETE_MARKER).is_file()
+
+
+def test_backup_refuses_and_preserves_preexisting_same_stamp_sidecars(tmp_path: Path, monkeypatch) -> None:
+    import migration
+
+    class Fixed(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime(2026, 1, 2, 3, 4, 5, tzinfo=tz)
+
+    monkeypatch.setattr(migration, "datetime", Fixed)
+    values = complete_values(tmp_path)
+    backups = tmp_path / "backups"
+    backups.mkdir()
+    stale = {name: backups / name for name in ("foxden-state-20260102T030405Z.tar.gz.sha256",
+                                               "foxden-state-20260102T030405Z.tar.gz.manifest.json",
+                                               "foxden-state-20260102T030405Z.tar.gz.partial")}
+    for name, path in stale.items():
+        path.write_text("keep-" + name, encoding="utf-8")
+        with pytest.raises(ConfigError, match="already exists"):
+            create_backup(values, backups, mode="full-managed", execute=True, writers_stopped=True)
+        assert path.read_text(encoding="utf-8") == "keep-" + name
+        path.unlink()

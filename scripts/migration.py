@@ -973,12 +973,16 @@ def create_backup(values: dict[str, str], destination: Path, *, mode: str, execu
     destination.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     archive = destination / f"foxden-state-{stamp}.tar.gz"
-    if archive.exists():
-        raise ConfigError("Backup archive already exists; refusing to overwrite it.")
+    checksum_path = archive.with_suffix(archive.suffix + ".sha256")
+    manifest_path = archive.with_suffix(archive.suffix + ".manifest.json")
+    partial = archive.with_name(archive.name + ".partial")
+    for existing in (archive, checksum_path, manifest_path, partial):
+        if existing.exists() or existing.is_symlink():
+            raise ConfigError(f"Backup output {existing.name} already exists; refusing to overwrite or "
+                              "clean it up. Review it (docs/interrupted-operations.md) and retry.")
     # The archive is built under a ``.partial`` name and renamed only when complete, so an interrupted
     # run can never leave a file that looks like a finished archive. Everything this run created is
     # removed on any failure (including Ctrl-C); a pre-existing file is never touched.
-    partial = archive.with_name(archive.name + ".partial")
     created: list[Path] = []
     try:
         with tarfile.open(partial, "x:gz", format=tarfile.PAX_FORMAT) as bundle:
@@ -995,8 +999,6 @@ def create_backup(values: dict[str, str], destination: Path, *, mode: str, execu
         os.replace(partial, archive)
         created.remove(partial)
         created.append(archive)
-        checksum_path = archive.with_suffix(archive.suffix + ".sha256")
-        manifest_path = archive.with_suffix(archive.suffix + ".manifest.json")
         created.extend([checksum_path, manifest_path])
         checksum_path.write_text(f"{_sha256(archive)}  {archive.name}\n", encoding="ascii")
         _write_json(manifest_path, manifest, private=True)
