@@ -174,7 +174,10 @@ def _bind_mount(src, dst):
     dst.mkdir(exist_ok=True)
     proc = subprocess.run(["mount", "--bind", str(src), str(dst)], capture_output=True, text=True)
     if proc.returncode != 0:
-        pytest.skip(f"bind mount not permitted here: {proc.stderr.strip()[:80]}")
+        message = f"not-exercised: bind mount not permitted here: {proc.stderr.strip()[:80]}"
+        if os.environ.get("FOXDEN_REQUIRE_PRIVILEGED") == "1":
+            pytest.fail(f"{message} (FOXDEN_REQUIRE_PRIVILEGED=1 forbids skipping this capability)", pytrace=False)
+        pytest.skip(message)
 
 
 def test_i8_overlap_bind_mount_alias_real(tmp_path):
