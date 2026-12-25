@@ -5,6 +5,7 @@ executed in a throwaway git repository to prove they stay inert without a policy
 """
 from __future__ import annotations
 
+import functools
 import json
 import os
 from pathlib import Path
@@ -21,6 +22,22 @@ WORKFLOWS = ROOT / ".github/workflows"
 REVIEW = "security-disposition-review.yml"
 STAGE_C = "trivy-digest-security.yml"
 R4 = "ghcr-verify.yml"
+
+
+def _tools_missing():
+    return shutil.which("bash") is None or shutil.which("jq") is None
+
+
+def needs_bash(func):
+    """Skip locally without bash/jq, but never silently skip in CI: fail instead."""
+    @functools.wraps(func)
+    def wrapper(*args, **kwargs):
+        if _tools_missing():
+            if os.environ.get("CI") or os.environ.get("GITHUB_ACTIONS"):
+                pytest.fail("bash and jq are required in CI; refusing to skip a security test")
+            pytest.skip("bash and jq required")
+        return func(*args, **kwargs)
+    return wrapper
 
 
 def steps(name):
@@ -155,7 +172,7 @@ def run_step(work, env, script, tmp_path):
                           env={**env, "GITHUB_SHA": sha(work, env), "RUNNER_TEMP": str(runner)})
 
 
-@pytest.mark.skipif(shutil.which("bash") is None, reason="bash required")
+@needs_bash
 def test_review_resolve_step_is_inert_without_a_pinned_policy(repo, tmp_path):
     work, env = repo
     script = run_of(REVIEW, "residual-risk-policy.json\"")  # the resolve step
@@ -164,7 +181,7 @@ def test_review_resolve_step_is_inert_without_a_pinned_policy(repo, tmp_path):
     assert not (tmp_path / "runner/residual-risk/policy.json").exists()
 
 
-@pytest.mark.skipif(shutil.which("bash") is None, reason="bash required")
+@needs_bash
 def test_review_resolve_step_blocks_an_authorization_without_a_pinned_policy(repo, tmp_path):
     work, env = repo
     (work / "review").mkdir()
@@ -173,7 +190,7 @@ def test_review_resolve_step_blocks_an_authorization_without_a_pinned_policy(rep
     assert run_step(work, env, script, tmp_path).returncode != 0
 
 
-@pytest.mark.skipif(shutil.which("bash") is None, reason="bash required")
+@needs_bash
 def test_review_resolve_step_uses_the_committed_object_not_the_worktree(repo, tmp_path):
     work, env = repo
     commit_policy(work, env, '{"committed": true}\n')
@@ -185,9 +202,115 @@ def test_review_resolve_step_uses_the_committed_object_not_the_worktree(repo, tm
 
 
 @pytest.mark.parametrize("name", [REVIEW, STAGE_C, R4])
-@pytest.mark.skipif(shutil.which("bash") is None, reason="bash required")
+@needs_bash
 def test_wired_run_scripts_are_valid_bash(name, tmp_path):
     for s in steps(name):
         if "residual" in s.get("run", ""):
             done = subprocess.run(["bash", "-n", "-c", s["run"]], capture_output=True, text=True)
             assert done.returncode == 0, done.stderr
+
+
+# ------------------------------- executing the stage C and R4 fragments (T1)
+
+def fragment(name, needle, end_marker):
+    """The guarded block through the verifier call, as it appears in the workflow."""
+    run = run_of(name, needle)
+    start = run.index("residual=()")
+    end = run.index(end_marker, start)
+    return run[start:end]
+
+
+PY_ECHO = 'python() { printf "ARGS:%s\\n" "$*"; }\n'
+
+
+def run_fragment(work, env, tmp_path, script):
+    runner = tmp_path / "runner"
+    runner.mkdir(exist_ok=True)
+    return subprocess.run(
+        ["bash", "-c", "set -euo pipefail\n" + PY_ECHO + script], cwd=work,
+        capture_output=True, text=True,
+        env={**env, "GITHUB_SHA": sha(work, env), "RUNNER_TEMP": str(runner),
+             **{k: "x" for k in DUMMY_VARS}})
+
+
+DUMMY_VARS = ("SOURCE_SHA", "PUBLISHER_RUN", "SCAN_RUN", "REVIEW_RUN", "SCAN_ACTOR",
+              "ACCEPTANCE_RUN", "SOURCE_ISSUE", "R3_RUN", "SCAN_PRODUCER", "GITHUB_RUN_ID")
+STAGE_C_SCRIPT = lambda: fragment(STAGE_C, "scripts/verify_security_dispositions.py verify",
+                                  "cmp reviewed/security")
+R4_SCRIPT = lambda: fragment(R4, "python -m scripts.r4_release_ready", "test -s release-bundle")
+
+
+def seed_review(work, *, authorization=False, residual_record=False, prefix="reviewed"):
+    d = work / prefix / "review"
+    d.mkdir(parents=True, exist_ok=True)
+    status = "RESIDUAL_RISK" if residual_record else "FIXED"
+    (d / "dispositions.json").write_text(json.dumps({"records": [{"status": status}]}))
+    if authorization:
+        (d / "residual-risk-authorization.json").write_text("{}")
+
+
+@needs_bash
+def test_stage_c_default_passes_no_residual_flag(repo, tmp_path):
+    work, env = repo
+    seed_review(work)
+    done = run_fragment(work, env, tmp_path, STAGE_C_SCRIPT())
+    assert done.returncode == 0, done.stderr
+    assert "ARGS:" in done.stdout and "residual" not in done.stdout
+
+
+@needs_bash
+def test_stage_c_blocks_authorization_without_a_pinned_policy(repo, tmp_path):
+    work, env = repo
+    seed_review(work, authorization=True)
+    done = run_fragment(work, env, tmp_path, STAGE_C_SCRIPT())
+    assert done.returncode != 0 and "ARGS:" not in done.stdout
+
+
+@needs_bash
+def test_stage_c_passes_policy_and_authorization_flags_from_the_committed_object(repo, tmp_path):
+    work, env = repo
+    commit_policy(work, env, '{"committed": true}\n')
+    (work / "security/residual-risk-policy.json").write_text('{"tampered": true}\n')
+    seed_review(work, authorization=True, residual_record=True)
+    done = run_fragment(work, env, tmp_path, STAGE_C_SCRIPT())
+    assert done.returncode == 0, done.stderr
+    assert "--residual-risk-policy" in done.stdout
+    assert "--residual-risk-authorization reviewed/review/residual-risk-authorization.json" \
+        in done.stdout
+    assert (tmp_path / "runner/residual-risk-policy.json").read_text() == '{"committed": true}\n'
+    # policy without an authorization file passes only the policy flag
+    (work / "reviewed/review/residual-risk-authorization.json").unlink()
+    done = run_fragment(work, env, tmp_path, STAGE_C_SCRIPT())
+    assert "--residual-risk-policy" in done.stdout
+    assert "--residual-risk-authorization" not in done.stdout
+
+
+@needs_bash
+def test_r4_default_passes_no_flag_even_with_a_pinned_policy(repo, tmp_path):
+    work, env = repo
+    seed_review(work, prefix="review-evidence")
+    done = run_fragment(work, env, tmp_path, R4_SCRIPT())
+    assert done.returncode == 0, done.stderr
+    assert "--residual-policy-path" not in done.stdout and "ARGS:" in done.stdout
+    commit_policy(work, env, '{"p": 1}\n')
+    done = run_fragment(work, env, tmp_path, R4_SCRIPT())
+    assert done.returncode == 0 and "--residual-policy-path" not in done.stdout
+
+
+@needs_bash
+def test_r4_residual_records_need_the_committed_policy(repo, tmp_path):
+    work, env = repo
+    seed_review(work, residual_record=True, prefix="review-evidence")
+    done = run_fragment(work, env, tmp_path, R4_SCRIPT())
+    assert done.returncode != 0 and "ARGS:" not in done.stdout  # fail closed, no policy
+    commit_policy(work, env, '{"p": 1}\n')
+    done = run_fragment(work, env, tmp_path, R4_SCRIPT())
+    assert done.returncode == 0, done.stderr
+    assert "--residual-policy-path" in done.stdout
+    assert (tmp_path / "runner/residual-risk-policy.json").read_text() == '{"p": 1}\n'
+
+
+def test_review_and_stage_c_keep_the_authorization_flag_in_the_guarded_block():
+    for name in (REVIEW, STAGE_C):
+        text = (WORKFLOWS / name).read_text()
+        assert "--residual-risk-authorization" in text
