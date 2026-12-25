@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Documentation
+
+- Refs #18: fixed a literal `\n` that merged two README bullets, and refreshed the `docs/README.md` index (it still announced 0.9.2): it now points to the release-chain, image-security, recovery and attended-NAS documents that were missing from it and labels historical files as such. Documentation only; no behavior change, VERSION unchanged.
+
 ### Fixed
 
 - Fixes #178: seven platform tests failed when the suite ran as root. The ingress fixtures used the running uid/gid (0 under root, which `render_gateway` correctly refuses), so they now pin 10001 under root and keep the invoking ids otherwise; the two root-only R2 restic-binary tests built a real Restic repository without the `real` marker, so a host without Restic failed with an opaque `PermissionError` instead of an explicit skip (still a failure under `FOXDEN_REQUIRE_RESTIC=1`). Tests only: no runtime, workflow or check change, so VERSION is unchanged.
