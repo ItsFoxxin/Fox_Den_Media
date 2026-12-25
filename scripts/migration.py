@@ -102,6 +102,9 @@ def _sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
+RESTORE_INCOMPLETE_MARKER = ".foxden-restore-incomplete"
+
+
 def _write_json(path: Path, data: Any, *, private: bool = False) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
@@ -970,20 +973,43 @@ def create_backup(values: dict[str, str], destination: Path, *, mode: str, execu
     destination.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     archive = destination / f"foxden-state-{stamp}.tar.gz"
-    with tarfile.open(archive, "x:gz", format=tarfile.PAX_FORMAT) as bundle:
-        info = tarfile.TarInfo("backup-manifest.json")
-        info.size, info.mode, info.mtime = len(manifest_bytes), 0o600, int(datetime.now().timestamp())
-        bundle.addfile(info, io.BytesIO(manifest_bytes))
-        for role, source in sorted(sources.items()):
-            directory = tarfile.TarInfo(role)
-            directory.type, directory.mode, directory.mtime = tarfile.DIRTYPE, 0o700, int(source.stat().st_mtime)
-            bundle.addfile(directory)
-            for item in (value for value in manifest["files"] if value["role"] == role):
-                bundle.add(source / item["path"], arcname=f"{role}/{item['path']}", recursive=False)
-    archive.with_suffix(archive.suffix + ".sha256").write_text(
-        f"{_sha256(archive)}  {archive.name}\n", encoding="ascii")
-    _write_json(archive.with_suffix(archive.suffix + ".manifest.json"), manifest, private=True)
-    verify_backup(archive)
+    checksum_path = archive.with_suffix(archive.suffix + ".sha256")
+    manifest_path = archive.with_suffix(archive.suffix + ".manifest.json")
+    partial = archive.with_name(archive.name + ".partial")
+    for existing in (archive, checksum_path, manifest_path, partial):
+        if existing.exists() or existing.is_symlink():
+            raise ConfigError(f"Backup output {existing.name} already exists; refusing to overwrite or "
+                              "clean it up. Review it (docs/interrupted-operations.md) and retry.")
+    # The archive is built under a ``.partial`` name and renamed only when complete, so an interrupted
+    # run can never leave a file that looks like a finished archive. Everything this run created is
+    # removed on any failure (including Ctrl-C); a pre-existing file is never touched.
+    created: list[Path] = []
+    try:
+        with tarfile.open(partial, "x:gz", format=tarfile.PAX_FORMAT) as bundle:
+            created.append(partial)
+            info = tarfile.TarInfo("backup-manifest.json")
+            info.size, info.mode, info.mtime = len(manifest_bytes), 0o600, int(datetime.now().timestamp())
+            bundle.addfile(info, io.BytesIO(manifest_bytes))
+            for role, source in sorted(sources.items()):
+                directory = tarfile.TarInfo(role)
+                directory.type, directory.mode, directory.mtime = tarfile.DIRTYPE, 0o700, int(source.stat().st_mtime)
+                bundle.addfile(directory)
+                for item in (value for value in manifest["files"] if value["role"] == role):
+                    bundle.add(source / item["path"], arcname=f"{role}/{item['path']}", recursive=False)
+        os.replace(partial, archive)
+        created.remove(partial)
+        created.append(archive)
+        created.extend([checksum_path, manifest_path])
+        checksum_path.write_text(f"{_sha256(archive)}  {archive.name}\n", encoding="ascii")
+        _write_json(manifest_path, manifest, private=True)
+        verify_backup(archive)
+    except BaseException:
+        for leftover in created:
+            try:
+                leftover.unlink()
+            except FileNotFoundError:
+                pass
+        raise
     print(f"Created and verified consistent backup archive {archive}")
     return archive
 
@@ -1148,6 +1174,10 @@ def _restore(archive: Path, destination: Path, *, apply_ownership: bool = False)
     if apply_ownership and (not hasattr(os, "geteuid") or os.geteuid() != 0):
         raise ConfigError("Applying recorded numeric ownership requires root on a POSIX rehearsal host.")
     destination.mkdir(parents=True, exist_ok=True)
+    # Marker present = this destination holds a restore that has not been verified. It is removed only
+    # after every file passed verification; a crash, Ctrl-C or failed check leaves it in place.
+    marker = destination / RESTORE_INCOMPLETE_MARKER
+    marker.write_text("restore in progress or failed verification; discard this destination\n", encoding="ascii")
     with tarfile.open(archive, "r:gz") as bundle:
         manifest, _ = _manifest_from_archive(bundle)
         for role in manifest["roles"]:
@@ -1176,6 +1206,8 @@ def _restore(archive: Path, destination: Path, *, apply_ownership: bool = False)
         target = destination / item["role"] / item["path"]
         if not target.is_file() or target.stat().st_size != item["size"] or _sha256(target) != item["sha256"]:
             failures.append(f"{item['role']}/{item['path']}")
+    if not failures:
+        marker.unlink()
     return {"schema": 1, "generated_at": _utc(), "archive": archive.name,
             "archive_sha256": _sha256(archive), "destination": str(destination),
             "files_verified": len(manifest["files"]) - len(failures), "failures": failures,
@@ -1236,6 +1268,11 @@ def restore_rehearsal(archive: Path, destination: Path, *, execute: bool,
         archive, destination, production_env, report_path, execute=execute)
     destination = destination.expanduser().resolve()
     if destination.exists() and any(destination.iterdir()):
+        if (destination / RESTORE_INCOMPLETE_MARKER).exists():
+            raise ConfigError(f"Restore destination holds an interrupted or unverified restore "
+                              f"({RESTORE_INCOMPLETE_MARKER} present). Do not reuse it: review, then "
+                              "discard it by hand and restore into a new empty directory "
+                              "(docs/interrupted-operations.md).")
         raise ConfigError("Restore destination must be empty.")
     print(f"Restore target: {destination}")
     if isolation_record["production_declaration"] != isolation.DECLARED:
