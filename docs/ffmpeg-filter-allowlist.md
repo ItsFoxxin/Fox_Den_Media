@@ -1,6 +1,6 @@
-# FFmpeg filter allowlist (Issue #76, proposed for 0.17.0)
+# FFmpeg filter allowlist (Issue #76, shipped in 0.17.0)
 
-Status: **DRAFT, capability-removing, needs explicit owner approval before it is merged or activated.** Evidence below was
+Status: **merged to `dev` in #192 (0.17.0) by the repository owner; capability-removing.** Not yet validated in a published image or on the NAS. The text below was written while the change was a draft and is kept as the design record; "proposed" wording describes that stage. Evidence below was
 produced on 2026-12-24 against Debian trixie `ffmpeg 7:7.1.6-0+deb13u1`, rebuilt as `+fdm1`, stacked on PR #189 (head `68db3cc`).
 
 ## What changes
