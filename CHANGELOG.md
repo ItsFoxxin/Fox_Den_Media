@@ -4,6 +4,7 @@
 
 ### Documentation
 
+- Refs #18: added `docs/github-labels-and-milestones.md` (supersedes draft PR #73, reconciled against the live label set and milestones: `bug` and `type: bug` coexist, no label script ships). Documentation only; VERSION unchanged.
 - Refs #18: fixed a literal `\n` that merged two README bullets, and refreshed the `docs/README.md` index (it still announced 0.9.2): it now points to the release-chain, image-security, recovery and attended-NAS documents that were missing from it and labels historical files as such. Documentation only; no behavior change, VERSION unchanged.
 
 ### Fixed
