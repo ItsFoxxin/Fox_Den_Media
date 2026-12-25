@@ -31,8 +31,13 @@ def test_runtime_guards_fail_closed(path):
     assert "grep -c -- '+fdm1$')\" = 3" in text
     assert "'librist*' 'libmbed*' 'libcjson*'" in text
     assert "'libxml2*' 'libbluray*' 'librsvg*' 'libsdl2*' 'libllvm*'" in text
-    # Issue #76: the libssh/libpulse/librabbitmq/openjpeg/libass/libzmq/vdpau/pocketsphinx closures (X11, fontconfig and expat still arrive via libtheoradec1 -> cairo) must also stay out of the runtime image.
+    # Issue #76: the libssh/libpulse/librabbitmq/openjpeg/libass/libzmq/vdpau/pocketsphinx closures must also stay out of the runtime image.
     assert "'libssh-*' 'libssh2*' 'libpulse*' 'librabbitmq*' 'libopenjp2*' 'libass[0-9]*' 'libzmq*' 'libvdpau*' 'libsphinxbase*' 'libpocketsphinx*'" in text
+    # Issue #76 (0.18.0): libtheora and the cairo/X11/expat closure it pulled in stay out, the setts BSF and the libtheora encoder are absent, the native Theora decoder remains.
+    assert "'libkrb5*' 'libgssapi-krb5*' 'libk5crypto*' 'libtheora*' 'libcairo*'" in text
+    assert "! ffmpeg -hide_banner -bsfs | grep -qx setts" in text
+    assert "! ffmpeg -hide_banner -encoders | grep -qw libtheora" in text
+    assert "ffmpeg -hide_banner -decoders | grep -qw theora" in text
     assert "&& ! { dpkg-query" in text
 
 
@@ -46,13 +51,15 @@ def test_builder_only_drops_reviewed_dependencies(path):
     for package in ("apt", "libapt-pkg7.0"):
         guard = f"""dpkg --compare-versions "$(dpkg-query -W -f='${{Version}}' {package})" ge '3.0.4'; \\"""
         assert stage.index(guard) < stage.index("apt-get ")
-    assert "sed -i -e '/--enable-librist/d' -e 's/--enable-\\(libxml2\\|libbluray\\|librsvg\\|sdl2\\|opengl\\|libssh\\|libpulse\\|librabbitmq\\|libfontconfig\\|libopenjpeg\\|libass\\|libzmq\\|pocketsphinx\\)\\b/--disable-\\1/' -e 's/^CONFIG += --disable-sndio$/& --disable-xlib --disable-libxcb --disable-vdpau/' debian/rules" in stage
-    assert "-e '/^ librist-dev/d' -e '/^ libxml2-dev/d' -e '/^ libbluray-dev/d' -e '/^ librsvg2-dev/d' -e '/^ libsdl2-dev/d' -e '/^ libgl-dev/d' -e '/^ libssh-dev/d' -e '/^ libpulse-dev/d' -e '/^ librabbitmq-dev/d' -e '/^ libfontconfig-dev/d' -e '/^ libopenjp2-7-dev/d' -e '/^ libxcb[a-z0-9-]*-dev/d' -e '/^ libxv-dev/d' -e '/^ libass-dev/d' -e '/^ libzmq3-dev/d' -e '/^ libpocketsphinx-dev/d' -e '/^ libvdpau-dev/d' debian/control" in stage
-    assert "! grep -n -i -E 'enable-(librist|libxml2|libbluray|librsvg|sdl2|opengl|libssh|libpulse|librabbitmq|libfontconfig|libopenjpeg|libass|libzmq|pocketsphinx)' debian/rules" in stage
+    assert "sed -i -e '/--enable-librist/d' -e 's/--enable-\\(libtheora\\|libxml2\\|libbluray\\|librsvg\\|sdl2\\|opengl\\|libssh\\|libpulse\\|librabbitmq\\|libfontconfig\\|libopenjpeg\\|libass\\|libzmq\\|pocketsphinx\\)\\b/--disable-\\1/' -e 's/^CONFIG += --disable-sndio$/& --disable-xlib --disable-libxcb --disable-vdpau --disable-bsf=setts/' debian/rules" in stage
+    assert "-e '/^ librist-dev/d' -e '/^ libtheora-dev/d' -e '/^ libxml2-dev/d' -e '/^ libbluray-dev/d' -e '/^ librsvg2-dev/d' -e '/^ libsdl2-dev/d' -e '/^ libgl-dev/d' -e '/^ libssh-dev/d' -e '/^ libpulse-dev/d' -e '/^ librabbitmq-dev/d' -e '/^ libfontconfig-dev/d' -e '/^ libopenjp2-7-dev/d' -e '/^ libxcb[a-z0-9-]*-dev/d' -e '/^ libxv-dev/d' -e '/^ libass-dev/d' -e '/^ libzmq3-dev/d' -e '/^ libpocketsphinx-dev/d' -e '/^ libvdpau-dev/d' debian/control" in stage
+    assert "! grep -n -i -E 'enable-(librist|libtheora|libxml2|libbluray|librsvg|sdl2|opengl|libssh|libpulse|librabbitmq|libfontconfig|libopenjpeg|libass|libzmq|pocketsphinx)' debian/rules" in stage
     assert "ge '7:7.1.6-0+deb13u1'" in stage
     assert "DPKG_GENSYMBOLS_CHECK_LEVEL" not in stage
     assert "sed -i -e '/ av_vdpau_/d' -e '/ av_alloc_vdpaucontext@/d' debian/libavcodec61.symbols.in" in stage
-    assert "grep -q -- '--disable-xlib --disable-libxcb --disable-vdpau' debian/rules" in stage
+    assert "grep -q -- '--disable-xlib --disable-libxcb --disable-vdpau --disable-bsf=setts' debian/rules" in stage
+    # Issue #76 (0.18.0): libtheora (encoder only; FFmpeg's native Theora decoder stays) and the setts bitstream filter are off, and asserted off.
+    assert "grep -q -- '--disable-libtheora' debian/rules" in stage
     assert 'DEB_BUILD_OPTIONS="nocheck nodoc noautodbgsym' in stage
     assert "+fdm1" in stage
     assert "--allow-unauthenticated" not in stage and "--allow-insecure" not in stage
