@@ -46,6 +46,8 @@ libmysofa1, libflite1, libbs2b0, liblilv/serd/sord/sratom/zix, libfftw3-double3,
 
 ## Vulnerability reduction
 
+**Scanner findings do not disappear.** This change removes vulnerable *functionality* (code that is no longer built), not scanner rows: the High/Unknown FFmpeg findings still appear in every scan because Trivy matches on package version. What changes is that the vulnerable implementation is provably absent for 38 of them, which is evidence the verifier can accept after per-finding records are produced.
+
 * **Scanner rows are version based**: the same-DB Trivy 0.76.2 scan (identical DB, `--skip-db-update`) of the #189 images
   versus these images shows **no change in High/Unknown rows** (Media 61 H / 442 U both; Music the same). Only 13 rows disappear
   (libglib2.0-0t64 and libatomic1, MEDIUM 11 / LOW 2, because the packages are no longer installed). Do not expect Trivy alone to clear FFmpeg findings.
