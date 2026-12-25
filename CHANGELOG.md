@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Documentation
+
+- Refs #18: fixed a literal `\n` that merged two README bullets, and refreshed the `docs/README.md` index (it still announced 0.9.2): it now points to the release-chain, image-security, recovery and attended-NAS documents that were missing from it and labels historical files as such. Documentation only; no behavior change, VERSION unchanged.
+
 ### Fixed
 
 - Refs #76: `test_dash_manifest_disguised_as_audio_is_not_probed` asserted FFmpeg's `Format not on whitelist` message, which exists only when a DASH demuxer is built in. The production Music/Media FFmpeg is built without libxml2 (#183), so the same disguised manifest is rejected as `Invalid data found` and the test failed inside the real image (found by running the Music suite in the built image). The test now accepts either message and still asserts that no DASH request or fragment load happens. Test only: no runtime change, so VERSION is unchanged.
