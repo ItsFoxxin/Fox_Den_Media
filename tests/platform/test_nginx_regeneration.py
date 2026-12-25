@@ -12,6 +12,13 @@ sys.path.insert(0, str(ROOT / "scripts"))
 import foxden
 
 
+def ingress_ids() -> tuple[int, int]:
+    """Ingress must be a positive uid/gid. Unprivileged runs can only chown to themselves; root pins 10001."""
+    if os.getuid() == 0:
+        return 10001, 10001
+    return os.getuid(), os.getgid()
+
+
 def fixture_values(tmp_path: Path):
     secrets = tmp_path / "secrets"
     secrets.mkdir()
@@ -19,8 +26,8 @@ def fixture_values(tmp_path: Path):
     return {
         "FOXDEN_SECRETS_DIR": str(secrets),
         "FOXDEN_RUNTIME_DIR": str(tmp_path / "runtime"),
-        "FOXDEN_PUID": str(os.getuid()),
-        "FOXDEN_PGID": str(os.getgid()),
+        "FOXDEN_PUID": str(ingress_ids()[0]),
+        "FOXDEN_PGID": str(ingress_ids()[1]),
     }
 
 
@@ -28,7 +35,7 @@ def test_render_is_private_owned_and_preserves_inode_if_unchanged(tmp_path):
     values = fixture_values(tmp_path)
     target = foxden.render_gateway(values)
     first = target.stat()
-    assert first.st_uid == os.getuid() and first.st_gid == os.getgid()
+    assert (first.st_uid, first.st_gid) == ingress_ids()
     assert first.st_mode & 0o777 == 0o600
     assert foxden.render_gateway(values) == target
     assert target.stat().st_ino == first.st_ino
