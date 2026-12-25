@@ -2275,3 +2275,91 @@ def test_role_root_mode_drift_is_reported(tmp_path: Path) -> None:
     (tmp_path / "r").chmod(0o755)
     mode = migration._metadata_fidelity(manifest, tmp_path, False, [])["classes"]["role-root-directory-mode"]
     assert mode["disposition"] == "mismatch" and mode["mismatches"] == 1
+
+
+# --- interrupted-operation behaviour (Workstream E) ---------------------------------------------
+
+def test_interrupted_backup_leaves_no_archive_like_files(tmp_path: Path, monkeypatch) -> None:
+    import migration
+
+    def boom(*_a, **_k):
+        raise KeyboardInterrupt
+
+    values = complete_values(tmp_path)
+    monkeypatch.setattr(tarfile.TarFile, "add", boom)
+    with pytest.raises(KeyboardInterrupt):
+        create_backup(values, tmp_path / "backups", mode="full-managed", execute=True,
+                      writers_stopped=True)
+    assert list((tmp_path / "backups").iterdir()) == []
+    monkeypatch.undo()
+    assert migration.RESTORE_INCOMPLETE_MARKER  # constant exported for operators and tests
+    assert create_backup(values, tmp_path / "backups", mode="full-managed", execute=True,
+                         writers_stopped=True) is not None
+
+
+def test_failed_backup_verification_removes_what_this_run_created(tmp_path: Path, monkeypatch) -> None:
+    import migration
+    monkeypatch.setattr(migration, "verify_backup",
+                        lambda _a: (_ for _ in ()).throw(ConfigError("forced verification failure")))
+    with pytest.raises(ConfigError, match="forced"):
+        create_backup(complete_values(tmp_path), tmp_path / "backups", mode="full-managed", execute=True,
+                      writers_stopped=True)
+    assert list((tmp_path / "backups").iterdir()) == []
+
+
+def test_backup_never_overwrites_an_existing_archive(tmp_path: Path, monkeypatch) -> None:
+    import migration
+
+    class Fixed(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime(2026, 1, 2, 3, 4, 5, tzinfo=tz)
+
+    monkeypatch.setattr(migration, "datetime", Fixed)
+    values = complete_values(tmp_path)
+    first = create_backup(values, tmp_path / "backups", mode="full-managed", execute=True,
+                          writers_stopped=True)
+    before = first.read_bytes()
+    with pytest.raises(ConfigError, match="already exists"):
+        create_backup(values, tmp_path / "backups", mode="full-managed", execute=True,
+                      writers_stopped=True)
+    assert first.read_bytes() == before and verify_backup(first)
+
+
+def test_successful_restore_leaves_no_incomplete_marker(tmp_path: Path) -> None:
+    import migration
+    archive = create_backup(complete_values(tmp_path), tmp_path / "backups", mode="full-managed", execute=True,
+                            writers_stopped=True)
+    destination = tmp_path / "restore"
+    assert restore_rehearsal(archive, destination, execute=True)["result"] == "pass"
+    assert not (destination / migration.RESTORE_INCOMPLETE_MARKER).exists()
+
+
+def test_interrupted_restore_is_marked_and_refused_for_reuse(tmp_path: Path, monkeypatch) -> None:
+    import migration
+    archive = create_backup(complete_values(tmp_path), tmp_path / "backups", mode="full-managed", execute=True,
+                            writers_stopped=True)
+    destination = tmp_path / "restore"
+
+    def boom(*_a, **_k):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(migration.shutil, "copyfileobj", boom)
+    with pytest.raises(KeyboardInterrupt):
+        restore_rehearsal(archive, destination, execute=True)
+    monkeypatch.undo()
+    assert (destination / migration.RESTORE_INCOMPLETE_MARKER).is_file()
+    with pytest.raises(ConfigError, match="interrupted or unverified restore"):
+        restore_rehearsal(archive, destination, execute=True)
+
+
+def test_restore_with_failed_verification_keeps_the_marker(tmp_path: Path, monkeypatch) -> None:
+    import migration
+    archive = create_backup(complete_values(tmp_path), tmp_path / "backups", mode="full-managed", execute=True,
+                            writers_stopped=True)
+    destination = tmp_path / "restore"
+    monkeypatch.setattr(migration.shutil, "copyfileobj",
+                        lambda _src, dst, *_a, **_k: dst.write(b"corrupted-in-flight"))
+    with pytest.raises(ConfigError, match="verification failed"):
+        restore_rehearsal(archive, destination, execute=True)
+    assert (destination / migration.RESTORE_INCOMPLETE_MARKER).is_file()
