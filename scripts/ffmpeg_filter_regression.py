@@ -51,6 +51,7 @@ AUDIO = {
 }
 VIDEO = {
     "mp4_mpeg4_aac": ("mp4", ["-c:v", "mpeg4", "-c:a", "aac"]),
+    "ogv_theora_vorbis": ("ogv", ["-c:v", "libtheora", "-q:v", "5", "-c:a", "libvorbis"]),  # Theora video must keep decoding after --disable-libtheora (native decoder)
     "mkv_vp9_opus": ("mkv", ["-c:v", "libvpx-vp9", "-c:a", "libopus", "-deadline", "realtime"]),
     "webm_vp8_vorbis": ("webm", ["-c:v", "libvpx", "-c:a", "libvorbis", "-deadline", "realtime"]),
     "avi_mpeg4_mp3": ("avi", ["-c:v", "mpeg4", "-c:a", "libmp3lame"]),

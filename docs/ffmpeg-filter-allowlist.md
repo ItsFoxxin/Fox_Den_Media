@@ -81,7 +81,7 @@ python scripts/ffmpeg_filter_regression.py run --ffmpeg ffmpeg --ffprobe ffprobe
 python scripts/ffmpeg_filter_regression.py run --ffmpeg ffmpeg --ffprobe ffprobe --fixtures /fx --label candidate --out candidate.json --uid 10001  # allowlisted binary
 python scripts/ffmpeg_filter_regression.py compare baseline.json candidate.json --allowlist security/ffmpeg-filter-allowlist.txt
 ```
-The matrix (74 fixtures, 307 checks): 18 audio formats, 13 video containers/codecs, 5 rotation cases, HEVC with cropping, 10-bit and 4:4:4, malformed input
+The matrix (75 fixtures, 311 checks): 18 audio formats, 13 video containers/codecs, 5 rotation cases, HEVC with cropping, 10-bit and 4:4:4, malformed input
 (truncated, corrupted, zeroed header, empty, junk, text), Media probe + full decode + content hash, Music probe, Music AAC remux, protocol/format
 whitelists (`http`, `concat`, `subfile`, concat/HLS/SDP/DASH-disguised) and removed-capability probes. Result 2026-12-24: **0 drift** in return code, stderr,
 ffprobe JSON, decode hashes or remux output; no crash or timeout; codec/demuxer/muxer/protocol/bsf/device inventories identical; only the five removed-capability probes change.
@@ -89,7 +89,8 @@ ffprobe JSON, decode hashes or remux output; no crash or timeout; codec/demuxer/
 ## 0.18.0 follow-up evaluation (Issue #76, owner approval required)
 
 Same Debian source and the same builder; isolated experimental builds; same Trivy 0.76.2 database (`--skip-db-update`) for every comparison;
-the 307-check real-binary matrix above, run as uid 10001, with a baseline that is the current `dev` build.
+the 311-check real-binary matrix above, run as uid 10001 inside the exact full Media images built from `dev` (baseline) and from this change (candidate), once with the application's decode command and once with `-noautorotate`.
+The matrix includes a Theora/Vorbis `.ogv` fixture: probe, full decode and decode hash are identical before and after (native decoder), and every rotation fixture decodes with identical results in both builds with the default autorotate command.
 
 | Follow-up | Result | Decision |
 |---|---|---|
