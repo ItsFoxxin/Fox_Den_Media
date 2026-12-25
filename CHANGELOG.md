@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Documentation
+
+- Refs #18: fixed a literal `\n` that merged two README bullets, and refreshed the `docs/README.md` index (it still announced 0.9.2): it now points to the release-chain, image-security, recovery and attended-NAS documents that were missing from it and labels historical files as such. Documentation only; no behavior change, VERSION unchanged.
+
 ### Fixed
 
 - Refs #113, #18: `migration.py backup --execute` now builds the archive under a `.partial` name and renames it only when complete, refuses to overwrite an existing archive, and removes everything that run created if it fails or is interrupted; refuses to start if the archive, its `.sha256`/`.manifest.json` sidecars or a `.partial` already exist, and never deletes a file it did not create; `restore-rehearsal` and `rollback-rehearsal` mark the destination with `.foxden-restore-incomplete` until every file verified, and a later run refuses a destination that still carries it. `prepare-rehearsal` uses the same marker only for its restore stage; a failure after that stage (environment generation) leaves an unmarked, partially prepared destination that `docs/interrupted-operations.md` says to discard. Adds `docs/interrupted-operations.md` (manual procedures for interrupted backup, restore, Restic, deploy and teardown). Source and docs only; no NAS operation, no operational acceptance.
