@@ -26,7 +26,7 @@ Document status: unless a file says otherwise, guides below describe current sou
 
 ## Validation, development and releases
 
-- [Versioning and bug tracking](versioning-and-bug-tracking.md), [CI and development workflow](ci.md), [validation evidence](validation.md), [documentation audit](documentation-audit.md)
+- [Versioning and bug tracking](versioning-and-bug-tracking.md), [GitHub labels and milestones](github-labels-and-milestones.md), [CI and development workflow](ci.md), [validation evidence](validation.md), [documentation audit](documentation-audit.md)
 - [Production-readiness decision](production-readiness.md), [0.9.0 compatibility report](production-compatibility-0.9.md), [0.9.1 security review](security-0.9.1.md)
 - [NAS inventory checklist](nas-inventory-checklist.md), [production rehearsal](production-migration-rehearsal.md), [cutover runbook](migration-runbook.md), [N100 hardware validation](n100-hardware-validation.md)
 - [0.9.0 release-candidate checklist](release-0.9-checklist.md), [1.0.0 acceptance checklist](release-1.0-checklist.md)
