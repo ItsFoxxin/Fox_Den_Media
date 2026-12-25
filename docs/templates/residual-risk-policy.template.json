@@ -1,0 +1,9 @@
+{
+  "schema_version": 1,
+  "repository": "ItsFoxxin/Fox_Den_Media",
+  "purpose": "foxden.residual-risk-policy.v1",
+  "severities": ["HIGH"],
+  "max_accept_days": 14,
+  "max_reassess_days": 7,
+  "max_records": 25
+}

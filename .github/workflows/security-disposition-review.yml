@@ -125,6 +125,21 @@ jobs:
             > "$RUNNER_TEMP/owner-lifecycle/key-policy.json"
           python -m scripts.lifecycle_ledger fetch --repository "$GITHUB_REPOSITORY" \
             --output "$RUNNER_TEMP/owner-lifecycle/ledger.json"
+      - name: Resolve optional owner-pinned residual-risk policy (inactive unless pinned)
+        shell: bash
+        run: |
+          set -euo pipefail
+          # INACTIVE BY DEFAULT: no security/residual-risk-policy.json is committed,
+          # so nothing below passes any residual-risk flag. The policy is read from the
+          # authenticated source commit object, never from the worktree where downloaded
+          # artifacts are extracted. An authorization without a pinned policy blocks.
+          mkdir -p "$RUNNER_TEMP/residual-risk"
+          if git cat-file -e "$GITHUB_SHA:security/residual-risk-policy.json" 2>/dev/null; then
+            git show "$GITHUB_SHA:security/residual-risk-policy.json" \
+              > "$RUNNER_TEMP/residual-risk/policy.json"
+          else
+            test ! -e review/residual-risk-authorization.json
+          fi
       - name: Verify original findings, independent review, owner concurrence and expiry
         shell: bash
         env:
@@ -134,6 +149,13 @@ jobs:
         run: |
           set -euo pipefail
           python -m pip install cryptography==50.0.2
+          residual=()
+          if test -f "$RUNNER_TEMP/residual-risk/policy.json"; then
+            residual=(--residual-risk-policy "$RUNNER_TEMP/residual-risk/policy.json")
+            if test -f review/residual-risk-authorization.json; then
+              residual+=(--residual-risk-authorization review/residual-risk-authorization.json)
+            fi
+          fi
           python scripts/verify_security_dispositions.py verify \
             --context security/context.json --evidence-dir security \
             --dispositions review/dispositions.json --proofs-dir review \
@@ -147,7 +169,8 @@ jobs:
             --expected-scan-run-id "$SCAN_ID" \
             --expected-producer-actor "$SCAN_PRODUCER" \
             --output security/disposition-verification.json \
-            --owner-state-output "$RUNNER_TEMP/owner-lifecycle/owner-state.json"
+            --owner-state-output "$RUNNER_TEMP/owner-lifecycle/owner-state.json" \
+            "${residual[@]}"
       - name: Final source, key-policy and lifecycle revalidation before attestation
         shell: bash
         env:
@@ -180,6 +203,7 @@ jobs:
             security/disposition-verification.json
             review/dispositions.json
             review/signatures.json
+            review/residual-risk-authorization.json
             review/proofs/
             review/lifecycle.json
             review/lifecycle.sig

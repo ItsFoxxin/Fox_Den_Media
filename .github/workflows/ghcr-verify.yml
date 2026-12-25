@@ -454,6 +454,16 @@ jobs:
             fi
           done
           python -m pip install cryptography==50.0.2
+          # INACTIVE BY DEFAULT: the residual-risk policy is read from the source
+          # commit object, and only when the reviewed dispositions contain
+          # RESIDUAL_RISK records. No policy is committed, so nothing is passed.
+          residual=()
+          if jq -e 'any(.records[]; .status == "RESIDUAL_RISK")' \
+               review-evidence/review/dispositions.json >/dev/null; then
+            git show "$GITHUB_SHA:security/residual-risk-policy.json" \
+              > "$RUNNER_TEMP/residual-risk-policy.json"
+            residual=(--residual-policy-path "$RUNNER_TEMP/residual-risk-policy.json")
+          fi
           python -m scripts.r4_release_ready \
             --source-sha "$SOURCE_SHA" --r3-run-id "$PUBLISHER_RUN" \
             --scan-run-id "$SCAN_RUN" --review-run-id "$REVIEW_RUN" \
@@ -473,7 +483,7 @@ jobs:
             --compose-path deploy/compose.yaml \
             --policy-path source-policy/vulnerability-exceptions.json \
             --owner-state-output "$RUNNER_TEMP/owner-lifecycle/owner-state.json" \
-            --output release-bundle
+            --output release-bundle "${residual[@]}"
           test -s release-bundle/release-ready.json
       - name: Final source, key-policy and lifecycle revalidation before attestation
         shell: bash

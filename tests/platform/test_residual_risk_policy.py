@@ -578,4 +578,6 @@ def test_policy_default_in_repo_is_absent():
     from pathlib import Path
     root = Path(v.__file__).resolve().parents[1]
     assert not list((root / "security").glob("*residual*")) if (root / "security").exists() else True
-    assert not list(root.rglob("residual-risk-policy*.json"))
+    # Inactive templates under docs/templates/ are allowed; anything else is a pinned policy.
+    assert not [p for p in root.rglob("residual-risk-policy*.json")
+                if p.relative_to(root).parts[:2] != ("docs", "templates")]

@@ -80,11 +80,26 @@ Current owner-managed blockers: verify protected environment settings, approved 
 - Limits (policy, capped by the verifier): acceptance at most 30 days and not past the review expiry, reassessment at most 14 days after issue, at most 100 records. Once `reassess_by` passes the review fails, and the attested result expires at the earliest `reassess_by`.
 - No status exists for blanket acceptance, `exceptions` stay empty, and the policy can only list HIGH and/or UNKNOWN.
 
-Result and carriage (still inactive, nothing passes the new flags in any workflow):
+Result and carriage (still inactive, no policy is committed):
 - `disposition-verification.json` gains a `residual_risk` object (`count`, `policy_sha256`, `authorization_sha256`, `earliest_reassess_by`) only when residual records exist; `expires_at` stays the review expiry. Without residual records the result is byte-for-byte what it was.
 - Producer C (`ghcr_digest_security.final_v2_contract`) re-derives eligibility from the original Trivy report (HIGH/UNKNOWN only, no `FixedVersion`, no-fix status) and requires the result's count to match the records.
 - R4 (`r4_release_ready`) takes the pinned policy from the authenticated source commit (`security/residual-risk-policy.json`, `residual_policy_path`) and the owner-signed envelope `review/residual-risk-authorization.json` from review artifact B, re-verifies both with the verifier, and carries them as `integration/residual-risk-policy.json` and `integration/residual-risk-authorization.json` in the signed file map (exactly when residual records exist).
 - R5 (`release_publication`) checks the bundle binding statically and re-runs the verifier at publication, requiring the bundled policy to equal the one pinned at the source commit. A passed `earliest_reassess_by` blocks publication.
 - SEC-SUB accepts `residual-risk-authorization.json` exactly when residual records exist. Schemas: `docs/residual-risk-v1.schema.json`; `RESIDUAL_RISK` added to the status enum.
 
-Workflows are not changed: activation needs the owner to pin the policy file and a reviewed workflow change that passes it. Design and open questions: `research/issue-76/verifier-residual-risk-policy-design-2026-12-24.md` in the project files.
+### Owner signing helper and workflow wiring (still inactive)
+
+`scripts/owner_residual_sign.py` is the offline owner tool (never run in CI; it refuses when `CI`/`GITHUB_ACTIONS` is set). It reuses the verifier's own validators (`validate_document_header`, `validate_records`, `validate_residual_policy`, `validate_residual_authorization`) and holds no second copy of the rules.
+
+- `render` prints one full block per residual finding (component, CVE, package and version, severity, scanner status, no-fix basis, hashes, digests, evidence URLs, the whole exposure analysis and remediation plan, the proposed windows), then counts by severity and package family and every record the authorization does **not** cover. It writes nothing and needs no key. Reviewer text is shown with control characters neutralized.
+- `sign` repeats `render`, then needs typed confirmation (`<finding count> <first 8 hex of the authorization hash>`). It requires `--expect-document-sha256` and `--expect-policy-sha256` to match, the private key to be exactly the trusted owner concurrence key (not a reviewer key, not a pinned lifecycle key), and it signs `foxden.residual-risk.v1\n` + the 32-byte authorization hash. Defaults are the policy maximums (capped by the review expiry); the owner may only shorten them. The result is verified by the verifier's own function before a create-only atomic write.
+- `check` re-validates an existing envelope read-only.
+- The private key is a file path only (not a symlink, not group- or world-readable; an encrypted PEM prompts for its passphrase). Errors are static and never echo key or evidence content.
+
+Workflow wiring, all conditional on a policy committed at `security/residual-risk-policy.json` (none is, so nothing changes):
+- Independent review (`security-disposition-review.yml`) and stage C (`trivy-digest-security.yml`) read the policy from the authenticated source commit object, pass `--residual-risk-policy`, and pass `--residual-risk-authorization` when the authorization file exists. With no policy committed, a present authorization file blocks. The review artifact now also carries `review/residual-risk-authorization.json`.
+- R4 (`ghcr-verify.yml`) passes `--residual-policy-path` only when the reviewed dispositions contain `RESIDUAL_RISK` records; without a committed policy that fails closed.
+- Templates (not active, not at the policy path): `docs/templates/residual-risk-policy.template.json` is a valid but conservative policy; `docs/templates/residual-risk-proof.template.json` is a per-finding proof skeleton whose placeholders fail validation until a reviewer replaces every one.
+- Proposed `.github/CODEOWNERS` coverage widens owner review to the verifier, helpers, templates, key policy and review workflow; it takes effect only if the owner enables code-owner review.
+
+Activation (owner decisions, not performed here): decide policy values; commit the policy through a reviewed PR; generate and custody the owner concurrence key offline; sign only after the independent reviewer's GO on that exact document hash. Any rescan or new commit voids a signature. Design and open questions: `research/issue-76/verifier-residual-risk-policy-design-2026-12-24.md` in the project files.

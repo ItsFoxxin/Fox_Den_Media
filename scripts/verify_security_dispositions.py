@@ -905,6 +905,79 @@ def validate_proof(record: dict, proof_dir: Path, context: dict,
                 "NOT AFFECTED requires conclusive technical proof")
 
 
+def validate_document_header(dispositions: dict, context: dict, now: datetime) -> list:
+    """Document-level rules shared by the verifier and the owner signing helpers."""
+    keys(dispositions, DOCUMENT_FIELDS, "disposition document")
+    require(is_schema_version(dispositions["schema_version"], 1) and
+            dispositions["repository"] == context["repository"],
+            "Unsupported disposition schema or repository")
+    integer(dispositions["r3_run_id"], "disposition R3 run ID")
+    integer(dispositions["scan_run_id"], "disposition scan run ID")
+    for field in ("source_sha", "release_lock_sha256", "r3_run_id", "scan_run_id", "producer_actor"):
+        require(dispositions[field] == context[field],
+                "Disposition source/lock/R3/scan mismatch")
+    created = timestamp(dispositions["created_at"])
+    reviewed = timestamp(dispositions["reviewed_at"])
+    expires = timestamp(dispositions["expires_at"])
+    require(created <= reviewed <= now < expires and
+            timedelta(0) < expires - reviewed <= timedelta(days=30),
+            "Missing, expired, future or overlong security review")
+    records = dispositions["records"]
+    require(type(records) is list, "Invalid disposition records")
+    return records
+
+
+def validate_records(*, records: list, findings: dict, context: dict,
+                     proofs_dir: Path, residual_policy: dict | None
+                     ) -> tuple[set, dict, bool]:
+    """Per-record rules shared by the verifier and the owner signing helpers.
+
+    Returns (seen occurrences, residual occurrence -> (record, severity),
+    needs_owner). Behavior is identical to the former inline loop.
+    """
+    required = set(findings)
+    seen = set()
+    paths = set()
+    needs_owner = False
+    residual: dict = {}
+    allowed = {"FIXED", "NOT_AFFECTED"}
+    if residual_policy is not None:
+        allowed = allowed | {RESIDUAL_STATUS}
+    for record in records:
+        keys(record, RECORD_FIELDS, "review record")
+        require(type(record["status"]) is str and record["status"] in allowed,
+                "Unsupported security disposition")
+        subject = keys(record["subject"], SUBJECT_FIELDS, "finding subject")
+        component = subject["component"]
+        require(type(component) is str and component in context["images"],
+                "Cross-image or nonexistent component")
+        i = integer(subject["result_index"], "result index", 0)
+        j = integer(subject["vulnerability_index"], "vulnerability index", 0)
+        occurrence = (component, i, j)
+        require(occurrence in required and occurrence not in seen,
+                "Duplicate, missing or cross-image disposition occurrence")
+        seen.add(occurrence)
+        expected, severity, fix = findings[occurrence]
+        require(subject == expected, "Changed CVE/package/target/version/digest finding")
+        if record["status"] == RESIDUAL_STATUS:
+            require(severity != "CRITICAL" and severity in RESIDUAL_ELIGIBLE_SEVERITIES and
+                    severity in residual_policy["severities"],
+                    "Severity is not eligible for residual risk")
+            residual[occurrence] = (record, severity)
+        else:
+            require(severity != "UNKNOWN",
+                    "UNKNOWN finding requires an authorized residual risk record")
+        require(record["proof_path"] not in paths, "Duplicate proof path")
+        paths.add(record["proof_path"])
+        nonempty(record["reviewer_id"], "reviewer identity")
+        require(record["reviewer_id"] != context["producer_actor"],
+                "Security producer cannot approve own disposition")
+        validate_proof(record, proofs_dir, context, fix)
+        needs_owner |= severity == "CRITICAL" and record["status"] == "NOT_AFFECTED"
+    require(seen == required, "Unresolved HIGH or CRITICAL finding")
+    return seen, residual, needs_owner
+
+
 def verify(**kwargs) -> dict:
     """Independent disposition result; signed result schema is unchanged."""
     return verify_with_owner_state(**kwargs)[0]
@@ -970,63 +1043,10 @@ def verify_with_owner_state(
         validate_residual_policy(residual_policy)
         unknown_in_scope = "UNKNOWN" in residual_policy["severities"]
     findings = collect_findings(context, evidence_dir, unknown_in_scope=unknown_in_scope)
-    keys(dispositions, DOCUMENT_FIELDS, "disposition document")
-    require(is_schema_version(dispositions["schema_version"], 1) and
-            dispositions["repository"] == context["repository"],
-            "Unsupported disposition schema or repository")
-    integer(dispositions["r3_run_id"], "disposition R3 run ID")
-    integer(dispositions["scan_run_id"], "disposition scan run ID")
-    for field in ("source_sha", "release_lock_sha256", "r3_run_id", "scan_run_id", "producer_actor"):
-        require(dispositions[field] == context[field],
-                "Disposition source/lock/R3/scan mismatch")
-    created = timestamp(dispositions["created_at"])
-    reviewed = timestamp(dispositions["reviewed_at"])
-    expires = timestamp(dispositions["expires_at"])
-    require(created <= reviewed <= now < expires and
-            timedelta(0) < expires - reviewed <= timedelta(days=30),
-            "Missing, expired, future or overlong security review")
-    records = dispositions["records"]
-    require(type(records) is list, "Invalid disposition records")
-    required = set(findings)
-    seen = set()
-    paths = set()
-    needs_owner = False
-    residual: dict = {}
-    allowed = {"FIXED", "NOT_AFFECTED"}
-    if residual_policy is not None:
-        allowed = allowed | {RESIDUAL_STATUS}
-    for record in records:
-        keys(record, RECORD_FIELDS, "review record")
-        require(type(record["status"]) is str and record["status"] in allowed,
-                "Unsupported security disposition")
-        subject = keys(record["subject"], SUBJECT_FIELDS, "finding subject")
-        component = subject["component"]
-        require(type(component) is str and component in context["images"],
-                "Cross-image or nonexistent component")
-        i = integer(subject["result_index"], "result index", 0)
-        j = integer(subject["vulnerability_index"], "vulnerability index", 0)
-        occurrence = (component, i, j)
-        require(occurrence in required and occurrence not in seen,
-                "Duplicate, missing or cross-image disposition occurrence")
-        seen.add(occurrence)
-        expected, severity, fix = findings[occurrence]
-        require(subject == expected, "Changed CVE/package/target/version/digest finding")
-        if record["status"] == RESIDUAL_STATUS:
-            require(severity != "CRITICAL" and severity in RESIDUAL_ELIGIBLE_SEVERITIES and
-                    severity in residual_policy["severities"],
-                    "Severity is not eligible for residual risk")
-            residual[occurrence] = (record, severity)
-        else:
-            require(severity != "UNKNOWN",
-                    "UNKNOWN finding requires an authorized residual risk record")
-        require(record["proof_path"] not in paths, "Duplicate proof path")
-        paths.add(record["proof_path"])
-        nonempty(record["reviewer_id"], "reviewer identity")
-        require(record["reviewer_id"] != context["producer_actor"],
-                "Security producer cannot approve own disposition")
-        validate_proof(record, proofs_dir, context, fix)
-        needs_owner |= severity == "CRITICAL" and record["status"] == "NOT_AFFECTED"
-    require(seen == required, "Unresolved HIGH or CRITICAL finding")
+    records = validate_document_header(dispositions, context, now)
+    seen, residual, needs_owner = validate_records(
+        records=records, findings=findings, context=context,
+        proofs_dir=proofs_dir, residual_policy=residual_policy)
     doc_hash = canonical_digest(dispositions)
     validate_signatures(dispositions, signatures, trust, needs_owner)
     earliest_reassess = None

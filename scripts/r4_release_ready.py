@@ -700,6 +700,10 @@ def main() -> int:
         parser.add_argument("--" + field, type=Path, required=True)
     parser.add_argument("--owner-state-output", type=Path,
                         help="Verified owner lifecycle state for the final gate")
+    parser.add_argument("--residual-policy-path", type=Path,
+                        help="Owner-pinned residual-risk policy read from the source commit; "
+                             "pass it only when the reviewed dispositions contain "
+                             "RESIDUAL_RISK records (inactive extension)")
     args = parser.parse_args()
     try:
         assemble_bundle(
@@ -718,7 +722,8 @@ def main() -> int:
             acceptance_dir=args.acceptance_dir, issue_path=args.issue_path,
             comments_path=args.comments_path, alerts_dir=args.alerts_dir,
             compose_path=args.compose_path, policy_path=args.policy_path,
-            output=args.output, owner_state_output=args.owner_state_output)
+            output=args.output, owner_state_output=args.owner_state_output,
+            residual_policy_path=args.residual_policy_path)
     except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
         parser.exit(1, f"R4 release-ready bundle REFUSED: {exc}\n")
     print("R4 immutable v1 release-ready bundle staged for R4 attestation (no publication)")
