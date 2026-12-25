@@ -5,6 +5,7 @@ executed in a throwaway git repository to prove they stay inert without a policy
 """
 from __future__ import annotations
 
+import functools
 import json
 import os
 from pathlib import Path
@@ -21,6 +22,22 @@ WORKFLOWS = ROOT / ".github/workflows"
 REVIEW = "security-disposition-review.yml"
 STAGE_C = "trivy-digest-security.yml"
 R4 = "ghcr-verify.yml"
+
+
+def _tools_missing():
+    return shutil.which("bash") is None or shutil.which("jq") is None
+
+
+def needs_bash(func):
+    """Skip locally without bash/jq, but never silently skip in CI: fail instead."""
+    @functools.wraps(func)
+    def wrapper(*args, **kwargs):
+        if _tools_missing():
+            if os.environ.get("CI") or os.environ.get("GITHUB_ACTIONS"):
+                pytest.fail("bash and jq are required in CI; refusing to skip a security test")
+            pytest.skip("bash and jq required")
+        return func(*args, **kwargs)
+    return wrapper
 
 
 def steps(name):
@@ -155,7 +172,7 @@ def run_step(work, env, script, tmp_path):
                           env={**env, "GITHUB_SHA": sha(work, env), "RUNNER_TEMP": str(runner)})
 
 
-@pytest.mark.skipif(shutil.which("bash") is None, reason="bash required")
+@needs_bash
 def test_review_resolve_step_is_inert_without_a_pinned_policy(repo, tmp_path):
     work, env = repo
     script = run_of(REVIEW, "residual-risk-policy.json\"")  # the resolve step
@@ -164,7 +181,7 @@ def test_review_resolve_step_is_inert_without_a_pinned_policy(repo, tmp_path):
     assert not (tmp_path / "runner/residual-risk/policy.json").exists()
 
 
-@pytest.mark.skipif(shutil.which("bash") is None, reason="bash required")
+@needs_bash
 def test_review_resolve_step_blocks_an_authorization_without_a_pinned_policy(repo, tmp_path):
     work, env = repo
     (work / "review").mkdir()
@@ -173,7 +190,7 @@ def test_review_resolve_step_blocks_an_authorization_without_a_pinned_policy(rep
     assert run_step(work, env, script, tmp_path).returncode != 0
 
 
-@pytest.mark.skipif(shutil.which("bash") is None, reason="bash required")
+@needs_bash
 def test_review_resolve_step_uses_the_committed_object_not_the_worktree(repo, tmp_path):
     work, env = repo
     commit_policy(work, env, '{"committed": true}\n')
@@ -185,7 +202,7 @@ def test_review_resolve_step_uses_the_committed_object_not_the_worktree(repo, tm
 
 
 @pytest.mark.parametrize("name", [REVIEW, STAGE_C, R4])
-@pytest.mark.skipif(shutil.which("bash") is None, reason="bash required")
+@needs_bash
 def test_wired_run_scripts_are_valid_bash(name, tmp_path):
     for s in steps(name):
         if "residual" in s.get("run", ""):
@@ -230,10 +247,6 @@ def seed_review(work, *, authorization=False, residual_record=False, prefix="rev
     (d / "dispositions.json").write_text(json.dumps({"records": [{"status": status}]}))
     if authorization:
         (d / "residual-risk-authorization.json").write_text("{}")
-
-
-needs_bash = pytest.mark.skipif(shutil.which("bash") is None or shutil.which("jq") is None,
-                                reason="bash and jq required")
 
 
 @needs_bash
