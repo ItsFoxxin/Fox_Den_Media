@@ -2226,14 +2226,22 @@ def test_content_failure_keeps_the_fidelity_block_in_the_preserved_report(tmp_pa
     assert saved["metadata_fidelity"]["complete"] is False
 
 
-@pytest.mark.skipif(not all(__import__("shutil").which(t) for t in ("setfacl", "setfattr")),
-                    reason="SKIPPED: setfacl/setfattr unavailable; ACL/xattr source not exercised")
+def _acl_xattr_not_exercised(reason: str) -> None:
+    """CI sets FOXDEN_REQUIRE_ACL_TOOLS=1 so a missing capability fails instead of silently skipping."""
+    message = f"not-exercised: {reason}; ACL/xattr source not exercised"
+    if os.environ.get("FOXDEN_REQUIRE_ACL_TOOLS") == "1":
+        pytest.fail(f"{message} (FOXDEN_REQUIRE_ACL_TOOLS=1 forbids skipping this capability)", pytrace=False)
+    pytest.skip(message)
+
+
 def test_real_acl_and_xattr_on_the_source_are_reported_not_recorded(tmp_path: Path) -> None:
+    if not all(__import__("shutil").which(t) for t in ("setfacl", "setfattr", "getfattr")):
+        _acl_xattr_not_exercised("setfacl/setfattr/getfattr unavailable")
     values = complete_values(tmp_path)
     target = Path(values["GLUETUN_CONFIG_PATH"]) / "state.bin"
     probe = subprocess.run(["setfattr", "-n", "user.fixture", "-v", "1", str(target)], capture_output=True)
     if probe.returncode != 0:
-        pytest.skip("SKIPPED: filesystem does not support user xattrs")
+        _acl_xattr_not_exercised("filesystem does not support user xattrs")
     subprocess.run(["setfacl", "-m", "u:65534:r", str(target)], capture_output=True)
     archive = create_backup(values, tmp_path / "backups", mode="full-managed", execute=True, writers_stopped=True)
     report = restore_rehearsal(archive, tmp_path / "restore", execute=True)
