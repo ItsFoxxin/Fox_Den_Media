@@ -122,21 +122,23 @@ def assemble(tmp: Path, monkeypatch, drop_comment_ids=()):
     comments_path = _write(x["root"] / "comments.json", comments)
     compose = tmp / "compose.yaml"
     compose.write_bytes(Path("deploy/compose.yaml").read_bytes())
-    out = tmp / "release-bundle"
-    manifest = r4.assemble_bundle(
-        source=source, r3_id=case["lock"]["publisher"]["run_id"], r4_id=R4_RUN, scan_id=235,
-        review_id=236, scan_actor="github:scan-bot", acceptance_id=ACCEPT_RUN,
-        approval_issue=APPROVAL_ISSUE, security_dir=case["final"], scan_dir=case["scan"],
-        review_dir=case["review"], trust_path=case["trust"] / "trust.json",
-        lifecycle_path=case["trust"] / "lifecycle.json",
-        lifecycle_signature_path=case["trust"] / "lifecycle.sig",
-        key_policy_path=case["trust"] / "key-policy.json", ledger_path=case["trust"] / "ledger.json",
-        candidates_dir=x["candidates"], provenance_dir=x["provenance"],
-        integration_path=x["integration"], acceptance_dir=x["acceptance"], issue_path=issue,
-        comments_path=comments_path, alerts_dir=x["alerts"], compose_path=compose,
-        policy_path=case["source_policy"], output=out,
-        now=case["now"].strftime("%Y-%m-%dT%H:%M:%SZ"), nonce_store=ia.MemoryNonceStore())
-    patch.__exit__(None, None, None)
+    try:
+        out = tmp / "release-bundle"
+        manifest = r4.assemble_bundle(
+            source=source, r3_id=case["lock"]["publisher"]["run_id"], r4_id=R4_RUN, scan_id=235,
+            review_id=236, scan_actor="github:scan-bot", acceptance_id=ACCEPT_RUN,
+            approval_issue=APPROVAL_ISSUE, security_dir=case["final"], scan_dir=case["scan"],
+            review_dir=case["review"], trust_path=case["trust"] / "trust.json",
+            lifecycle_path=case["trust"] / "lifecycle.json",
+            lifecycle_signature_path=case["trust"] / "lifecycle.sig",
+            key_policy_path=case["trust"] / "key-policy.json", ledger_path=case["trust"] / "ledger.json",
+            candidates_dir=x["candidates"], provenance_dir=x["provenance"],
+            integration_path=x["integration"], acceptance_dir=x["acceptance"], issue_path=issue,
+            comments_path=comments_path, alerts_dir=x["alerts"], compose_path=compose,
+            policy_path=case["source_policy"], output=out,
+            now=case["now"].strftime("%Y-%m-%dT%H:%M:%SZ"), nonce_store=ia.MemoryNonceStore())
+    finally:
+        patch.__exit__(None, None, None)
     return case, x, out, manifest
 
 
