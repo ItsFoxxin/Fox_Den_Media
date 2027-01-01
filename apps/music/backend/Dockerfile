@@ -10,7 +10,7 @@
 # FFmpeg filters are an allowlist (Issue #76, 0.17.0): --disable-filters plus the 19 filters ffmpeg/ffprobe insert for the applications' own
 # commands (see security/ffmpeg-filter-allowlist.txt); the runtime stage fails if `ffmpeg -filters` differs from that list. OpenCL and glslang (Vulkan shader compiler, filters only) are disabled.
 # the result and fails closed. --disable-vdpau drops six public VDPAU symbols (av_vdpau_*, av_alloc_vdpaucontext), which are removed from the libavcodec symbols template (dpkg-gensymbols stays a hard check for every other symbol).
-FROM python:3.12.16-slim-trixie@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016 AS ffmpeg-builder
+FROM python:3.12.16-slim-trixie@sha256:df5f432ededef71dda688441d1e57f631b2427541ac6cce5cf65da41745d3f76 AS ffmpeg-builder
 RUN set -eux; \
     sed 's/^Types: deb$/Types: deb-src/' /etc/apt/sources.list.d/debian.sources > /etc/apt/sources.list.d/debian-src.sources; \
     dpkg-query -W -f='builder-package ${Package} ${Version}\n' apt libapt-pkg7.0; \
@@ -39,7 +39,7 @@ RUN set -eux; \
     cp ffmpeg_*.deb libavcodec[0-9]*.deb libavdevice[0-9]*.deb libavfilter[0-9]*.deb libavformat[0-9]*.deb libavutil[0-9]*.deb libpostproc[0-9]*.deb libswresample[0-9]*.deb libswscale[0-9]*.deb /out/; \
     ls -l /out
 
-FROM python:3.12.16-slim-trixie@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016
+FROM python:3.12.16-slim-trixie@sha256:df5f432ededef71dda688441d1e57f631b2427541ac6cce5cf65da41745d3f76
 
 ARG APP_UID=10001
 ARG APP_GID=10001
